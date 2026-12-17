@@ -151,17 +151,27 @@ enum LockAction {
     },
 }
 
+const SYSTEM_SOCKET_PATH: &str = "/run/blockerd/blockerd.sock";
+
 fn default_socket_path() -> PathBuf {
+    let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
     if rustix::process::geteuid().is_root() {
-        return PathBuf::from("/run/blockerd/blockerd.sock");
+        return system_path;
     }
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
-    {
-        return PathBuf::from(runtime_dir).join("blockerd.sock");
+    let dev_path = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(runtime_dir) if !runtime_dir.is_empty() => PathBuf::from(runtime_dir).join("blockerd.sock"),
+        _ => {
+            let uid = rustix::process::geteuid().as_raw();
+            PathBuf::from(format!("/tmp/blockerd-{uid}.sock"))
+        }
+    };
+    if dev_path.exists() {
+        dev_path
+    } else if system_path.exists() {
+        system_path
+    } else {
+        dev_path
     }
-    let uid = rustix::process::geteuid().as_raw();
-    PathBuf::from(format!("/tmp/blockerd-{uid}.sock"))
 }
 
 #[tokio::main]

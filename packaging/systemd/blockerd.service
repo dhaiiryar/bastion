@@ -1,13 +1,13 @@
 [Unit]
 Description=Blocker daemon (blockerd)
 After=network.target
+RefuseManualStop=yes
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/blockerd
 Restart=always
 RestartSec=1
-RefuseManualStop=yes
 
 RuntimeDirectory=blockerd
 RuntimeDirectoryMode=0755
