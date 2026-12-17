@@ -1,0 +1,477 @@
+//! `blockerctl`: command-line client for `blockerd`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context as _, Result, bail};
+use blocker_core::schedule::parse_slots;
+use blocker_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
+use blocker_ipc::{BlockInfo, Client, ClientProof, DaemonStatus, LockInfo, LockSpec, Request, Response};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use jiff::Timestamp;
+use uuid::Uuid;
+
+#[derive(Debug, Parser)]
+#[command(name = "blockerctl", version, about = "Command-line client for blockerd")]
+struct Cli {
+    /// Path to the blockerd Unix socket.
+    #[arg(long, env = "BLOCKERD_SOCKET", global = true)]
+    socket: Option<PathBuf>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show daemon status and summary counts.
+    Status,
+    /// Manage blocks.
+    Block {
+        #[command(subcommand)]
+        action: BlockAction,
+    },
+    /// Lock or unlock a block.
+    Lock {
+        #[command(subcommand)]
+        action: LockAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Blocklist,
+    Allowlist,
+}
+
+impl From<ModeArg> for Mode {
+    fn from(arg: ModeArg) -> Self {
+        match arg {
+            ModeArg::Blocklist => Self::Blocklist,
+            ModeArg::Allowlist => Self::Allowlist,
+        }
+    }
+}
+
+#[derive(Debug, Args, Default)]
+struct ProofArgs {
+    /// Password proof for password-locked blocks.
+    #[arg(long)]
+    password: Option<String>,
+
+    /// Challenge id returned by `blockerctl lock challenge`.
+    #[arg(long, requires = "random_text")]
+    challenge_id: Option<Uuid>,
+
+    /// Random text typed back to satisfy a random-text lock.
+    #[arg(long, requires = "challenge_id")]
+    random_text: Option<String>,
+}
+
+impl ProofArgs {
+    fn into_proof(self) -> Result<ClientProof> {
+        match (self.password, self.challenge_id, self.random_text) {
+            (Some(_), Some(_), _) => bail!("supply either --password or --random-text, not both"),
+            (Some(password), None, None) => Ok(ClientProof::Password { password }),
+            (None, Some(challenge_id), Some(typed)) => Ok(ClientProof::RandomText { challenge_id, typed }),
+            (None, None, None) => Ok(ClientProof::None),
+            _ => unreachable!("clap enforces challenge_id/random_text pairing"),
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum BlockAction {
+    /// List all blocks.
+    List,
+    /// Show details of a block by id or name.
+    Show { target: String },
+    /// Create a new block.
+    Add {
+        /// Human-readable block name.
+        name: String,
+        /// Website matching mode.
+        #[arg(long, value_enum, default_value_t = ModeArg::Blocklist)]
+        mode: ModeArg,
+        /// Website rule (repeatable, e.g. reddit.com, *.x.com, youtube.com/shorts, keyword:casino).
+        #[arg(long = "web")]
+        web_rules: Vec<String>,
+        /// Application rule (repeatable, e.g. steam or /usr/bin/steam).
+        #[arg(long = "app")]
+        app_rules: Vec<String>,
+        /// Weekly schedule slot (repeatable, e.g. "mon-fri 09:00-17:00").
+        #[arg(long = "schedule")]
+        schedule: Vec<String>,
+        /// Prevent weakening edits while any schedule slot is active.
+        #[arg(long)]
+        schedule_lock: bool,
+        /// Create the block in disabled state.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Delete a block.
+    Rm {
+        target: String,
+        #[command(flatten)]
+        proof: ProofArgs,
+    },
+    /// Enable a block.
+    Enable { target: String },
+    /// Disable a block.
+    Disable {
+        target: String,
+        #[command(flatten)]
+        proof: ProofArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LockAction {
+    /// Lock a block for a duration (e.g. 30m, 2h, 1h30m, 3600).
+    Timer { target: String, duration: String },
+    /// Lock a block until an RFC 3339 UTC timestamp (e.g. 2027-01-01T00:00:00Z).
+    Until { target: String, timestamp: String },
+    /// Lock a block with a random-text typing challenge of the given length.
+    RandomText { target: String, length: u16 },
+    /// Lock a block until the machine restarts.
+    Restart { target: String },
+    /// Lock a block with a password.
+    Password { target: String, password: String },
+    /// Request a random-text challenge for unlocking a random-text-locked block.
+    Challenge { target: String },
+    /// Remove a block's lock (requires proof if engaged).
+    Unlock {
+        target: String,
+        #[command(flatten)]
+        proof: ProofArgs,
+    },
+}
+
+fn default_socket_path() -> PathBuf {
+    if rustix::process::geteuid().is_root() {
+        return PathBuf::from("/run/blockerd/blockerd.sock");
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        return PathBuf::from(runtime_dir).join("blockerd.sock");
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    PathBuf::from(format!("/tmp/blockerd-{uid}.sock"))
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json = cli.json;
+    match run(cli).await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            if json {
+                let obj = serde_json::json!({ "kind": "client_error", "message": err.to_string() });
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string()));
+            } else {
+                eprintln!("error: {err:#}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<bool> {
+    let socket = cli.socket.unwrap_or_else(default_socket_path);
+    let mut client = Client::connect(&socket)
+        .await
+        .with_context(|| format!("failed to connect to blockerd at `{}`", socket.display()))?;
+
+    let response = match cli.command {
+        Command::Status => client.call(&Request::Status).await?,
+        Command::Block { action } => dispatch_block(&mut client, action).await?,
+        Command::Lock { action } => dispatch_lock(&mut client, action).await?,
+    };
+
+    print_response(&response, cli.json);
+    Ok(!matches!(response, Response::Error { .. }))
+}
+
+async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Response> {
+    match action {
+        BlockAction::List => Ok(client.call(&Request::ListBlocks).await?),
+        BlockAction::Show { target } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(Response::Block(block))
+        }
+        BlockAction::Add { name, mode, web_rules, app_rules, schedule, schedule_lock, disabled } => {
+            let web_rules: Vec<WebRule> = web_rules
+                .iter()
+                .map(|r| r.parse().with_context(|| format!("invalid web rule `{r}`")))
+                .collect::<Result<_>>()?;
+            let app_rules: Vec<AppRule> = app_rules
+                .iter()
+                .map(|r| r.parse().with_context(|| format!("invalid app rule `{r}`")))
+                .collect::<Result<_>>()?;
+            let schedule = if schedule.is_empty() {
+                Schedule::Always
+            } else {
+                let mut slots = Vec::new();
+                for spec in &schedule {
+                    slots.extend(parse_slots(spec).with_context(|| format!("invalid schedule `{spec}`"))?);
+                }
+                Schedule::Weekly(slots)
+            };
+            let settings = BlockSettings {
+                name,
+                mode: mode.into(),
+                web_rules,
+                app_rules,
+                enabled: !disabled,
+                schedule,
+                schedule_lock,
+            };
+            Ok(client.call(&Request::CreateBlock { settings, lock: None }).await?)
+        }
+        BlockAction::Rm { target, proof } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client.call(&Request::DeleteBlock { id: block.id, proof: proof.into_proof()? }).await?)
+        }
+        BlockAction::Enable { target } => {
+            let mut block = resolve_block(client, &target).await?;
+            block.settings.enabled = true;
+            Ok(client
+                .call(&Request::UpdateBlock {
+                    id: block.id,
+                    settings: block.settings,
+                    lock: None,
+                    proof: ClientProof::None,
+                })
+                .await?)
+        }
+        BlockAction::Disable { target, proof } => {
+            let mut block = resolve_block(client, &target).await?;
+            block.settings.enabled = false;
+            Ok(client
+                .call(&Request::UpdateBlock {
+                    id: block.id,
+                    settings: block.settings,
+                    lock: None,
+                    proof: proof.into_proof()?,
+                })
+                .await?)
+        }
+    }
+}
+
+async fn dispatch_lock(client: &mut Client, action: LockAction) -> Result<Response> {
+    match action {
+        LockAction::Timer { target, duration } => {
+            let block = resolve_block(client, &target).await?;
+            let duration_secs = parse_duration_secs(&duration)?;
+            Ok(client
+                .call(&Request::SetLock {
+                    id: block.id,
+                    lock: LockSpec::Timer { duration_secs },
+                    proof: ClientProof::None,
+                })
+                .await?)
+        }
+        LockAction::Until { target, timestamp } => {
+            let block = resolve_block(client, &target).await?;
+            let end: Timestamp =
+                timestamp.parse().with_context(|| format!("invalid RFC 3339 timestamp `{timestamp}`"))?;
+            Ok(client
+                .call(&Request::SetLock { id: block.id, lock: LockSpec::Until { end }, proof: ClientProof::None })
+                .await?)
+        }
+        LockAction::RandomText { target, length } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client
+                .call(&Request::SetLock {
+                    id: block.id,
+                    lock: LockSpec::RandomText { length },
+                    proof: ClientProof::None,
+                })
+                .await?)
+        }
+        LockAction::Restart { target } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client
+                .call(&Request::SetLock { id: block.id, lock: LockSpec::Restart, proof: ClientProof::None })
+                .await?)
+        }
+        LockAction::Password { target, password } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client
+                .call(&Request::SetLock {
+                    id: block.id,
+                    lock: LockSpec::Password { password },
+                    proof: ClientProof::None,
+                })
+                .await?)
+        }
+        LockAction::Challenge { target } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client.call(&Request::RequestRandomTextChallenge { id: block.id }).await?)
+        }
+        LockAction::Unlock { target, proof } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client.call(&Request::Unlock { id: block.id, proof: proof.into_proof()? }).await?)
+        }
+    }
+}
+
+async fn resolve_block(client: &mut Client, target: &str) -> Result<BlockInfo> {
+    if let Ok(id) = target.parse::<Uuid>() {
+        return match client.call(&Request::GetBlock { id }).await? {
+            Response::Block(info) => Ok(info),
+            Response::Error { error } => bail!("{error}"),
+            other => bail!("unexpected daemon response: {other:?}"),
+        };
+    }
+    let blocks = match client.call(&Request::ListBlocks).await? {
+        Response::Blocks { blocks } => blocks,
+        Response::Error { error } => bail!("{error}"),
+        other => bail!("unexpected daemon response: {other:?}"),
+    };
+    let mut matches: Vec<BlockInfo> = blocks.into_iter().filter(|b| b.settings.name == target).collect();
+    match matches.len() {
+        0 => bail!("no block named `{target}`"),
+        1 => Ok(matches.pop().expect("len is 1")),
+        _ => {
+            let ids: Vec<String> = matches.iter().map(|b| b.id.to_string()).collect();
+            bail!("multiple blocks named `{target}`; specify an id: {}", ids.join(", "));
+        }
+    }
+}
+
+fn parse_duration_secs(input: &str) -> Result<i64> {
+    let s = input.trim();
+    if s.is_empty() {
+        bail!("duration must not be empty");
+    }
+    if let Ok(secs) = s.parse::<i64>() {
+        return Ok(secs);
+    }
+    let mut total: i64 = 0;
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+            continue;
+        }
+        let value: i64 = num.parse().with_context(|| format!("invalid duration `{input}`"))?;
+        num.clear();
+        let mult: i64 = match ch {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86_400,
+            _ => bail!("unknown duration unit `{ch}` in `{input}` (use s, m, h, d)"),
+        };
+        total =
+            total.checked_add(value.checked_mul(mult).context("duration overflow")?).context("duration overflow")?;
+    }
+    if !num.is_empty() {
+        bail!("trailing number without unit in duration `{input}`");
+    }
+    Ok(total)
+}
+
+fn print_response(response: &Response, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(response).expect("response is serialisable"));
+        return;
+    }
+    match response {
+        Response::Status(status) => print_status(status),
+        Response::Blocks { blocks } => print_block_list(blocks),
+        Response::Block(block) => print_block_detail(block),
+        Response::Deleted { id } => println!("Deleted block {id}"),
+        Response::RandomTextChallenge { challenge_id, block_id, text } => {
+            println!("Challenge for block {block_id}:");
+            println!("  id:   {challenge_id}");
+            println!("  text: {text}");
+        }
+        Response::Error { error } => eprintln!("error: {error}"),
+    }
+}
+
+fn print_status(status: &DaemonStatus) {
+    println!("blockerd v{} (protocol v{})", status.daemon_version, status.protocol_version);
+    println!("boot id: {}", status.boot_id);
+    println!("now:     {}", status.now);
+    println!(
+        "blocks:  {} total, {} active, {} locked",
+        status.block_count, status.active_block_count, status.locked_block_count
+    );
+}
+
+fn print_block_list(blocks: &[BlockInfo]) {
+    if blocks.is_empty() {
+        println!("No blocks configured.");
+        return;
+    }
+    for b in blocks {
+        let state = if b.active {
+            "active"
+        } else if b.settings.enabled {
+            "scheduled"
+        } else {
+            "disabled"
+        };
+        let lock = format_lock(&b.lock, b.locked);
+        println!("{}  {:<20}  {:<9}  lock: {}", b.id, b.settings.name, state, lock);
+    }
+}
+
+fn print_block_detail(b: &BlockInfo) {
+    println!("id:            {}", b.id);
+    println!("name:          {}", b.settings.name);
+    println!("enabled:       {}", b.settings.enabled);
+    println!("active:        {}", b.active);
+    println!("mode:          {:?}", b.settings.mode);
+    println!("schedule:      {}", b.settings.schedule);
+    println!("schedule_lock: {}", b.settings.schedule_lock);
+    println!("lock:          {}", format_lock(&b.lock, b.locked));
+    if !b.settings.web_rules.is_empty() {
+        let rules: Vec<String> = b.settings.web_rules.iter().map(ToString::to_string).collect();
+        println!("web_rules:     {}", rules.join(", "));
+    }
+    if !b.settings.app_rules.is_empty() {
+        let rules: Vec<String> = b.settings.app_rules.iter().map(ToString::to_string).collect();
+        println!("app_rules:     {}", rules.join(", "));
+    }
+}
+
+fn format_lock(lock: &LockInfo, engaged: bool) -> String {
+    let base = match lock {
+        LockInfo::None => "none".to_owned(),
+        LockInfo::Until { end } => format!("until {end}"),
+        LockInfo::RandomText { length } => format!("random_text ({length} chars)"),
+        LockInfo::Restart { boot_id } => format!("restart (boot {boot_id})"),
+        LockInfo::Password => "password".to_owned(),
+    };
+    if engaged { format!("{base} [engaged]") } else { base }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_secs("45").unwrap(), 45);
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
+        assert_eq!(parse_duration_secs("1d2h5s").unwrap(), 86_400 + 7200 + 5);
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("10x").is_err());
+        assert!(parse_duration_secs("1h30").is_err());
+    }
+}
