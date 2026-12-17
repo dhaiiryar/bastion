@@ -1,0 +1,206 @@
+//! Versioned IPC protocol types shared between `blockerd` and its clients.
+
+use blocker_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Wire protocol version. Bumped on breaking changes to framing or message schemas.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// First message sent by a client after connecting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub version: u32,
+}
+
+/// Server's response to [`ClientHello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHello {
+    pub version: u32,
+    pub daemon_version: String,
+    pub compatible: bool,
+}
+
+/// Lock specification sent by a client.
+///
+/// Clients never supply raw password hashes or boot ids; the daemon derives those itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LockSpec {
+    None,
+    /// Lock for a positive number of seconds from the daemon's current clock.
+    Timer {
+        duration_secs: i64,
+    },
+    /// Lock until an explicit UTC timestamp.
+    Until {
+        end: Timestamp,
+    },
+    /// Lock requiring the user to type back a daemon-generated random text.
+    RandomText {
+        length: u16,
+    },
+    /// Lock until the machine boots again (daemon captures current boot id).
+    Restart,
+    /// Lock with a password (daemon hashes it with Argon2id and a fresh CSPRNG salt).
+    Password {
+        password: String,
+    },
+}
+
+/// Redacted view of a block's lock, safe to expose to any local client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LockInfo {
+    None,
+    Until { end: Timestamp },
+    RandomText { length: u16 },
+    Restart { boot_id: String },
+    Password,
+}
+
+impl From<&Lock> for LockInfo {
+    fn from(lock: &Lock) -> Self {
+        match lock {
+            Lock::None => Self::None,
+            Lock::Until { end } => Self::Until { end: *end },
+            Lock::RandomText { length } => Self::RandomText { length: *length },
+            Lock::Restart { boot_id } => Self::Restart { boot_id: boot_id.clone() },
+            Lock::Password { .. } => Self::Password,
+        }
+    }
+}
+
+/// Snapshot of a block as returned by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockInfo {
+    pub id: BlockId,
+    pub settings: BlockSettings,
+    pub lock: LockInfo,
+    /// Whether the block is enabled and its schedule is active right now.
+    pub active: bool,
+    /// Whether weakening changes are currently protected by a lock or schedule-lock.
+    pub locked: bool,
+}
+
+impl BlockInfo {
+    pub fn from_block(block: &Block, ctx: &blocker_core::Context<'_>) -> Self {
+        let active = block.is_active(ctx.local);
+        let locked = block.lock.is_engaged(ctx) || (block.settings.schedule_lock && active);
+        Self { id: block.id, settings: block.settings.clone(), lock: LockInfo::from(&block.lock), active, locked }
+    }
+}
+
+/// Proof supplied by a client when attempting a weakening change or unlock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClientProof {
+    #[default]
+    None,
+    RandomText {
+        challenge_id: Uuid,
+        typed: String,
+    },
+    Password {
+        password: String,
+    },
+}
+
+/// Summary returned by [`Request::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub daemon_version: String,
+    pub protocol_version: u32,
+    pub boot_id: String,
+    pub now: Timestamp,
+    pub block_count: usize,
+    pub active_block_count: usize,
+    pub locked_block_count: usize,
+}
+
+/// Request sent from a client to `blockerd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    ListBlocks,
+    GetBlock {
+        id: BlockId,
+    },
+    CreateBlock {
+        settings: BlockSettings,
+        #[serde(default)]
+        lock: Option<LockSpec>,
+    },
+    UpdateBlock {
+        id: BlockId,
+        settings: BlockSettings,
+        #[serde(default)]
+        lock: Option<LockSpec>,
+        #[serde(default)]
+        proof: ClientProof,
+    },
+    SetLock {
+        id: BlockId,
+        lock: LockSpec,
+        #[serde(default)]
+        proof: ClientProof,
+    },
+    DeleteBlock {
+        id: BlockId,
+        #[serde(default)]
+        proof: ClientProof,
+    },
+    Unlock {
+        id: BlockId,
+        #[serde(default)]
+        proof: ClientProof,
+    },
+    RequestRandomTextChallenge {
+        id: BlockId,
+    },
+}
+
+/// Response sent from `blockerd` to a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    Status(DaemonStatus),
+    Blocks { blocks: Vec<BlockInfo> },
+    Block(BlockInfo),
+    Deleted { id: BlockId },
+    RandomTextChallenge { challenge_id: Uuid, block_id: BlockId, text: String },
+    Error { error: ApiError },
+}
+
+/// Structured error returned by the daemon over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApiError {
+    #[error("block `{id}` not found")]
+    NotFound { id: BlockId },
+    #[error("invalid request: {message}")]
+    InvalidInput { message: String },
+    #[error("validation error: {source}")]
+    Validation {
+        #[from]
+        source: ValidationError,
+    },
+    #[error("lock error: {source}")]
+    Lock {
+        #[from]
+        source: LockError,
+    },
+    #[error("{source}")]
+    Policy {
+        #[from]
+        source: PolicyError,
+    },
+    #[error("random-text challenge not found or already used")]
+    ChallengeNotFound,
+    #[error("unsupported protocol version {client} (daemon supports {server})")]
+    UnsupportedVersion { client: u32, server: u32 },
+    #[error("internal daemon error: {message}")]
+    Internal { message: String },
+}
