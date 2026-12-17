@@ -305,15 +305,31 @@ fn validate_host(host: &str) -> Result<(), RuleError> {
 }
 
 fn strip_scheme(input: &str) -> &str {
-    input.find("://").map_or(input, |i| &input[i + 3..])
+    let Some(sep) = input.find("://") else {
+        return input;
+    };
+    let prefix = &input[..sep];
+    // RFC 3986 section 3.1: scheme must precede any path/query/fragment delimiter.
+    if prefix.contains(['/', '?', '#']) || !is_valid_scheme(prefix) {
+        return input;
+    }
+    &input[sep + 3..]
+}
+
+fn is_valid_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn path_has_prefix(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Lowercases and decodes percent-encoded unreserved characters (RFC 3986 section 2.3),
-/// which are equivalent to their literal form.
+/// Lowercases, collapses consecutive slashes, and decodes percent-encoded unreserved
+/// characters (RFC 3986 section 2.3), which are equivalent to their literal form.
 fn normalize_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = String::with_capacity(path.len());
@@ -330,6 +346,10 @@ fn normalize_path(path: &str) -> String {
             continue;
         }
         let ch = path[i..].chars().next().expect("index is on a char boundary");
+        if ch == '/' && out.ends_with('/') {
+            i += 1;
+            continue;
+        }
         out.extend(ch.to_lowercase());
         i += ch.len_utf8();
     }
@@ -466,9 +486,27 @@ mod tests {
         assert!(!rule.matches_url("https://youtube.com/shortsfoo"));
         assert!(!rule.matches_url("https://youtube.com/watch?v=shorts"));
         assert!(!rule.matches_url("https://m.youtube.com/shorts"));
+        assert!(rule.matches_url("https://youtube.com//shorts"));
+        assert!(rule.matches_url("https://youtube.com///shorts/abc"));
+        assert!(rule.matches_url("https://youtube.com/shorts//abc"));
         assert!(!rule.matches_domain("youtube.com"));
         assert!(rule.touches_domain("www.youtube.com"));
         assert!(web("*.youtube.com/shorts").matches_url("https://m.youtube.com/shorts/x"));
+    }
+
+    #[test]
+    fn scheme_only_stripped_before_delimiters() {
+        let parsed = ParsedUrl::parse("youtube.com/watch?next=https://docs.rs").unwrap();
+        assert_eq!(parsed.host, "youtube.com");
+        assert_eq!(parsed.path, "/watch");
+        assert!(!web("docs.rs").matches_url("youtube.com/watch?next=https://docs.rs"));
+        assert!(web("youtube.com").matches_url("youtube.com/watch?next=https://docs.rs"));
+
+        let parsed = ParsedUrl::parse("example.com/https://foo").unwrap();
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.path, "/https:/foo");
+        assert!(!web("foo").matches_url("example.com/https://foo"));
+        assert!(web("example.com").matches_url("example.com/https://foo"));
     }
 
     #[test]

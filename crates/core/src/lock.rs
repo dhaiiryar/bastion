@@ -69,6 +69,10 @@ pub enum LockError {
     ShortSalt,
     #[error("password hashing failed: {0}")]
     Hash(String),
+    #[error("invalid password hash")]
+    InvalidHash,
+    #[error("restart lock boot id must not be empty")]
+    EmptyBootId,
 }
 
 impl Lock {
@@ -109,7 +113,14 @@ impl Lock {
     pub fn validate(&self) -> Result<(), LockError> {
         match self {
             Self::RandomText { length } => Self::random_text(*length).map(drop),
-            _ => Ok(()),
+            Self::Password { hash } => PasswordHash::new(hash).map(|_| ()).map_err(|_| LockError::InvalidHash),
+            Self::Restart { boot_id } => {
+                if boot_id.trim().is_empty() {
+                    return Err(LockError::EmptyBootId);
+                }
+                Ok(())
+            }
+            Self::None | Self::Until { .. } => Ok(()),
         }
     }
 
@@ -285,5 +296,13 @@ mod tests {
         assert_eq!(none, Lock::None);
         let bad: Lock = serde_json::from_str(r#"{"kind":"random_text","length":1}"#).unwrap();
         assert!(bad.validate().is_err());
+        let bad_pw: Lock = serde_json::from_str(r#"{"kind":"password","hash":"not-a-phc-hash"}"#).unwrap();
+        assert_eq!(bad_pw.validate(), Err(LockError::InvalidHash));
+        let bad_boot: Lock = serde_json::from_str(r#"{"kind":"restart","boot_id":"  "}"#).unwrap();
+        assert_eq!(bad_boot.validate(), Err(LockError::EmptyBootId));
+        let good_pw = Lock::password("secret", SALT).unwrap();
+        assert_eq!(good_pw.validate(), Ok(()));
+        let good_boot = Lock::Restart { boot_id: "boot-1".into() };
+        assert_eq!(good_boot.validate(), Ok(()));
     }
 }

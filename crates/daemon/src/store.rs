@@ -2,10 +2,12 @@
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use blocker_core::{Block, BlockId};
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
+
+const SCHEMA_VERSION: i32 = 1;
 
 #[derive(Debug)]
 pub struct Store {
@@ -26,14 +28,43 @@ impl Store {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
-            CREATE TABLE IF NOT EXISTS blocks (
-                id TEXT PRIMARY KEY,
-                data TEXT NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
             ",
         )
-        .context("failed to initialise SQLite schema")?;
+        .context("failed to configure SQLite pragmas")?;
+
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("failed to read SQLite schema version")?;
+        match version {
+            0 => {
+                conn.execute_batch(&format!(
+                    "
+                    CREATE TABLE IF NOT EXISTS blocks (
+                        id TEXT PRIMARY KEY,
+                        data TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    PRAGMA user_version = {SCHEMA_VERSION};
+                    "
+                ))
+                .context("failed to initialise SQLite schema")?;
+            }
+            SCHEMA_VERSION => {
+                conn.execute_batch(
+                    "
+                    CREATE TABLE IF NOT EXISTS blocks (
+                        id TEXT PRIMARY KEY,
+                        data TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    ",
+                )
+                .context("failed to verify SQLite schema")?;
+            }
+            other => {
+                bail!("unsupported SQLite schema version {other} (supported version: {SCHEMA_VERSION})");
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -72,5 +103,33 @@ impl Store {
             .execute("DELETE FROM blocks WHERE id = ?1", params![id.to_string()])
             .context("failed to delete block")?;
         Ok(changed > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn sets_and_checks_schema_version() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.db");
+
+        let store = Store::open(&db).unwrap();
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(store);
+
+        // Re-opening at the current schema version succeeds.
+        assert!(Store::open(&db).is_ok());
+
+        // An unsupported future schema version fails with a clear error.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        drop(conn);
+        let err = Store::open(&db).unwrap_err();
+        assert!(err.to_string().contains("unsupported SQLite schema version 99"));
     }
 }

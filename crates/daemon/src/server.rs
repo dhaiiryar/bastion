@@ -1,5 +1,6 @@
 //! Unix-socket listener and per-connection request loop.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,11 @@ pub async fn serve(
 
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind Unix socket `{}`", socket_path.display()))?;
-    info!(socket = %socket_path.display(), "blockerd listening");
+    // Allow unprivileged local clients when running as root; restrict to owner in dev mode.
+    let mode = if rustix::process::geteuid().is_root() { 0o666 } else { 0o600 };
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("failed to set permissions on `{}`", socket_path.display()))?;
+    info!(socket = %socket_path.display(), mode = format_args!("{mode:#o}"), "blockerd listening");
 
     loop {
         tokio::select! {

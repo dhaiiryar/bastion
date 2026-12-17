@@ -1,5 +1,6 @@
 //! End-to-end integration tests driving a real `blockerd` process over Unix IPC.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -76,6 +77,9 @@ async fn timer_lock_policy_and_persistence_across_restart() {
 
     // 1. Start daemon and create a block.
     let daemon = DaemonProcess::spawn(&socket, &db, Some("boot-test-1")).await;
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    let expected_mode = if rustix::process::geteuid().is_root() { 0o666 } else { 0o600 };
+    assert_eq!(mode, expected_mode, "unexpected socket permissions: {mode:#o}");
     let mut client = Client::connect(&socket).await.unwrap();
 
     let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
