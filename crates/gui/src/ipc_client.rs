@@ -12,6 +12,9 @@ use bastion_ipc::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+const SYSTEM_SOCKET_PATH: &str = "/var/run/bastiond/bastiond.sock";
+#[cfg(all(unix, not(target_os = "macos")))]
 const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
 
 /// Error returned by [`update_block`], distinguishing interactive lock rejections from other failures.
@@ -46,7 +49,8 @@ pub struct StatsSnapshot {
     pub breaks: Vec<BreakStatus>,
 }
 
-/// Discovers the `bastiond` Unix socket path using the same order as `bastionctl`.
+/// Discovers the `bastiond` IPC socket path using the same order as `bastionctl`.
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
     if rustix::process::geteuid().is_root() {
@@ -66,6 +70,12 @@ pub fn default_socket_path() -> PathBuf {
     } else {
         dev_path
     }
+}
+
+/// Returns the default `bastiond` named pipe path on Windows.
+#[cfg(windows)]
+pub fn default_socket_path() -> PathBuf {
+    PathBuf::from(r"\\.\pipe\bastiond")
 }
 
 /// Parses a human duration string (e.g. `30s`, `15m`, `2h`, `1h30m`, `1d2h5s`, or plain seconds).
@@ -389,6 +399,28 @@ pub async fn report_window_usage(
 
 #[cfg(test)]
 mod tests {
+    use super::parse_duration_secs;
+
+    #[test]
+    fn parses_durations_matching_bastionctl() {
+        assert_eq!(parse_duration_secs("45").unwrap(), 45);
+        assert_eq!(parse_duration_secs(" 30s ").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("2H").unwrap(), 7200);
+        assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
+        assert_eq!(parse_duration_secs("1d2h5s").unwrap(), 86_400 + 7200 + 5);
+
+        assert!(parse_duration_secs("").is_err());
+        assert!(parse_duration_secs("   ").is_err());
+        assert!(parse_duration_secs("10x").is_err());
+        assert!(parse_duration_secs("1h30").is_err());
+        assert!(parse_duration_secs("m").is_err());
+        assert!(parse_duration_secs("999999999999999999d").is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
     use bastion_core::{BreakPhase, Mode, UsageEntry};
     use bastion_ipc::{
         ApiError, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, LockInfo, PROTOCOL_VERSION,
@@ -455,23 +487,6 @@ mod tests {
                 write_frame(&mut write_half, &resp).await.expect("write response");
             }
         })
-    }
-
-    #[test]
-    fn parses_durations_matching_bastionctl() {
-        assert_eq!(parse_duration_secs("45").unwrap(), 45);
-        assert_eq!(parse_duration_secs(" 30s ").unwrap(), 30);
-        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
-        assert_eq!(parse_duration_secs("2H").unwrap(), 7200);
-        assert_eq!(parse_duration_secs("1h30m").unwrap(), 5400);
-        assert_eq!(parse_duration_secs("1d2h5s").unwrap(), 86_400 + 7200 + 5);
-
-        assert!(parse_duration_secs("").is_err());
-        assert!(parse_duration_secs("   ").is_err());
-        assert!(parse_duration_secs("10x").is_err());
-        assert!(parse_duration_secs("1h30").is_err());
-        assert!(parse_duration_secs("m").is_err());
-        assert!(parse_duration_secs("999999999999999999d").is_err());
     }
 
     #[tokio::test]

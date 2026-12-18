@@ -15,17 +15,28 @@ anyhow.workspace = true
 bastion-core.workspace = true
 bastion-ipc.workspace = true
 bastion-platform.workspace = true
-bastion-platform-linux.workspace = true
+bastion-platform-common.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bastion-platform-linux.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bastion-platform-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+bastion-platform-windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

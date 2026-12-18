@@ -1,16 +1,18 @@
 # Bastion
 
-A Cold Turkey-style distraction blocker for Linux written in Rust.
+A Cold Turkey-style distraction blocker for Linux, macOS, and Windows written in Rust.
 The licence is not yet finalised.
 
 ## Workspace layout
 
 - `crates/core`: Pure domain model, rule matching, weekly schedules, locks, and change policy (no I/O).
-- `crates/ipc`: Versioned newline-delimited JSON protocol and async Unix-socket helpers.
+- `crates/ipc`: Versioned newline-delimited JSON protocol and async Unix-socket and Windows named-pipe helpers.
 - `crates/daemon`: `bastiond`, the state-owning daemon with SQLite persistence and `SO_PEERCRED` peer logging.
 - `crates/cli`: `bastionctl`, the command-line client for `bastiond`.
 - `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
 - `packaging/systemd/bastiond.service`: Systemd unit template with `Restart=always` and `RefuseManualStop=yes`.
+- `packaging/macos/`: macOS LaunchDaemon plist, entitlements template, and `install-macos.sh` installer.
+- `packaging/windows/`: Windows PowerShell scheduled-task installer (`install-windows.ps1`).
 
 ## Build and test
 
@@ -18,6 +20,13 @@ The licence is not yet finalised.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+On macOS and Windows, exclude the Linux-only `bastion-pam` and `bastion-platform-linux` crates:
+
+```bash
+cargo clippy --workspace --exclude bastion-pam --exclude bastion-platform-linux --all-targets -- -D warnings
+cargo test --workspace --exclude bastion-pam --exclude bastion-platform-linux
 ```
 
 ## Running in development mode
@@ -104,6 +113,38 @@ curl -fsSL https://raw.githubusercontent.com/dhaiiryar/bastion/main/packaging/in
 ```
 
 You can also remove the package directly with `sudo apt remove bastion`, `sudo dnf remove bastion`, `sudo zypper remove bastion`, or `sudo pacman -R bastion`.
+
+### macOS
+
+Build the release binaries and install them along with the `com.bastion.daemon` LaunchDaemon:
+
+```bash
+cargo build --release --locked --workspace --exclude bastion-pam --exclude bastion-platform-linux
+sudo ./packaging/macos/install-macos.sh
+```
+
+`packaging/macos/entitlements.plist` documents the Endpoint Security and Network Extension entitlements required for signed and notarized distribution.
+To uninstall once all locks are clear, run:
+
+```bash
+sudo ./packaging/macos/install-macos.sh --uninstall
+```
+
+### Windows
+
+Build the release binaries and run the installer from an elevated PowerShell prompt:
+
+```powershell
+cargo build --release --locked --workspace --exclude bastion-pam --exclude bastion-platform-linux
+.\packaging\windows\install-windows.ps1
+```
+
+The script installs binaries to `$env:ProgramFiles\Bastion`, prepares `$env:ProgramData\Bastion`, and registers and starts the `bastiond` SYSTEM scheduled task.
+To uninstall once all locks are clear, run:
+
+```powershell
+.\packaging\windows\install-windows.ps1 -Uninstall
+```
 
 ## Packaging
 

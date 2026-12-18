@@ -299,6 +299,8 @@ pub(super) const fn format_session_locker_kind(kind: SessionLockerKind) -> &'sta
     match kind {
         SessionLockerKind::None => "none",
         SessionLockerKind::Logind => "logind",
+        SessionLockerKind::MacosSession => "macos_session",
+        SessionLockerKind::WindowsSession => "windows_session",
     }
 }
 

@@ -6,56 +6,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bastion_platform::PlatformError;
+pub use bastion_platform_common::doh::{DOH_IPV4, DOH_IPV6};
 
 /// Name of the `inet` nftables table managed by `bastion`.
 pub const TABLE_NAME: &str = "bastion";
 
 /// Socket `SO_MARK` / `meta mark` value used by the local DNS forwarder to bypass redirection.
 pub const BYPASS_FWMARK: u32 = 0x0000_b10c;
-
-/// Well-known public DNS-over-HTTPS resolver IPv4 addresses blocked on port 443.
-pub const DOH_IPV4: &[&str] = &[
-    // Cloudflare
-    "1.1.1.1",
-    "1.0.0.1",
-    // Google
-    "8.8.8.8",
-    "8.8.4.4",
-    // Quad9
-    "9.9.9.9",
-    "149.112.112.112",
-    // OpenDNS
-    "208.67.222.222",
-    "208.67.220.220",
-    // AdGuard
-    "94.140.14.14",
-    "94.140.15.15",
-    // NextDNS
-    "45.90.28.0",
-    "45.90.30.0",
-];
-
-/// Well-known public DNS-over-HTTPS resolver IPv6 addresses blocked on port 443.
-pub const DOH_IPV6: &[&str] = &[
-    // Cloudflare
-    "2606:4700:4700::1111",
-    "2606:4700:4700::1001",
-    // Google
-    "2001:4860:4860::8888",
-    "2001:4860:4860::8844",
-    // Quad9
-    "2620:fe::fe",
-    "2620:fe::9",
-    // OpenDNS
-    "2620:119:35::35",
-    "2620:119:53::53",
-    // AdGuard
-    "2a10:50c0::ad1:ff",
-    "2a10:50c0::ad2:ff",
-    // NextDNS
-    "2a07:a8c0::",
-    "2a07:a8c1::",
-];
 
 /// Renders an atomic, idempotent nftables script that redirects DNS and blocks DoT/DoH bypasses.
 pub fn render_ruleset(ipv4_dns_port: u16, ipv6_dns_port: Option<u16>, fwmark: u32) -> String {

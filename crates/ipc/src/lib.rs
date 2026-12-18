@@ -18,12 +18,15 @@ pub use protocol::{
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use tokio::io::BufReader;
+    #[cfg(unix)]
     use tokio::net::UnixStream;
     use uuid::Uuid;
 
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handshake_and_round_trip() {
         let (server_stream, client_stream) = UnixStream::pair().unwrap();
@@ -52,6 +55,7 @@ mod tests {
         server_task.await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handshake_rejects_mismatched_version() {
         let (server_stream, mut client_stream) = UnixStream::pair().unwrap();

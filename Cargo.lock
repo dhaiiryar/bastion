@@ -366,7 +366,10 @@ dependencies = [
  "bastion-core",
  "bastion-ipc",
  "bastion-platform",
+ "bastion-platform-common",
  "bastion-platform-linux",
+ "bastion-platform-macos",
+ "bastion-platform-windows",
  "clap",
  "getrandom 0.4.4",
  "jiff",
@@ -389,6 +392,8 @@ dependencies = [
  "bastion-ipc",
  "bastion-platform",
  "bastion-platform-linux",
+ "bastion-platform-macos",
+ "bastion-platform-windows",
  "clap",
  "iced",
  "jiff",
@@ -424,6 +429,8 @@ dependencies = [
  "bastion-ipc",
  "bastion-platform",
  "bastion-platform-linux",
+ "bastion-platform-macos",
+ "bastion-platform-windows",
  "clap",
  "jiff",
  "rustix 1.1.6",
@@ -457,19 +464,68 @@ dependencies = [
 ]
 
 [[package]]
-name = "bastion-platform-linux"
+name = "bastion-platform-common"
 version = "0.1.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
  "hickory-proto",
  "jiff",
- "libc",
  "ring",
+ "socket2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bastion-platform-linux"
+version = "0.1.0"
+dependencies = [
+ "bastion-core",
+ "bastion-platform",
+ "bastion-platform-common",
+ "hickory-proto",
+ "jiff",
+ "libc",
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "socket2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bastion-platform-macos"
+version = "0.1.0"
+dependencies = [
+ "bastion-core",
+ "bastion-platform",
+ "bastion-platform-common",
+ "hickory-proto",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bastion-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "bastion-core",
+ "bastion-platform",
+ "bastion-platform-common",
+ "hickory-proto",
+ "jiff",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

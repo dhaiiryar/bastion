@@ -1,5 +1,6 @@
-//! Unix-socket listener and per-connection request loop.
+//! IPC listener (Unix sockets on Unix, named pipes on Windows) and per-connection request loop.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,11 @@ use bastion_platform::{
     SessionLocker, SessionLockerStatus, TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
     WindowTrackerStatus,
 };
-use tokio::io::BufReader;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::ServerOptions;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tracing::{debug, error, info, warn};
 
@@ -156,6 +160,7 @@ pub(crate) async fn repair_policy(
     .map_err(|err| PlatformError::Unavailable(format!("enforcer repair task panicked: {err}")))?
 }
 
+#[cfg(unix)]
 pub async fn serve(
     socket_path: &Path,
     state: Arc<Mutex<DaemonState>>,
@@ -178,7 +183,7 @@ pub async fn serve(
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("failed to bind Unix socket `{}`", socket_path.display()))?;
     // Allow unprivileged local clients when running as root; restrict to owner in dev mode.
-    let mode = if rustix::process::geteuid().is_root() { 0o666 } else { 0o600 };
+    let mode = if crate::platform::is_privileged() { 0o666 } else { 0o600 };
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode))
         .with_context(|| format!("failed to set permissions on `{}`", socket_path.display()))?;
     info!(socket = %socket_path.display(), mode = format_args!("{mode:#o}"), "bastiond listening");
@@ -188,12 +193,22 @@ pub async fn serve(
             accept = listener.accept() => {
                 match accept {
                     Ok((stream, _addr)) => {
+                        let peer_uid = match stream.peer_cred() {
+                            Ok(cred) => {
+                                info!(uid = cred.uid(), gid = cred.gid(), pid = ?cred.pid(), "client connected");
+                                cred.uid()
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "failed to read peer credentials via SO_PEERCRED");
+                                rustix::process::geteuid().as_raw()
+                            }
+                        };
                         let state = Arc::clone(&state);
                         let enforcers = enforcers.clone();
                         let apply_lock = Arc::clone(&apply_lock);
                         let schedule_notify = Arc::clone(&schedule_notify);
                         tokio::spawn(async move {
-                            handle_connection(stream, state, enforcers, apply_lock, schedule_notify).await;
+                            handle_stream(stream, peer_uid, state, enforcers, apply_lock, schedule_notify).await;
                         });
                     }
                     Err(err) => {
@@ -219,25 +234,66 @@ pub async fn serve(
     Ok(())
 }
 
-async fn handle_connection(
-    stream: UnixStream,
+#[cfg(windows)]
+pub async fn serve(
+    socket_path: &Path,
     state: Arc<Mutex<DaemonState>>,
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
     schedule_notify: Arc<Notify>,
-) {
-    let peer_uid = match stream.peer_cred() {
-        Ok(cred) => {
-            info!(uid = cred.uid(), gid = cred.gid(), pid = ?cred.pid(), "client connected");
-            cred.uid()
-        }
-        Err(err) => {
-            warn!(error = %err, "failed to read peer credentials via SO_PEERCRED");
-            rustix::process::geteuid().as_raw()
-        }
-    };
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(socket_path)
+        .with_context(|| format!("failed to create named pipe `{}`", socket_path.display()))?;
+    info!(pipe = %socket_path.display(), "bastiond listening");
 
-    let (read_half, mut write_half) = stream.into_split();
+    loop {
+        tokio::select! {
+            accept = server.connect() => {
+                match accept {
+                    Ok(()) => {
+                        let connected_client = server;
+                        server = ServerOptions::new()
+                            .create(socket_path)
+                            .with_context(|| format!("failed to create named pipe instance `{}`", socket_path.display()))?;
+                        let state = Arc::clone(&state);
+                        let enforcers = enforcers.clone();
+                        let apply_lock = Arc::clone(&apply_lock);
+                        let schedule_notify = Arc::clone(&schedule_notify);
+                        tokio::spawn(async move {
+                            handle_stream(connected_client, 0, state, enforcers, apply_lock, schedule_notify).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to accept named pipe connection");
+                    }
+                }
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    info!("shutdown requested; stopping named pipe listener");
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_stream<S>(
+    stream: S,
+    peer_uid: u32,
+    state: Arc<Mutex<DaemonState>>,
+    enforcers: Enforcers,
+    apply_lock: Arc<AsyncMutex<()>>,
+    schedule_notify: Arc<Notify>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     if let Err(err) = server_handshake(&mut reader, &mut write_half, env!("CARGO_PKG_VERSION")).await {

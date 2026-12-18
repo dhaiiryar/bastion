@@ -37,10 +37,11 @@ pub use browser_process::{ProcfsBrowserController, classify_browser_name, detect
 pub use clock_guard::{BoottimeClockGuard, LinuxClockGuard};
 pub use desktop::{DesktopResolver, parse_desktop_entry};
 pub use dns::{
-    DEFAULT_BLOCKED_TTL_SECS, DEFAULT_DNS_PORT, DnsConfig, DnsForwarder, discover_upstreams, parse_resolv_conf,
+    DEFAULT_BLOCKED_TTL_SECS, DEFAULT_DNS_PORT, DnsConfig, DnsForwarder, discover_upstreams, linux_dns_config,
+    parse_resolv_conf,
 };
 pub use fanotify::{FanotifyAppBlocker, FanotifyEventMeta, parse_event_metadata, parse_executable_mount_points};
-pub use hosts::{BEGIN_MARKER, DEFAULT_HOSTS_PATH, END_MARKER, HostsWebBlocker, render_hosts};
+pub use hosts::{BEGIN_MARKER, DEFAULT_HOSTS_PATH, END_MARKER, HostsWebBlocker, linux_hosts_blocker, render_hosts};
 pub use immutable::{get_immutable, set_immutable, set_immutable_best_effort};
 pub use nftables::{
     BYPASS_FWMARK, DOH_IPV4, DOH_IPV6, NftRunner, NftablesFirewall, SystemNftRunner, TABLE_NAME, render_ruleset,

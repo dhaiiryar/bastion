@@ -17,7 +17,8 @@
 //!   so `/Shorts` and `/%73horts` cannot slip past.
 //!   Path rules never block a whole host at the DNS level.
 //! - Keywords match case-insensitively as substrings of the host (DNS level) or the whole URL.
-//! - App rules: a value starting with `/` is an executable path; prefixed rules target
+//! - App rules: a value starting with `/` or a Windows absolute path (`C:\...`, `C:/...`,
+//!   `\\server\share\...`) is an executable path; prefixed rules target
 //!   binaries by SHA-256 (`sha256:`), Flatpak (`flatpak:`), Snap (`snap:`),
 //!   `AppImage` (`appimage:`), or `.desktop` ID (`desktop:`); anything else is a
 //!   process name (see [`AppRule::matches_identity`]).
@@ -253,7 +254,7 @@ impl AppRule {
     /// Matches against a full [`AppIdentity`].
     pub fn matches_identity(&self, id: &AppIdentity<'_>) -> bool {
         match self {
-            Self::ExePath(rule) => id.exe.is_some_and(|e| e == Path::new(rule)),
+            Self::ExePath(rule) => id.exe.is_some_and(|e| matches_exe_path(rule, e)),
             Self::ProcessName(rule) => {
                 let truncated_match = id.comm.len() == COMM_LEN && rule.starts_with(id.comm);
                 let exe_name_match = id.exe.and_then(Path::file_name).is_some_and(|file| file == rule.as_str());
@@ -288,7 +289,7 @@ impl FromStr for AppRule {
         if input.is_empty() {
             return Err(RuleError::Empty);
         }
-        if input.starts_with('/') {
+        if input.starts_with('/') || is_windows_abs_path(input) {
             return Ok(Self::ExePath(input.to_owned()));
         }
         if let Some(rest) = input.strip_prefix(SHA256_PREFIX) {
@@ -340,6 +341,47 @@ impl fmt::Display for AppRule {
             Self::Desktop(id) => write!(f, "{DESKTOP_PREFIX}{id}"),
         }
     }
+}
+
+fn is_windows_abs_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    let is_unc = path
+        .strip_prefix(r"\\")
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['\\', '/']) && rest.contains(['\\', '/']));
+    is_drive_abs || is_unc
+}
+
+fn normalize_windows_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars();
+    if path.starts_with(r"\\") {
+        out.push_str(r"\\");
+        chars.next();
+        chars.next();
+    }
+    for ch in chars {
+        let mapped = if ch == '/' { '\\' } else { ch };
+        if mapped == '\\' && out.ends_with('\\') {
+            continue;
+        }
+        out.extend(mapped.to_lowercase());
+    }
+    if out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+fn matches_exe_path(rule: &str, exe: &Path) -> bool {
+    if is_windows_abs_path(rule) {
+        let Some(exe_str) = exe.to_str() else {
+            return false;
+        };
+        return is_windows_abs_path(exe_str) && normalize_windows_path(exe_str) == normalize_windows_path(rule);
+    }
+    exe == Path::new(rule)
 }
 
 fn parse_sha256_rule(rest: &str) -> Result<AppRule, RuleError> {
@@ -890,5 +932,44 @@ mod tests {
         assert!(
             utf8_desktop.matches_identity(&AppIdentity { desktop_id: Some("🦀a🦀.desktop"), ..Default::default() })
         );
+    }
+
+    #[test]
+    fn windows_exe_path_parses_round_trips_and_matches_case_insensitively() {
+        let cases =
+            [r"C:\Program Files\Steam\steam.exe", "C:/Games/App/game.exe", r"\\fileserver\apps\Steam\steam.exe"];
+        for raw in cases {
+            let rule: AppRule = raw.parse().unwrap();
+            assert_eq!(rule, AppRule::ExePath(raw.to_owned()));
+            assert_eq!(rule.to_string(), raw);
+            let json = serde_json::to_string(&rule).unwrap();
+            let back: AppRule = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, rule);
+        }
+
+        // Non-absolute drive-relative or unknown prefixes remain ProcessName.
+        assert_eq!("C:relative.exe".parse::<AppRule>().unwrap(), AppRule::ProcessName("C:relative.exe".into()));
+        assert_eq!(r"\\serveronly".parse::<AppRule>().unwrap(), AppRule::ProcessName(r"\\serveronly".into()));
+
+        // Drive-letter matching: case-insensitive and `/` vs `\` normalized.
+        let win_rule: AppRule = r"C:\Program Files\Steam\Steam.exe".parse().unwrap();
+        assert!(win_rule.matches(Some(Path::new(r"c:\program files\steam\steam.exe")), "steam.exe"));
+        assert!(win_rule.matches(Some(Path::new("c:/program files//steam/STEAM.EXE")), "steam.exe"));
+        assert!(win_rule.matches(Some(Path::new(r"C:\Program Files\Steam\Steam.exe\")), "steam.exe"));
+        assert!(!win_rule.matches(Some(Path::new(r"D:\Program Files\Steam\Steam.exe")), "steam.exe"));
+        assert!(!win_rule.matches(Some(Path::new("/c/Program Files/Steam/Steam.exe")), "steam.exe"));
+        assert!(!win_rule.matches(None, "steam.exe"));
+
+        // UNC matching: case-insensitive and `/` vs `\` normalized.
+        let unc_rule: AppRule = r"\\Fileserver\Apps\Game.exe".parse().unwrap();
+        assert!(unc_rule.matches(Some(Path::new(r"\\FILESERVER\apps\game.exe")), "game.exe"));
+        assert!(unc_rule.matches(Some(Path::new(r"\\fileserver/apps//GAME.EXE")), "game.exe"));
+        assert!(!unc_rule.matches(Some(Path::new(r"\\other\apps\game.exe")), "game.exe"));
+        assert!(!unc_rule.matches(Some(Path::new("//fileserver/apps/game.exe")), "game.exe"));
+
+        // Unix path matching remains strictly case-sensitive.
+        let unix_rule: AppRule = "/usr/bin/Steam".parse().unwrap();
+        assert!(unix_rule.matches(Some(Path::new("/usr/bin/Steam")), "Steam"));
+        assert!(!unix_rule.matches(Some(Path::new("/usr/bin/steam")), "steam"));
     }
 }

@@ -12,8 +12,7 @@ use bastion_core::{
     FrozenMode, Mode, Schedule, WebRule, format_local_date, validate_date,
 };
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
-use bastion_platform::{ActiveWindow, ActiveWindowTracker as _};
-use bastion_platform_linux::LinuxWindowTracker;
+use bastion_platform::{ActiveWindow, ActiveWindowTracker};
 use iced::{Size, Subscription, Task, Theme, window};
 use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
@@ -814,14 +813,37 @@ pub struct BastionApp {
     pub stats_loading: bool,
     pub stats_error: Option<String>,
     pub skipping_break: Option<BlockId>,
-    pub window_tracker: Arc<LinuxWindowTracker>,
+    pub window_tracker: Arc<dyn ActiveWindowTracker>,
     pub polling_window: bool,
     pub banner: Option<Banner>,
+}
+
+fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(bastion_platform_linux::LinuxWindowTracker::detect())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(bastion_platform_macos::MacosWindowTracker::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(bastion_platform_windows::WindowsWindowTracker::new())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Arc::new(bastion_platform::NoopWindowTracker::new())
+    }
 }
 
 impl BastionApp {
     /// Initializes application state, opens the main window unless `start_minimized`, and fetches daemon status.
     pub fn boot(socket: PathBuf, start_minimized: bool) -> (Self, Task<Message>) {
+        let tray_supported = tray::IS_SUPPORTED;
+        let open_window = !start_minimized || !tray_supported;
+        let banner = (start_minimized && !tray_supported)
+            .then(|| Banner::error("System tray is not supported on this platform; opened main window instead."));
         let mut app = Self {
             socket_path: socket,
             main_window: None,
@@ -831,7 +853,7 @@ impl BastionApp {
             refreshing: true,
             tray_handle: None,
             last_tray_summary: None,
-            tray_available: true,
+            tray_available: tray_supported,
             start_minimized,
             expanded_blocks: BTreeSet::new(),
             editor: EditorState::new_blank(),
@@ -846,13 +868,13 @@ impl BastionApp {
             stats_loading: false,
             stats_error: None,
             skipping_break: None,
-            window_tracker: Arc::new(LinuxWindowTracker::detect()),
+            window_tracker: detect_window_tracker(),
             polling_window: false,
-            banner: None,
+            banner,
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
-        if !start_minimized {
+        if open_window {
             let (id, open_task) = window::open(main_window_settings());
             app.main_window = Some(id);
             tasks.push(open_task.map(Message::WindowOpened));
@@ -2145,9 +2167,22 @@ mod tests {
         AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION,
         SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
     };
-    use bastion_platform_linux::SystemWindowCommandRunner;
+    use bastion_platform::{NoopWindowTracker, PlatformError};
 
     use super::*;
+
+    #[derive(Debug)]
+    struct ActiveMockWindowTracker;
+
+    impl ActiveWindowTracker for ActiveMockWindowTracker {
+        fn active_window(&self) -> Result<Option<ActiveWindow>, PlatformError> {
+            Ok(None)
+        }
+
+        fn status(&self) -> WindowTrackerStatus {
+            WindowTrackerStatus { kind: WindowTrackerKind::Hyprland, active: true, detail: None }
+        }
+    }
 
     fn test_app() -> BastionApp {
         BastionApp {
@@ -2174,10 +2209,7 @@ mod tests {
             stats_loading: false,
             stats_error: None,
             skipping_break: None,
-            window_tracker: Arc::new(LinuxWindowTracker::with_runner(
-                WindowTrackerKind::None,
-                SystemWindowCommandRunner,
-            )),
+            window_tracker: Arc::new(NoopWindowTracker::new()),
             polling_window: false,
             banner: None,
         }
@@ -3033,8 +3065,7 @@ mod tests {
         assert!(!app.polling_window);
 
         // When GUI tracker is active, should_poll_window depends on daemon's window_tracker.active.
-        app.window_tracker =
-            Arc::new(LinuxWindowTracker::with_runner(WindowTrackerKind::Hyprland, SystemWindowCommandRunner));
+        app.window_tracker = Arc::new(ActiveMockWindowTracker);
 
         let mut active_daemon_status = sample_status(0, 0, 0);
         active_daemon_status.window_tracker =
