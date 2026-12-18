@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-version:
+    name: Validate version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve and validate release version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag '$TAG' must start with 'v' (e.g. v0.1.0)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          if [[ -z "$VERSION" ]]; then
+            echo "Resolved version is empty for tag '$TAG'" >&2
+            exit 1
+          fi
+
+          python3 - "$VERSION" <<'PY'
+          import json
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          cargo_ver = cargo.get("workspace", {}).get("package", {}).get("version")
+          if cargo_ver != expected:
+              raise SystemExit(f"Cargo.toml workspace version '{cargo_ver}' != '{expected}'")
+
+          with open("extension/package.json", "r", encoding="utf-8") as f:
+              ext_ver = json.load(f).get("version")
+          if ext_ver != expected:
+              raise SystemExit(f"extension/package.json version '{ext_ver}' != '{expected}'")
+
+          print(f"Validated version {expected} across Cargo.toml and extension/package.json")
+          PY
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-extension:
+    name: Build extension
+    needs: validate-version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: extension/pnpm-lock.yaml
+
+      - name: Install extension dependencies
+        working-directory: extension
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck extension
+        working-directory: extension
+        run: pnpm run typecheck
+
+      - name: Build extension
+        working-directory: extension
+        run: pnpm run build
+
+      - name: Run extension tests
+        working-directory: extension
+        run: pnpm test
+
+      - name: Package Chrome and Firefox extension archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.validate-version.outputs.version }}"
+          OUT_DIR="${PWD}/release-assets"
+          mkdir -p "$OUT_DIR"
+          (cd extension/dist/chrome && zip -r -X "${OUT_DIR}/bastion-extension-chrome-v${VER}.zip" .)
+          (cd extension/dist/firefox && zip -r -X "${OUT_DIR}/bastion-extension-firefox-v${VER}.xpi" .)
+
+      - name: Upload extension-dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extension-dist
+          path: |
+            extension/dist
+            release-assets/bastion-extension-chrome-v*.zip
+            release-assets/bastion-extension-firefox-v*.xpi
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: [validate-version, build-extension]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            os: ubuntu-24.04
+          - arch: aarch64
+            deb_arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.tag }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI and PAM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libgl-dev \
+            libpam0g-dev \
+            libdbus-1-dev \
+            pkg-config
+
+      - name: Build workspace release binaries
+        run: cargo build --release --locked --workspace
+
+      - name: Download extension-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+
+      - name: Build .deb and .tar.gz packages
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          packaging/deb/build-deb.sh \
+            --version "${{ needs.validate-version.outputs.version }}" \
+            --arch "${{ matrix.deb_arch }}" \
+            --bin-dir target/release \
+            --extension-dir extension/dist \
+            --out-dir release-assets
+          packaging/scripts/build-tarball.sh \
+            --version "${{ needs.validate-version.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --bin-dir target/release \
+            --extension-dir extension/dist \
+            --out-dir release-assets
+
+      - name: Upload Linux release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            release-assets/*.deb
+            release-assets/*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload compiled Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries-${{ matrix.arch }}
+          path: |
+            target/release/bastiond
+            target/release/bastionctl
+            target/release/bastion-nmh
+            target/release/bastion-gui
+            target/release/libpam_bastion.so
+          if-no-files-found: error
+
+  build-rpm:
+    name: Build RPM (${{ matrix.arch }})
+    needs: [validate-version, build-extension, build-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    container:
+      image: fedora:41
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.tag }}
+
+      - name: Install RPM build dependencies
+        run: dnf install -y rpm-build systemd-rpm-macros tar findutils
+
+      - name: Download compiled Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries-${{ matrix.arch }}
+          path: bin-dir
+
+      - name: Download extension-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: extension-dist
+
+      - name: Build .rpm package
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          packaging/rpm/build-rpm.sh \
+            --version "${{ needs.validate-version.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --bin-dir bin-dir \
+            --extension-dir extension/dist \
+            --out-dir release-assets
+
+      - name: Upload RPM release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-rpm-${{ matrix.arch }}
+          path: release-assets/*.rpm
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [validate-version, build-extension, build-linux, build-rpm]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: _artifacts
+
+      - name: Stage release files
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find _artifacts -type f \( \
+            -name '*.deb' -o \
+            -name '*.rpm' -o \
+            -name '*.tar.gz' -o \
+            -name '*.zip' -o \
+            -name '*.xpi' \
+          \) -exec cp -t dist {} +
+          ls -la dist
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: LC_ALL=C sha256sum * > SHA256SUMS
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS with Cosign
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.bundle SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.xpi
+
+      - name: Conditionally GPG-sign SHA256SUMS
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            GNUPGHOME="$(mktemp -d)"
+            export GNUPGHOME
+            chmod 700 "$GNUPGHOME"
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --armor \
+                --pinentry-mode loopback --passphrase-fd 0 \
+                --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+            else
+              gpg --batch --yes --armor \
+                --detach-sign --output dist/SHA256SUMS.asc dist/SHA256SUMS
+            fi
+            rm -rf "$GNUPGHOME"
+          else
+            echo "GPG_PRIVATE_KEY secret not set; skipping GPG signature."
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate-version.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*

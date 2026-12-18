@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Bastion
+GenericName=Distraction Blocker
+Comment=Website and application distraction blocker
+Exec=/usr/bin/bastion-gui
+Icon=bastion
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=bastion-gui
+Keywords=blocker;focus;productivity;distraction;

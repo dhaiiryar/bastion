@@ -1,0 +1,9 @@
+{
+  "name": "com.bastion.nmh",
+  "description": "Bastion native messaging host",
+  "path": "/usr/bin/bastion-nmh",
+  "type": "stdio",
+  "allowed_extensions": [
+    "bastion@bastion.local"
+  ]
+}

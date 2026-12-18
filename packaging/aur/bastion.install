@@ -1,0 +1,32 @@
+pre_remove() {
+    if [ -x /usr/bin/bastiond ] && ! /usr/bin/bastiond --check-locks; then
+        echo "bastion pre_remove: active Bastion locks prevent package removal; unlock or wait for expiry before removing." >&2
+        exit 1
+    fi
+}
+
+post_install() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl enable bastiond.service || true
+        systemctl restart bastiond.service || systemctl start bastiond.service || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+}
+
+post_upgrade() {
+    post_install
+}
+
+post_remove() {
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop bastiond.service || true
+        systemctl disable bastiond.service || true
+        systemctl daemon-reload || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+}
