@@ -5,6 +5,7 @@ mod dashboard;
 mod editor;
 mod frozen;
 mod modals;
+mod stats;
 mod tester;
 
 use bastion_core::FrozenMode;
@@ -28,6 +29,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         Page::Dashboard => dashboard::view(app),
         Page::Blocks => blocks::view(app),
         Page::Editor => editor::view(app),
+        Page::Stats => stats::view(app),
         Page::RuleTester => tester::view(app),
         Page::Frozen => frozen::view(app),
     };
@@ -79,6 +81,7 @@ fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
     let nav_dashboard = nav_button("Dashboard", app.page == Page::Dashboard, Message::Navigate(Page::Dashboard));
     let nav_blocks =
         nav_button("Blocks", matches!(app.page, Page::Blocks | Page::Editor), Message::Navigate(Page::Blocks));
+    let nav_stats = nav_button("Stats & Breaks", app.page == Page::Stats, Message::Navigate(Page::Stats));
     let nav_frozen = nav_button("Frozen Turkey", app.page == Page::Frozen, Message::Navigate(Page::Frozen));
     let nav_tester = nav_button("Rule Tester", app.page == Page::RuleTester, Message::Navigate(Page::RuleTester));
 
@@ -108,7 +111,7 @@ fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
         brand,
         status_pill,
         rule::horizontal(1),
-        column![nav_dashboard, nav_blocks, nav_frozen, nav_tester].spacing(6),
+        column![nav_dashboard, nav_blocks, nav_stats, nav_frozen, nav_tester].spacing(6),
         new_block_btn,
         space::vertical(),
         rule::horizontal(1),
@@ -266,10 +269,52 @@ pub(super) const fn format_frozen_mode(mode: FrozenMode) -> &'static str {
     }
 }
 
+/// Formats a duration in seconds cleanly as `Xh Ym Zs` (omitting leading zero hours/minutes).
+pub fn format_duration_hms(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {mins:02}m {secs:02}s")
+    } else if mins > 0 {
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Computes a clamped `0.0..=1.0` progress bar ratio from `value` and `total`.
+pub(super) fn progress_ratio(value: u64, total: u64) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let clamped = value.min(total);
+    let permille = (u128::from(clamped) * 10_000) / u128::from(total);
+    let scaled = u16::try_from(permille).unwrap_or(10_000);
+    f32::from(scaled) / 10_000.0
+}
+
 /// Human-readable label for a [`SessionLockerKind`].
 pub(super) const fn format_session_locker_kind(kind: SessionLockerKind) -> &'static str {
     match kind {
         SessionLockerKind::None => "none",
         SessionLockerKind::Logind => "logind",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_duration_hms_formats_seconds_minutes_and_hours() {
+        assert_eq!(format_duration_hms(0), "0s");
+        assert_eq!(format_duration_hms(45), "45s");
+        assert_eq!(format_duration_hms(60), "1m 00s");
+        assert_eq!(format_duration_hms(65), "1m 05s");
+        assert_eq!(format_duration_hms(3599), "59m 59s");
+        assert_eq!(format_duration_hms(3600), "1h 00m 00s");
+        assert_eq!(format_duration_hms(3661), "1h 01m 01s");
+        assert_eq!(format_duration_hms(36_000 + 120 + 9), "10h 02m 09s");
     }
 }

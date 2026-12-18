@@ -387,6 +387,8 @@ dependencies = [
  "anyhow",
  "bastion-core",
  "bastion-ipc",
+ "bastion-platform",
+ "bastion-platform-linux",
  "clap",
  "iced",
  "jiff",
@@ -418,6 +420,7 @@ name = "bastion-nmh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bastion-core",
  "bastion-ipc",
  "bastion-platform",
  "bastion-platform-linux",
@@ -464,6 +467,7 @@ dependencies = [
  "libc",
  "ring",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "socket2",
  "tempfile",

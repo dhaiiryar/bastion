@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
+use bastion_core::UsageKind;
 use bastion_ipc::{ApiError, Client, IpcError, Request, Response};
 use bastion_platform::BrowserKind;
 use clap::Parser;
@@ -53,12 +54,19 @@ enum NmhRequest {
     Status {
         id: u64,
     },
+    ReportUsage {
+        #[serde(default)]
+        id: Option<u64>,
+        domain: String,
+        duration_secs: u32,
+    },
 }
 
 impl NmhRequest {
-    const fn id(&self) -> u64 {
+    const fn id(&self) -> Option<u64> {
         match self {
-            Self::Heartbeat { id, .. } | Self::CheckUrl { id, .. } | Self::Status { id } => *id,
+            Self::Heartbeat { id, .. } | Self::CheckUrl { id, .. } | Self::Status { id } => Some(*id),
+            Self::ReportUsage { id, .. } => *id,
         }
     }
 }
@@ -84,6 +92,12 @@ enum NmhResponse {
         daemon_version: String,
         active_block_count: usize,
         locked_block_count: usize,
+    },
+    UsageAck {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        recorded_secs: u32,
+        triggered_blocks: Vec<String>,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,37 +155,43 @@ impl DaemonBridge {
             }
             NmhRequest::CheckUrl { url, .. } => Request::CheckUrl { url },
             NmhRequest::Status { .. } => Request::Status,
+            NmhRequest::ReportUsage { domain, duration_secs, .. } => {
+                Request::ReportUsage { kind: UsageKind::Site, target: domain, duration_secs }
+            }
         };
 
         match self.call_daemon(&ipc_req).await {
             Ok(Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs }) => {
                 NmhResponse::HeartbeatAck {
-                    id: req_id,
+                    id: req_id.unwrap_or(0),
                     server_time: server_time.to_string(),
                     active_web_blocks,
                     next_heartbeat_secs,
                 }
             }
             Ok(Response::UrlCheck { url, blocked, matched_blocks, matched_block_names }) => {
-                NmhResponse::UrlCheck { id: req_id, url, blocked, matched_blocks, matched_block_names }
+                NmhResponse::UrlCheck { id: req_id.unwrap_or(0), url, blocked, matched_blocks, matched_block_names }
             }
             Ok(Response::Status(status)) => NmhResponse::Status {
-                id: req_id,
+                id: req_id.unwrap_or(0),
                 daemon_version: status.daemon_version,
                 active_block_count: status.active_block_count,
                 locked_block_count: status.locked_block_count,
             },
-            Ok(Response::Error { error }) => NmhResponse::Error {
-                id: Some(req_id),
-                code: api_error_code(&error).to_owned(),
-                message: error.to_string(),
+            Ok(Response::UsageRecorded { recorded_secs, triggered_blocks }) => NmhResponse::UsageAck {
+                id: req_id,
+                recorded_secs,
+                triggered_blocks: triggered_blocks.into_iter().map(|b| b.to_string()).collect(),
             },
+            Ok(Response::Error { error }) => {
+                NmhResponse::Error { id: req_id, code: api_error_code(&error).to_owned(), message: error.to_string() }
+            }
             Ok(other) => NmhResponse::Error {
-                id: Some(req_id),
+                id: req_id,
                 code: "unexpected_response".to_owned(),
                 message: format!("unexpected response from bastiond: {other:?}"),
             },
-            Err((code, message)) => NmhResponse::Error { id: Some(req_id), code, message },
+            Err((code, message)) => NmhResponse::Error { id: req_id, code, message },
         }
     }
 
@@ -223,6 +243,7 @@ const fn api_error_code(err: &ApiError) -> &'static str {
         ApiError::Policy { .. } => "policy_error",
         ApiError::ChallengeNotFound => "challenge_not_found",
         ApiError::Frozen { .. } => "frozen_error",
+        ApiError::Stats { .. } => "stats_error",
         ApiError::UnsupportedVersion { .. } => "unsupported_version",
         ApiError::Internal { .. } => "internal_error",
     }
@@ -306,9 +327,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bastion_core::StatsError;
     use bastion_ipc::{
         AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus, PROTOCOL_VERSION,
-        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, read_frame, server_handshake, write_frame,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus, read_frame, server_handshake,
+        write_frame,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -363,6 +386,29 @@ mod tests {
         .expect("parse status");
         assert_eq!(status, NmhRequest::Status { id: 4 });
 
+        let report_usage: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 5,
+            "type": "report_usage",
+            "domain": "youtube.com",
+            "duration_secs": 30
+        }))
+        .expect("parse report_usage");
+        assert_eq!(
+            report_usage,
+            NmhRequest::ReportUsage { id: Some(5), domain: "youtube.com".to_owned(), duration_secs: 30 }
+        );
+
+        let report_usage_no_id: NmhRequest = serde_json::from_value(serde_json::json!({
+            "type": "report_usage",
+            "domain": "reddit.com",
+            "duration_secs": 15
+        }))
+        .expect("parse report_usage without id");
+        assert_eq!(
+            report_usage_no_id,
+            NmhRequest::ReportUsage { id: None, domain: "reddit.com".to_owned(), duration_secs: 15 }
+        );
+
         let ack = NmhResponse::HeartbeatAck {
             id: 1,
             server_time: "2026-12-18T00:00:00Z".to_owned(),
@@ -372,6 +418,26 @@ mod tests {
         let ack_val = serde_json::to_value(&ack).expect("serialize ack");
         assert_eq!(ack_val["type"], "heartbeat_ack");
         assert_eq!(serde_json::from_value::<NmhResponse>(ack_val).expect("round-trip ack"), ack);
+
+        let usage_ack = NmhResponse::UsageAck {
+            id: Some(5),
+            recorded_secs: 30,
+            triggered_blocks: vec!["00000000-0000-0000-0000-00000000002a".to_owned()],
+        };
+        let usage_ack_val = serde_json::to_value(&usage_ack).expect("serialize usage_ack");
+        assert_eq!(usage_ack_val["type"], "usage_ack");
+        assert_eq!(serde_json::from_value::<NmhResponse>(usage_ack_val).expect("round-trip usage_ack"), usage_ack);
+
+        let usage_ack_no_id = NmhResponse::UsageAck { id: None, recorded_secs: 15, triggered_blocks: Vec::new() };
+        let usage_ack_no_id_val = serde_json::to_value(&usage_ack_no_id).expect("serialize usage_ack without id");
+        assert_eq!(
+            usage_ack_no_id_val,
+            serde_json::json!({ "type": "usage_ack", "recorded_secs": 15, "triggered_blocks": [] })
+        );
+        assert_eq!(
+            serde_json::from_value::<NmhResponse>(usage_ack_no_id_val).expect("round-trip usage_ack without id"),
+            usage_ack_no_id
+        );
 
         let err_no_id =
             NmhResponse::Error { id: None, code: "invalid_message".to_owned(), message: "bad json".to_owned() };
@@ -430,7 +496,25 @@ mod tests {
                             tamper_guard: TamperGuardStatus::default(),
                             frozen: FrozenStatus::default(),
                             session_locker: SessionLockerStatus::default(),
+                            window_tracker: WindowTrackerStatus::default(),
+                            active_allowance_count: 0,
+                            active_break_count: 0,
                         }),
+                        Request::ReportUsage { kind, target, duration_secs } => {
+                            assert_eq!(kind, UsageKind::Site);
+                            if duration_secs == 0 {
+                                Response::Error {
+                                    error: ApiError::Stats { source: StatsError::InvalidDuration(duration_secs) },
+                                }
+                            } else if target == "youtube.com" {
+                                Response::UsageRecorded {
+                                    recorded_secs: duration_secs,
+                                    triggered_blocks: vec![Uuid::from_u128(42)],
+                                }
+                            } else {
+                                Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: Vec::new() }
+                            }
+                        }
                         other => panic!("unexpected IPC request: {other:?}"),
                     };
                     if write_frame(&mut write_half, &resp).await.is_err() {
@@ -507,7 +591,29 @@ mod tests {
         let resp = firefox_bridge.handle_raw(b"{not json").await;
         assert!(matches!(resp, NmhResponse::Error { id: None, ref code, .. } if code == "invalid_message"));
 
-        // 6. Unavailable daemon returns daemon_unavailable.
+        // 6. Report usage forwarding (with triggered blocks, without id, and stats error).
+        let resp = firefox_bridge
+            .handle_raw(br#"{"id":15,"type":"report_usage","domain":"youtube.com","duration_secs":30}"#)
+            .await;
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: Some(15),
+                recorded_secs: 30,
+                triggered_blocks: vec![Uuid::from_u128(42).to_string()],
+            }
+        );
+
+        let resp =
+            firefox_bridge.handle_raw(br#"{"type":"report_usage","domain":"example.com","duration_secs":10}"#).await;
+        assert_eq!(resp, NmhResponse::UsageAck { id: None, recorded_secs: 10, triggered_blocks: Vec::new() });
+
+        let resp = firefox_bridge
+            .handle_raw(br#"{"id":16,"type":"report_usage","domain":"youtube.com","duration_secs":0}"#)
+            .await;
+        assert!(matches!(resp, NmhResponse::Error { id: Some(16), ref code, .. } if code == "stats_error"));
+
+        // 7. Unavailable daemon returns daemon_unavailable.
         let mut dead_bridge = DaemonBridge::new(dir.path().join("missing.sock"), Some(BrowserKind::Chrome));
         let resp = dead_bridge.handle_raw(br#"{"id":14,"type":"status"}"#).await;
         assert!(matches!(resp, NmhResponse::Error { id: Some(14), ref code, .. } if code == "daemon_unavailable"));

@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use bastion_core::schedule::MINUTES_PER_DAY;
 use bastion_core::{
-    Block, BlockSettings, FrozenError, FrozenMode, FrozenSession, Lock, Mode, PolicyError, Schedule, TimeSlot,
-    Weakening, Weekday,
+    Block, BlockSettings, BreakConfig, BreakPhase, DailyAllowance, FrozenError, FrozenMode, FrozenSession, Lock, Mode,
+    PolicyError, Schedule, StatsError, TimeSlot, UsageEntry, UsageKind, Weakening, Weekday, format_local_date,
 };
 use bastion_ipc::{
     ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response,
-    SessionLockerKind, WebEnforcerKind,
+    SessionLockerKind, WebEnforcerKind, WindowTrackerKind,
 };
 use bastion_platform::ClockGuard as _;
 use bastion_platform_linux::{BEGIN_MARKER, BoottimeClockGuard};
@@ -1616,4 +1616,436 @@ async fn check_locks_handles_offline_frozen_session_expiry() {
     }
 
     assert_eq!(run_check_locks(&socket, &db, boot_id).await.code(), Some(1));
+}
+
+#[tokio::test]
+async fn usage_reporting_daily_report_and_usage_range() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(&socket, &db, Some("boot-stats-1"), ["--window-tracker", "none"]).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // Validation errors on invalid duration / target / date / range.
+    let zero_dur = client
+        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 0 })
+        .await
+        .unwrap();
+    assert!(matches!(zero_dur, Response::Error { error: ApiError::Stats { source: StatsError::InvalidDuration(0) } }));
+
+    let empty_target = client
+        .call(&Request::ReportUsage { kind: UsageKind::App, target: "   ".to_owned(), duration_secs: 10 })
+        .await
+        .unwrap();
+    assert!(matches!(empty_target, Response::Error { error: ApiError::Stats { source: StatsError::EmptyTarget } }));
+
+    let bad_date = client.call(&Request::GetDailyReport { date: Some("2026/12/18".to_owned()) }).await.unwrap();
+    assert!(matches!(bad_date, Response::Error { error: ApiError::Stats { source: StatsError::InvalidDate(_) } }));
+
+    let bad_range = client
+        .call(&Request::GetUsageRange { start_date: "2026-12-20".to_owned(), end_date: "2026-12-18".to_owned() })
+        .await
+        .unwrap();
+    assert!(matches!(bad_range, Response::Error { error: ApiError::InvalidInput { .. } }));
+
+    // Record site & app usage with normalization and aggregation.
+    for (kind, target, duration_secs) in [
+        (UsageKind::Site, "https://REDDIT.com/r/rust", 20),
+        (UsageKind::Site, "  reddit.com. ", 25),
+        (UsageKind::Site, "youtube.com", 90),
+        (UsageKind::Site, "alpha.org", 45),
+        (UsageKind::App, "steam", 40),
+        (UsageKind::App, "  steam ", 20),
+        (UsageKind::App, "firefox", 30),
+    ] {
+        let resp = client.call(&Request::ReportUsage { kind, target: target.to_owned(), duration_secs }).await.unwrap();
+        assert_eq!(resp, Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: vec![] });
+    }
+
+    let Response::DailyReport(report) = client.call(&Request::GetDailyReport { date: None }).await.unwrap() else {
+        panic!("expected DailyReport");
+    };
+    assert_eq!(report.total_site_secs, 180);
+    assert_eq!(report.total_app_secs, 90);
+    assert_eq!(
+        report.sites,
+        vec![
+            UsageEntry { kind: UsageKind::Site, target: "youtube.com".to_owned(), total_secs: 90 },
+            UsageEntry { kind: UsageKind::Site, target: "alpha.org".to_owned(), total_secs: 45 },
+            UsageEntry { kind: UsageKind::Site, target: "reddit.com".to_owned(), total_secs: 45 },
+        ]
+    );
+    assert_eq!(
+        report.apps,
+        vec![
+            UsageEntry { kind: UsageKind::App, target: "steam".to_owned(), total_secs: 60 },
+            UsageEntry { kind: UsageKind::App, target: "firefox".to_owned(), total_secs: 30 },
+        ]
+    );
+
+    let today = report.date.clone();
+    let Response::UsageRange { reports } =
+        client.call(&Request::GetUsageRange { start_date: today.clone(), end_date: today.clone() }).await.unwrap()
+    else {
+        panic!("expected UsageRange");
+    };
+    assert_eq!(reports, vec![report.clone()]);
+
+    // Restart daemon and verify daily report persists.
+    drop(client);
+    daemon.stop_gracefully().await;
+
+    let daemon = DaemonProcess::spawn_with_args(&socket, &db, Some("boot-stats-1"), ["--window-tracker", "none"]).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    let Response::DailyReport(reloaded) = client.call(&Request::GetDailyReport { date: Some(today) }).await.unwrap()
+    else {
+        panic!("expected DailyReport");
+    };
+    assert_eq!(reloaded, report);
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_restart() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-allowance-1"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--window-tracker", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("social-allowance");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    settings.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+    let initial_allowance = created.allowance_status.expect("allowance status on BlockInfo");
+    assert_eq!(initial_allowance.daily_limit_secs, 60);
+    assert_eq!(initial_allowance.used_secs, 0);
+    assert_eq!(initial_allowance.remaining_secs, 60);
+    assert!(!initial_allowance.exhausted);
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(status.window_tracker.kind, WindowTrackerKind::None);
+    assert!(!status.window_tracker.active);
+    assert_eq!(status.active_allowance_count, 1);
+    assert_eq!(status.active_break_count, 0);
+
+    // Initially allowance has remaining budget -> reddit.com is not blocked.
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, [] as [Uuid; 0]);
+    assert!(!std::fs::read_to_string(&hosts_file).unwrap().contains("reddit.com"));
+
+    // Record 30s -> still below 60s limit, not blocked.
+    let resp = client
+        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "www.reddit.com".to_owned(), duration_secs: 30 })
+        .await
+        .unwrap();
+    assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![] });
+
+    let Response::DomainCheck { blocked, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(!blocked);
+
+    let Response::Allowances { allowances } = client.call(&Request::GetAllowances).await.unwrap() else {
+        panic!("expected Allowances");
+    };
+    assert_eq!(allowances.len(), 1);
+    assert_eq!(allowances[0].used_secs, 30);
+    assert_eq!(allowances[0].remaining_secs, 30);
+    assert!(!allowances[0].exhausted);
+
+    // Record another 30s -> allowance exhausted, block triggers immediately.
+    let resp = client
+        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 30 })
+        .await
+        .unwrap();
+    assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![created.id] });
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![created.id]);
+    assert!(std::fs::read_to_string(&hosts_file).unwrap().contains("0.0.0.0 reddit.com"));
+
+    let Response::Allowances { allowances } = client.call(&Request::GetAllowances).await.unwrap() else {
+        panic!("expected Allowances");
+    };
+    assert_eq!(allowances[0].used_secs, 60);
+    assert_eq!(allowances[0].remaining_secs, 0);
+    assert!(allowances[0].exhausted);
+
+    // Restart daemon and verify exhausted allowance remains enforced from SQLite.
+    drop(client);
+    daemon.stop_gracefully().await;
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-allowance-1"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--window-tracker", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![created.id]);
+
+    let reloaded = expect_block(client.call(&Request::GetBlock { id: created.id }).await.unwrap());
+    let reloaded_allowance = reloaded.allowance_status.expect("allowance status after restart");
+    assert_eq!(reloaded_allowance.used_secs, 60);
+    assert_eq!(reloaded_allowance.remaining_secs, 0);
+    assert!(reloaded_allowance.exhausted);
+
+    let today = format_local_date(ZonedDateTime::now().datetime());
+    assert_eq!(reloaded_allowance.date, today);
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn pomodoro_breaks_and_skip_break_when_locked() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-breaks-1"),
+        ["--window-tracker", "none", "--schedule-tick-secs", "1"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut no_break_settings = BlockSettings::new("no-breaks");
+    no_break_settings.web_rules = vec!["example.com".parse().unwrap()];
+    let no_break_block =
+        expect_block(client.call(&Request::CreateBlock { settings: no_break_settings, lock: None }).await.unwrap());
+    assert_eq!(no_break_block.break_status, None);
+
+    let mut break_settings = BlockSettings::new("pomodoro");
+    break_settings.web_rules = vec!["news.com".parse().unwrap()];
+    break_settings.breaks = Some(BreakConfig { work_secs: 1, break_secs: 60 });
+    let created = expect_block(
+        client
+            .call(&Request::CreateBlock {
+                settings: break_settings,
+                lock: Some(LockSpec::Timer { duration_secs: 3600 }),
+            })
+            .await
+            .unwrap(),
+    );
+    assert!(created.locked);
+    let initial_break = created.break_status.expect("break status on BlockInfo");
+    assert_eq!(initial_break.work_secs, 1);
+    assert_eq!(initial_break.break_secs, 60);
+    assert_eq!(initial_break.phase, BreakPhase::Work);
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected Status");
+    };
+    assert_eq!(status.active_break_count, 1);
+
+    // Wait for the 1s work phase to transition into Break phase.
+    let mut entered_break = false;
+    for _ in 0..30 {
+        let Response::Breaks { breaks } = client.call(&Request::GetBreaks).await.unwrap() else {
+            panic!("expected Breaks");
+        };
+        assert_eq!(breaks.len(), 1);
+        if breaks[0].phase == BreakPhase::Break {
+            entered_break = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(entered_break, "pomodoro block did not enter break phase in time");
+
+    let Response::DomainCheck { blocked, .. } =
+        client.call(&Request::CheckDomain { host: "news.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(!blocked);
+
+    // SkipBreak succeeds even while locked and resets anchor back to Work phase.
+    let Response::BreakStatus(skipped) = client.call(&Request::SkipBreak { id: created.id }).await.unwrap() else {
+        panic!("expected BreakStatus");
+    };
+    assert_eq!(skipped.block_id, created.id);
+    assert_eq!(skipped.phase, BreakPhase::Work);
+    assert!(skipped.anchor > initial_break.anchor);
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "news.com".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![created.id]);
+
+    let fetched = expect_block(client.call(&Request::GetBlock { id: created.id }).await.unwrap());
+    let fetched_break = fetched.break_status.expect("break status");
+    assert_eq!(fetched_break.phase, BreakPhase::Work);
+    assert_eq!(fetched_break.anchor, skipped.anchor);
+
+    // SkipBreak errors for blocks without breaks or unknown IDs.
+    let no_breaks_err = client.call(&Request::SkipBreak { id: no_break_block.id }).await.unwrap();
+    assert!(matches!(no_breaks_err, Response::Error { error: ApiError::InvalidInput { .. } }));
+
+    let missing_err = client.call(&Request::SkipBreak { id: Uuid::from_u128(999_999) }).await.unwrap();
+    assert!(matches!(missing_err, Response::Error { error: ApiError::NotFound { .. } }));
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightening() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon =
+        DaemonProcess::spawn_with_args(&socket, &db, Some("boot-weaken-stats"), ["--window-tracker", "none"]).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // 1. Block with allowance + breaks, locked with a timer.
+    let mut settings = BlockSettings::new("guarded");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    settings.allowance = Some(DailyAllowance { daily_limit_secs: 120 });
+    settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+    let created = expect_block(
+        client
+            .call(&Request::CreateBlock { settings, lock: Some(LockSpec::Timer { duration_secs: 3600 }) })
+            .await
+            .unwrap(),
+    );
+
+    // Increasing daily_limit_secs weakens enforcement -> rejected.
+    let mut higher_allowance = created.settings.clone();
+    higher_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 180 });
+    let resp = client
+        .call(&Request::UpdateBlock {
+            id: created.id,
+            settings: higher_allowance,
+            lock: None,
+            proof: ClientProof::None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::AllowanceWeakened);
+
+    // Decreasing work_secs or increasing break_secs weakens enforcement -> rejected.
+    let mut shorter_work = created.settings.clone();
+    shorter_work.breaks = Some(BreakConfig { work_secs: 1200, break_secs: 300 });
+    let resp = client
+        .call(&Request::UpdateBlock { id: created.id, settings: shorter_work, lock: None, proof: ClientProof::None })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::BreaksWeakened);
+
+    let mut longer_break = created.settings.clone();
+    longer_break.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 600 });
+    let resp = client
+        .call(&Request::UpdateBlock { id: created.id, settings: longer_break, lock: None, proof: ClientProof::None })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::BreaksWeakened);
+
+    // Tightening allowance (lower limit) and breaks (longer work, shorter break) -> accepted.
+    let mut tightened = created.settings.clone();
+    tightened.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+    tightened.breaks = Some(BreakConfig { work_secs: 1800, break_secs: 180 });
+    let updated = expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: tightened, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(updated.allowance_status.as_ref().map(|a| a.daily_limit_secs), Some(60));
+    assert_eq!(updated.break_status.as_ref().map(|b| (b.work_secs, b.break_secs)), Some((1800, 180)));
+
+    let Response::Allowances { allowances } = client.call(&Request::GetAllowances).await.unwrap() else {
+        panic!("expected Allowances");
+    };
+    assert_eq!(allowances[0].daily_limit_secs, 60);
+
+    let Response::Breaks { breaks } = client.call(&Request::GetBreaks).await.unwrap() else {
+        panic!("expected Breaks");
+    };
+    assert_eq!((breaks[0].work_secs, breaks[0].break_secs), (1800, 180));
+
+    // Removing allowance and breaks while locked is tightening -> accepted.
+    let mut strict = updated.settings.clone();
+    strict.allowance = None;
+    strict.breaks = None;
+    let strict_block = expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: strict, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(strict_block.allowance_status, None);
+    assert_eq!(strict_block.break_status, None);
+
+    // Re-adding allowance or breaks on a locked strict block is weakening -> rejected.
+    let mut add_allowance = strict_block.settings.clone();
+    add_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+    let resp = client
+        .call(&Request::UpdateBlock { id: created.id, settings: add_allowance, lock: None, proof: ClientProof::None })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::AllowanceWeakened);
+
+    let mut add_breaks = strict_block.settings.clone();
+    add_breaks.breaks = Some(BreakConfig { work_secs: 1800, break_secs: 60 });
+    let resp = client
+        .call(&Request::UpdateBlock { id: created.id, settings: add_breaks, lock: None, proof: ClientProof::None })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::BreaksWeakened);
+
+    let Response::Allowances { allowances } = client.call(&Request::GetAllowances).await.unwrap() else {
+        panic!("expected Allowances");
+    };
+    assert_eq!(allowances, []);
+
+    let Response::Breaks { breaks } = client.call(&Request::GetBreaks).await.unwrap() else {
+        panic!("expected Breaks");
+    };
+    assert_eq!(breaks, []);
+
+    drop(client);
+    daemon.stop_gracefully().await;
 }

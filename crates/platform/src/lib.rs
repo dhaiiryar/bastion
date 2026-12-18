@@ -575,6 +575,101 @@ impl SessionLocker for NoopSessionLocker {
     }
 }
 
+/// Active window tracking backend reported by a platform implementation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowTrackerKind {
+    #[default]
+    None,
+    X11,
+    Hyprland,
+    Sway,
+    Gnome,
+    Kde,
+}
+
+impl WindowTrackerKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::X11 => "x11",
+            Self::Hyprland => "hyprland",
+            Self::Sway => "sway",
+            Self::Gnome => "gnome",
+            Self::Kde => "kde",
+        }
+    }
+}
+
+impl fmt::Display for WindowTrackerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Metadata describing the currently focused desktop window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWindow {
+    pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Snapshot of the active window tracker's current runtime state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowTrackerStatus {
+    pub kind: WindowTrackerKind,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Platform backend responsible for polling the currently focused application window.
+pub trait ActiveWindowTracker: Send + Sync + fmt::Debug {
+    /// Returns the currently focused window, or `None` if no window is focused.
+    fn active_window(&self) -> Result<Option<ActiveWindow>, PlatformError>;
+
+    /// Returns the current runtime status of the active window tracker.
+    fn status(&self) -> WindowTrackerStatus;
+
+    /// Tears down any resources held by the active window tracker.
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
+/// No-op [`ActiveWindowTracker`] implementation used when window tracking is disabled or unsupported.
+#[derive(Debug, Default)]
+pub struct NoopWindowTracker {
+    detail: Option<String>,
+}
+
+impl NoopWindowTracker {
+    /// Creates a [`NoopWindowTracker`] with no detail message.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopWindowTracker`] reporting the given detail message in [`ActiveWindowTracker::status`].
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { detail: Some(detail.into()) }
+    }
+}
+
+impl ActiveWindowTracker for NoopWindowTracker {
+    fn active_window(&self) -> Result<Option<ActiveWindow>, PlatformError> {
+        Ok(None)
+    }
+
+    fn status(&self) -> WindowTrackerStatus {
+        WindowTrackerStatus { kind: WindowTrackerKind::None, active: false, detail: self.detail.clone() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,5 +1189,66 @@ mod tests {
                 ..SessionLockerStatus::default()
             }
         );
+    }
+
+    #[test]
+    fn window_tracker_types_and_noop_behavior() {
+        assert_eq!(WindowTrackerKind::default(), WindowTrackerKind::None);
+        let kinds = [
+            (WindowTrackerKind::None, "none", "\"none\""),
+            (WindowTrackerKind::X11, "x11", "\"x11\""),
+            (WindowTrackerKind::Hyprland, "hyprland", "\"hyprland\""),
+            (WindowTrackerKind::Sway, "sway", "\"sway\""),
+            (WindowTrackerKind::Gnome, "gnome", "\"gnome\""),
+            (WindowTrackerKind::Kde, "kde", "\"kde\""),
+        ];
+        for (kind, name, expected_json) in kinds {
+            assert_eq!(kind.to_string(), name);
+            let json = serde_json::to_string(&kind).expect("serialize WindowTrackerKind");
+            assert_eq!(json, expected_json);
+            let decoded: WindowTrackerKind = serde_json::from_str(&json).expect("deserialize WindowTrackerKind");
+            assert_eq!(decoded, kind);
+        }
+
+        let default_status = WindowTrackerStatus::default();
+        let default_json = serde_json::to_value(&default_status).expect("serialize default WindowTrackerStatus");
+        assert_eq!(default_json, serde_json::json!({ "kind": "none", "active": false }));
+        let decoded_status: WindowTrackerStatus =
+            serde_json::from_value(default_json).expect("deserialize WindowTrackerStatus");
+        assert_eq!(decoded_status, default_status);
+
+        let win = ActiveWindow {
+            app_id: "org.mozilla.firefox".to_owned(),
+            process_name: Some("firefox".to_owned()),
+            exe_path: Some(PathBuf::from("/usr/bin/firefox")),
+            title: Some("Bastion".to_owned()),
+        };
+        let win_json = serde_json::to_string(&win).expect("serialize ActiveWindow");
+        let win_decoded: ActiveWindow = serde_json::from_str(&win_json).expect("deserialize ActiveWindow");
+        assert_eq!(win_decoded, win);
+
+        let minimal_win: ActiveWindow =
+            serde_json::from_value(serde_json::json!({ "app_id": "steam" })).expect("deserialize minimal ActiveWindow");
+        assert_eq!(
+            minimal_win,
+            ActiveWindow { app_id: "steam".to_owned(), process_name: None, exe_path: None, title: None }
+        );
+
+        let tracker = NoopWindowTracker::new();
+        assert_eq!(tracker.active_window().expect("noop active_window"), None);
+        assert_eq!(tracker.status(), WindowTrackerStatus::default());
+        assert!(tracker.shutdown().is_ok());
+
+        let detailed = NoopWindowTracker::with_detail("window tracking disabled");
+        assert_eq!(detailed.active_window().expect("noop active_window"), None);
+        assert_eq!(
+            detailed.status(),
+            WindowTrackerStatus {
+                kind: WindowTrackerKind::None,
+                active: false,
+                detail: Some("window tracking disabled".to_owned()),
+            }
+        );
+        assert!(detailed.shutdown().is_ok());
     }
 }

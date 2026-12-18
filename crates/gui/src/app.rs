@@ -3,22 +3,32 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
-use bastion_core::{AppRule, BlockId, BlockSettings, FrozenMode, Mode, Schedule, WebRule};
+use bastion_core::{
+    AllowanceStatus, AppRule, BlockId, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport,
+    FrozenMode, Mode, Schedule, WebRule, format_local_date, validate_date,
+};
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
+use bastion_platform::{ActiveWindow, ActiveWindowTracker as _};
+use bastion_platform_linux::LinuxWindowTracker;
 use iced::{Size, Subscription, Task, Theme, window};
-use jiff::Timestamp;
+use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
 
-use crate::ipc_client::{self, DaemonSnapshot, UpdateBlockError, parse_duration_secs};
+use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
 use crate::views;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const WINDOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const WINDOW_POLL_SECS: u32 = 5;
+const MAX_LIMIT_MINUTES: u32 = 1440;
+const MAX_LIMIT_SECS: u32 = MAX_LIMIT_MINUTES * 60;
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
 
@@ -29,6 +39,7 @@ pub enum Page {
     Dashboard,
     Blocks,
     Editor,
+    Stats,
     RuleTester,
     Frozen,
 }
@@ -79,6 +90,9 @@ pub struct EditorState {
     pub schedule_grid: ScheduleGrid,
     pub custom_slot_input: String,
     pub custom_slot_error: Option<String>,
+    pub allowance_mins: String,
+    pub break_work_mins: String,
+    pub break_break_mins: String,
     pub validation_error: Option<String>,
     pub saving: bool,
 }
@@ -109,6 +123,9 @@ impl EditorState {
             schedule_grid: ScheduleGrid::from_schedule(&Schedule::Always),
             custom_slot_input: String::new(),
             custom_slot_error: None,
+            allowance_mins: String::new(),
+            break_work_mins: String::new(),
+            break_break_mins: String::new(),
             validation_error: None,
             saving: false,
         }
@@ -133,6 +150,12 @@ impl EditorState {
             schedule_grid: ScheduleGrid::from_schedule(&block.settings.schedule),
             custom_slot_input: String::new(),
             custom_slot_error: None,
+            allowance_mins: block
+                .settings
+                .allowance
+                .map_or_else(String::new, |a| format_editor_duration(a.daily_limit_secs)),
+            break_work_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.work_secs)),
+            break_break_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.break_secs)),
             validation_error: None,
             saving: false,
         }
@@ -212,6 +235,8 @@ impl EditorState {
     /// Validates and builds normalized [`BlockSettings`] from the current form fields.
     pub fn build_settings(&self) -> Result<BlockSettings, String> {
         let schedule = if self.schedule_is_always { Schedule::Always } else { self.schedule_grid.to_schedule() };
+        let allowance = parse_optional_allowance(&self.allowance_mins)?;
+        let breaks = parse_optional_breaks(&self.break_work_mins, &self.break_break_mins)?;
         let mut settings = BlockSettings {
             name: self.name.clone(),
             mode: self.mode,
@@ -220,10 +245,59 @@ impl EditorState {
             enabled: self.enabled,
             schedule,
             schedule_lock: self.schedule_lock,
+            allowance,
+            breaks,
         };
         settings.normalize();
         settings.validate().map_err(|err| err.to_string())?;
         Ok(settings)
+    }
+}
+
+fn format_editor_duration(secs: u32) -> String {
+    if secs.is_multiple_of(60) { (secs / 60).to_string() } else { format!("{secs}s") }
+}
+
+fn parse_optional_duration_secs(label: &str, raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let (digits, multiplier) = if let Some(num) = trimmed.strip_suffix(['s', 'S']) {
+        (num, 1u32)
+    } else if let Some(num) = trimmed.strip_suffix(['m', 'M']) {
+        (num, 60u32)
+    } else if let Some(num) = trimmed.strip_suffix(['h', 'H']) {
+        (num, 3600u32)
+    } else {
+        (trimmed, 60u32)
+    };
+    let value: u32 =
+        digits.trim().parse().map_err(|_| format!("{label} must be a whole number (minutes, or with s/m/h suffix)"))?;
+    let secs = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("{label} must be between 1s and {MAX_LIMIT_MINUTES}m ({MAX_LIMIT_SECS}s)"))?;
+    if !(1..=MAX_LIMIT_SECS).contains(&secs) {
+        return Err(format!("{label} must be between 1s and {MAX_LIMIT_MINUTES}m ({MAX_LIMIT_SECS}s)"));
+    }
+    Ok(Some(secs))
+}
+
+fn parse_optional_allowance(raw: &str) -> Result<Option<DailyAllowance>, String> {
+    Ok(parse_optional_duration_secs("Daily allowance", raw)?
+        .map(|daily_limit_secs| DailyAllowance { daily_limit_secs }))
+}
+
+fn parse_optional_breaks(work_raw: &str, break_raw: &str) -> Result<Option<BreakConfig>, String> {
+    match (
+        parse_optional_duration_secs("Pomodoro work duration", work_raw)?,
+        parse_optional_duration_secs("Pomodoro break duration", break_raw)?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(work_secs), Some(break_secs)) => Ok(Some(BreakConfig { work_secs, break_secs })),
+        (Some(_), None) | (None, Some(_)) => {
+            Err("enter both Pomodoro work and break durations, or leave both empty".to_owned())
+        }
     }
 }
 
@@ -609,7 +683,6 @@ impl FrozenFormState {
 
 /// Messages processed by [`BastionApp::update`].
 #[derive(Debug, Clone)]
-#[expect(clippy::large_enum_variant, reason = "SnapshotLoaded carries DaemonSnapshot once per refresh")]
 pub enum Message {
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
@@ -649,10 +722,23 @@ pub enum Message {
     EditorCustomSlotInputChanged(String),
     EditorAddCustomSlot,
     EditorRemoveExtraSlot(usize),
+    EditorAllowanceMinsChanged(String),
+    EditorBreakWorkMinsChanged(String),
+    EditorBreakBreakMinsChanged(String),
     EditorSavePressed,
     EditorCancelPressed,
     BlockCreated(Result<BlockInfo, String>),
     BlockUpdated { id: BlockId, settings: BlockSettings, result: Result<BlockInfo, UpdateBlockError> },
+
+    StatsPrevDay,
+    StatsNextDay,
+    StatsToday,
+    StatsRefresh,
+    StatsLoaded { date: String, result: Result<StatsSnapshot, String> },
+    SkipBreak(BlockId),
+    BreakSkipped { block_id: BlockId, result: Result<BreakStatus, String> },
+    WindowPollTick,
+    WindowUsageReported(Result<Vec<BlockId>, String>),
 
     LockKindChanged(LockKind),
     LockDurationChanged(String),
@@ -703,6 +789,7 @@ pub enum Message {
 
 /// Root `iced::daemon` application state for `bastion-gui`.
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "application lifecycle and async in-flight flags")]
 pub struct BastionApp {
     pub socket_path: PathBuf,
     pub main_window: Option<window::Id>,
@@ -720,6 +807,15 @@ pub struct BastionApp {
     pub proof_dialog: Option<ProofDialogState>,
     pub tester: TesterState,
     pub frozen_form: FrozenFormState,
+    pub stats_date: String,
+    pub daily_report: Option<DailyReport>,
+    pub allowances: Vec<AllowanceStatus>,
+    pub breaks: Vec<BreakStatus>,
+    pub stats_loading: bool,
+    pub stats_error: Option<String>,
+    pub skipping_break: Option<BlockId>,
+    pub window_tracker: Arc<LinuxWindowTracker>,
+    pub polling_window: bool,
     pub banner: Option<Banner>,
 }
 
@@ -743,6 +839,15 @@ impl BastionApp {
             proof_dialog: None,
             tester: TesterState::default(),
             frozen_form: FrozenFormState::default(),
+            stats_date: local_today_date(),
+            daily_report: None,
+            allowances: Vec::new(),
+            breaks: Vec::new(),
+            stats_loading: false,
+            stats_error: None,
+            skipping_break: None,
+            window_tracker: Arc::new(LinuxWindowTracker::detect()),
+            polling_window: false,
             banner: None,
         };
 
@@ -789,12 +894,21 @@ impl BastionApp {
 
     /// Background polling, system tray events, and window lifecycle subscriptions.
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             iced::time::every(POLL_INTERVAL).map(|_| Message::PollTick),
             tray::tray_subscription().map(Message::Tray),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
-        ])
+        ];
+        if self.should_poll_window() {
+            subs.push(iced::time::every(WINDOW_POLL_INTERVAL).map(|_| Message::WindowPollTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    /// Whether the GUI should run fallback active-window polling (GUI tracker active and daemon tracker inactive).
+    pub(crate) fn should_poll_window(&self) -> bool {
+        self.window_tracker.status().active && !self.snapshot.as_ref().is_some_and(|s| s.status.window_tracker.active)
     }
 
     /// Top-level message dispatcher.
@@ -809,13 +923,7 @@ impl BastionApp {
                 self.sync_tray_task()
             }
             Message::Tray(event) => self.handle_tray_event(event),
-            Message::PollTick | Message::RefreshRequested => {
-                if self.refreshing {
-                    return Task::none();
-                }
-                self.refreshing = true;
-                self.fetch_snapshot_task()
-            }
+            Message::PollTick | Message::RefreshRequested => self.refresh_all_for_active_page(),
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
                 self.sync_tray_task()
@@ -823,7 +931,7 @@ impl BastionApp {
             Message::QuitRequested => self.quit_task(),
             Message::Navigate(page) => {
                 self.page = page;
-                Task::none()
+                if page == Page::Stats && !self.stats_loading { self.fetch_stats_task() } else { Task::none() }
             }
             Message::DismissBanner => {
                 self.banner = None;
@@ -889,10 +997,23 @@ impl BastionApp {
             | Message::EditorCustomSlotInputChanged(_)
             | Message::EditorAddCustomSlot
             | Message::EditorRemoveExtraSlot(_)
+            | Message::EditorAllowanceMinsChanged(_)
+            | Message::EditorBreakWorkMinsChanged(_)
+            | Message::EditorBreakBreakMinsChanged(_)
             | Message::EditorSavePressed
             | Message::EditorCancelPressed
             | Message::BlockCreated(_)
             | Message::BlockUpdated { .. } => self.handle_editor_message(message),
+
+            Message::StatsPrevDay
+            | Message::StatsNextDay
+            | Message::StatsToday
+            | Message::StatsRefresh
+            | Message::StatsLoaded { .. }
+            | Message::SkipBreak(_)
+            | Message::BreakSkipped { .. }
+            | Message::WindowPollTick
+            | Message::WindowUsageReported(_) => self.handle_stats_and_tracking_message(message),
 
             Message::LockKindChanged(_)
             | Message::LockDurationChanged(_)
@@ -1042,6 +1163,29 @@ impl BastionApp {
         Task::perform(async move { ipc_client::fetch_snapshot(&socket).await }, Message::SnapshotLoaded)
     }
 
+    fn fetch_stats_task(&mut self) -> Task<Message> {
+        self.stats_loading = true;
+        self.stats_error = None;
+        let socket = self.socket_path.clone();
+        let date = self.stats_date.clone();
+        let query_date = Some(date.clone());
+        Task::perform(async move { ipc_client::fetch_stats(&socket, query_date).await }, move |result| {
+            Message::StatsLoaded { date, result }
+        })
+    }
+
+    fn refresh_all_for_active_page(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if !self.refreshing {
+            self.refreshing = true;
+            tasks.push(self.fetch_snapshot_task());
+        }
+        if self.page == Page::Stats && !self.stats_loading {
+            tasks.push(self.fetch_stats_task());
+        }
+        Task::batch(tasks)
+    }
+
     fn sync_tray_task(&mut self) -> Task<Message> {
         let Some(handle) = self.tray_handle.clone() else {
             return Task::none();
@@ -1161,7 +1305,10 @@ impl BastionApp {
                 self.editor.validation_error = None;
             }
             Message::EditorEnabledToggled(enabled) => self.editor.enabled = enabled,
-            Message::EditorModeChanged(mode) => self.editor.mode = mode,
+            Message::EditorModeChanged(mode) => {
+                self.editor.mode = mode;
+                self.editor.validation_error = None;
+            }
             Message::EditorScheduleLockToggled(lock) => {
                 self.editor.schedule_lock = lock;
                 self.editor.validation_error = None;
@@ -1217,32 +1364,47 @@ impl BastionApp {
             Message::EditorRemoveExtraSlot(idx) => {
                 self.editor.schedule_grid.remove_extra_slot(idx);
             }
+            Message::EditorAllowanceMinsChanged(value) => {
+                self.editor.allowance_mins = value;
+                self.editor.validation_error = None;
+            }
+            Message::EditorBreakWorkMinsChanged(value) => {
+                self.editor.break_work_mins = value;
+                self.editor.validation_error = None;
+            }
+            Message::EditorBreakBreakMinsChanged(value) => {
+                self.editor.break_break_mins = value;
+                self.editor.validation_error = None;
+            }
             Message::EditorCancelPressed => {
                 self.editor = EditorState::new_blank();
                 self.page = Page::Blocks;
             }
             Message::EditorSavePressed => return self.submit_editor_save(),
-            Message::BlockCreated(result) => {
-                self.editor.saving = false;
-                match result {
-                    Ok(info) => {
-                        self.banner = Some(Banner::success(format!("Created block `{}`.", info.settings.name)));
-                        self.editor = EditorState::new_blank();
-                        self.page = Page::Blocks;
-                        self.refreshing = true;
-                        return self.fetch_snapshot_task();
-                    }
-                    Err(err) => {
-                        self.editor.validation_error = Some(err);
-                    }
-                }
-            }
+            Message::BlockCreated(result) => return self.handle_block_created(result),
             Message::BlockUpdated { id, settings, result } => {
                 return self.handle_block_updated(id, settings, result);
             }
             _ => {}
         }
         Task::none()
+    }
+
+    fn handle_block_created(&mut self, result: Result<BlockInfo, String>) -> Task<Message> {
+        self.editor.saving = false;
+        match result {
+            Ok(info) => {
+                self.banner = Some(Banner::success(format!("Created block `{}`.", info.settings.name)));
+                self.editor = EditorState::new_blank();
+                self.page = Page::Blocks;
+                self.refreshing = true;
+                self.fetch_snapshot_task()
+            }
+            Err(err) => {
+                self.editor.validation_error = Some(err);
+                Task::none()
+            }
+        }
     }
 
     fn submit_editor_save(&mut self) -> Task<Message> {
@@ -1806,6 +1968,165 @@ impl BastionApp {
         let socket = self.socket_path.clone();
         Task::perform(async move { ipc_client::cancel_frozen(&socket).await }, Message::FrozenCompleted)
     }
+
+    fn handle_stats_and_tracking_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::StatsPrevDay => {
+                self.stats_date = prev_date_str(&self.stats_date);
+                self.fetch_stats_task()
+            }
+            Message::StatsNextDay => {
+                let today = local_today_date();
+                let next = next_date_clamped(&self.stats_date, &today);
+                if next == self.stats_date {
+                    Task::none()
+                } else {
+                    self.stats_date = next;
+                    self.fetch_stats_task()
+                }
+            }
+            Message::StatsToday => {
+                self.stats_date = local_today_date();
+                self.fetch_stats_task()
+            }
+            Message::StatsRefresh => {
+                if self.stats_loading {
+                    Task::none()
+                } else {
+                    self.fetch_stats_task()
+                }
+            }
+            Message::StatsLoaded { date, result } => {
+                self.stats_loading = false;
+                if date == self.stats_date {
+                    match result {
+                        Ok(stats) => {
+                            self.daily_report = Some(stats.report);
+                            self.allowances = stats.allowances;
+                            self.breaks = stats.breaks;
+                            self.stats_error = None;
+                        }
+                        Err(err) => {
+                            self.stats_error = Some(err);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SkipBreak(id) => self.submit_skip_break(id),
+            Message::BreakSkipped { block_id, result } => {
+                if self.skipping_break == Some(block_id) {
+                    self.skipping_break = None;
+                }
+                match result {
+                    Ok(status) => {
+                        self.banner = Some(Banner::success(format!("Skipped break for `{}`.", status.block_name)));
+                        if let Some(existing) = self.breaks.iter_mut().find(|b| b.block_id == status.block_id) {
+                            *existing = status;
+                        }
+                        self.refresh_all_for_active_page()
+                    }
+                    Err(err) => {
+                        self.banner = Some(Banner::error(err));
+                        Task::none()
+                    }
+                }
+            }
+            Message::WindowPollTick => self.poll_active_window_task(),
+            Message::WindowUsageReported(result) => {
+                self.polling_window = false;
+                match result {
+                    Ok(triggered) if !triggered.is_empty() => self.refresh_all_for_active_page(),
+                    Ok(_) => Task::none(),
+                    Err(err) => {
+                        tracing::debug!(%err, "active window usage poll failed");
+                        Task::none()
+                    }
+                }
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn submit_skip_break(&mut self, block_id: BlockId) -> Task<Message> {
+        if self.skipping_break == Some(block_id) {
+            return Task::none();
+        }
+        self.skipping_break = Some(block_id);
+        let socket = self.socket_path.clone();
+        Task::perform(async move { ipc_client::skip_break(&socket, block_id).await }, move |result| {
+            Message::BreakSkipped { block_id, result }
+        })
+    }
+
+    fn poll_active_window_task(&mut self) -> Task<Message> {
+        if self.polling_window
+            || self.snapshot.as_ref().is_none_or(|s| s.status.window_tracker.active)
+            || !self.window_tracker.status().active
+        {
+            return Task::none();
+        }
+        self.polling_window = true;
+        let tracker = Arc::clone(&self.window_tracker);
+        let socket = self.socket_path.clone();
+        Task::perform(
+            async move {
+                let win = tokio::task::spawn_blocking(move || tracker.active_window())
+                    .await
+                    .map_err(|err| format!("active window poll panicked: {err}"))?
+                    .map_err(|err| err.to_string())?;
+                let Some(win) = win.filter(|w| active_window_target(w).is_some()) else {
+                    return Ok(Vec::new());
+                };
+                let (_recorded_secs, triggered_blocks) =
+                    ipc_client::report_window_usage(&socket, win, WINDOW_POLL_SECS).await?;
+                Ok(triggered_blocks)
+            },
+            Message::WindowUsageReported,
+        )
+    }
+}
+
+/// Returns today's local calendar date formatted as `YYYY-MM-DD`.
+pub fn local_today_date() -> String {
+    format_local_date(ZonedDateTime::now().datetime())
+}
+
+/// Shifts a `YYYY-MM-DD` date string by `delta_days`, returning `None` if invalid or out of range.
+pub fn step_date_str(date_str: &str, delta_days: i64) -> Option<String> {
+    let date = validate_date(date_str).ok()?;
+    let stepped = date.checked_add(Span::new().days(delta_days)).ok()?;
+    Some(format!("{:04}-{:02}-{:02}", stepped.year(), stepped.month(), stepped.day()))
+}
+
+/// Steps `date_str` back by one calendar day (falling back to `date_str` if malformed).
+pub fn prev_date_str(date_str: &str) -> String {
+    step_date_str(date_str, -1).unwrap_or_else(|| date_str.to_owned())
+}
+
+/// Steps `date_str` forward by one calendar day, clamping at `today`.
+pub fn next_date_clamped(date_str: &str, today: &str) -> String {
+    if date_str >= today {
+        return today.to_owned();
+    }
+    match step_date_str(date_str, 1) {
+        Some(next) if next.as_str() <= today => next,
+        _ => today.to_owned(),
+    }
+}
+
+/// Extracts a non-empty usage target from an [`ActiveWindow`], preferring `process_name` then `app_id`.
+pub fn active_window_target(window: &ActiveWindow) -> Option<String> {
+    window
+        .process_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let app_id = window.app_id.trim();
+            (!app_id.is_empty()).then_some(app_id)
+        })
+        .map(ToOwned::to_owned)
 }
 
 fn main_window_settings() -> window::Settings {
@@ -1822,8 +2143,9 @@ mod tests {
     use bastion_core::schedule::{TimeSlot, Weekday};
     use bastion_ipc::{
         AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION,
-        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
     };
+    use bastion_platform_linux::SystemWindowCommandRunner;
 
     use super::*;
 
@@ -1845,6 +2167,18 @@ mod tests {
             proof_dialog: None,
             tester: TesterState::default(),
             frozen_form: FrozenFormState::default(),
+            stats_date: "2026-12-18".to_owned(),
+            daily_report: None,
+            allowances: Vec::new(),
+            breaks: Vec::new(),
+            stats_loading: false,
+            stats_error: None,
+            skipping_break: None,
+            window_tracker: Arc::new(LinuxWindowTracker::with_runner(
+                WindowTrackerKind::None,
+                SystemWindowCommandRunner,
+            )),
+            polling_window: false,
             banner: None,
         }
     }
@@ -1865,6 +2199,9 @@ mod tests {
             tamper_guard: TamperGuardStatus::default(),
             frozen: FrozenStatus::default(),
             session_locker: SessionLockerStatus::default(),
+            window_tracker: WindowTrackerStatus::default(),
+            active_allowance_count: 0,
+            active_break_count: 0,
         }
     }
 
@@ -1875,6 +2212,8 @@ mod tests {
             lock,
             active,
             locked,
+            allowance_status: None,
+            break_status: None,
         }
     }
 
@@ -1912,10 +2251,14 @@ mod tests {
                 enabled: false,
                 schedule: Schedule::Always,
                 schedule_lock: false,
+                allowance: None,
+                breaks: None,
             },
             lock: LockInfo::None,
             active: false,
             locked: false,
+            allowance_status: None,
+            break_status: None,
         };
 
         app.open_edit_editor(&always_block);
@@ -1929,6 +2272,9 @@ mod tests {
         assert_eq!(app.editor.web_rules, vec![web_rule.clone()]);
         assert_eq!(app.editor.app_rules, vec![app_rule.clone()]);
         assert_eq!(app.editor.schedule_grid.extra_slots, []);
+        assert_eq!(app.editor.allowance_mins, "");
+        assert_eq!(app.editor.break_work_mins, "");
+        assert_eq!(app.editor.break_break_mins, "");
 
         let weekly_id = Uuid::from_u128(11);
         let hour_slot = TimeSlot::new(Weekday::Mon, 9 * 60, 11 * 60).unwrap();
@@ -1943,10 +2289,14 @@ mod tests {
                 enabled: true,
                 schedule: Schedule::Weekly(vec![hour_slot, extra_slot]),
                 schedule_lock: true,
+                allowance: Some(DailyAllowance { daily_limit_secs: 45 * 60 }),
+                breaks: Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }),
             },
             lock: LockInfo::Password,
             active: true,
             locked: true,
+            allowance_status: None,
+            break_status: None,
         };
 
         app.open_edit_editor(&weekly_block);
@@ -1961,6 +2311,9 @@ mod tests {
         assert!(app.editor.schedule_grid.cells[0][10]);
         assert!(!app.editor.schedule_grid.cells[0][11]);
         assert_eq!(app.editor.schedule_grid.extra_slots, vec![extra_slot]);
+        assert_eq!(app.editor.allowance_mins, "45");
+        assert_eq!(app.editor.break_work_mins, "25");
+        assert_eq!(app.editor.break_break_mins, "5");
     }
 
     #[test]
@@ -2511,5 +2864,194 @@ mod tests {
         assert_eq!(app.frozen_form.validation_error.as_deref(), Some("sentinel"));
         let _ = app.submit_frozen_cancel();
         assert_eq!(app.frozen_form.validation_error.as_deref(), Some("sentinel"));
+    }
+
+    #[test]
+    fn editor_allowance_and_break_form_parsing_and_validation() {
+        let mut editor = EditorState::new_blank();
+        editor.name = "Focus".to_owned();
+        editor.mode = Mode::Blocklist;
+
+        // Blank fields produce None for both allowance and breaks.
+        let base = editor.build_settings().expect("blank allowance/breaks valid");
+        assert_eq!(base.allowance, None);
+        assert_eq!(base.breaks, None);
+
+        // Valid allowance and break fields parse to seconds.
+        editor.allowance_mins = " 45 ".to_owned();
+        editor.break_work_mins = "25".to_owned();
+        editor.break_break_mins = " 5 ".to_owned();
+        let populated = editor.build_settings().expect("valid allowance & breaks");
+        assert_eq!(populated.allowance, Some(DailyAllowance { daily_limit_secs: 45 * 60 }));
+        assert_eq!(populated.breaks, Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }));
+
+        // Boundary 1 and 1440 minutes accepted.
+        editor.allowance_mins = "1440".to_owned();
+        editor.break_work_mins = "1".to_owned();
+        editor.break_break_mins = "1440".to_owned();
+        assert!(editor.build_settings().is_ok());
+
+        // Non-numeric, zero, and >1440 rejected for allowance.
+        for bad in ["abc", "-5", "12.5", "0", "1441"] {
+            editor.allowance_mins = bad.to_owned();
+            assert!(editor.build_settings().is_err(), "allowance `{bad}` should fail");
+        }
+        editor.allowance_mins.clear();
+
+        // Half-filled break fields rejected.
+        editor.break_work_mins = "25".to_owned();
+        editor.break_break_mins = "   ".to_owned();
+        let err = editor.build_settings().unwrap_err();
+        assert!(err.contains("both"), "unexpected half-filled error: {err}");
+
+        editor.break_work_mins.clear();
+        editor.break_break_mins = "5".to_owned();
+        assert!(editor.build_settings().is_err());
+
+        // Invalid break durations rejected.
+        for (w, b) in [("0", "5"), ("25", "0"), ("1441", "5"), ("25", "1441"), ("abc", "5"), ("25", "xyz")] {
+            editor.break_work_mins = w.to_owned();
+            editor.break_break_mins = b.to_owned();
+            assert!(editor.build_settings().is_err(), "breaks ({w}, {b}) should fail");
+        }
+        editor.break_work_mins.clear();
+        editor.break_break_mins.clear();
+
+        // Allowlist + allowance rejected via BlockSettings::validate(), and submit sets validation_error.
+        editor.mode = Mode::Allowlist;
+        editor.allowance_mins = "30".to_owned();
+        let mut app = test_app();
+        app.editor = editor;
+        let _ = app.update(Message::EditorSavePressed);
+        assert!(!app.editor.saving);
+        assert!(app.editor.validation_error.as_deref().unwrap().contains("allowlist"));
+    }
+
+    #[test]
+    fn editor_preserves_sub_minute_durations_on_round_trip() {
+        let mut block = sample_block(Uuid::from_u128(55), "SubMinute", LockInfo::None, false, false);
+        block.settings.mode = Mode::Blocklist;
+        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+        block.settings.breaks = Some(BreakConfig { work_secs: 90, break_secs: 15 });
+
+        let editor = EditorState::from_block(&block);
+        assert_eq!(editor.allowance_mins, "30s");
+        assert_eq!(editor.break_work_mins, "90s");
+        assert_eq!(editor.break_break_mins, "15s");
+
+        let rebuilt = editor.build_settings().expect("sub-minute settings should round-trip");
+        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 30 }));
+        assert_eq!(rebuilt.breaks, Some(BreakConfig { work_secs: 90, break_secs: 15 }));
+
+        // Unit suffixes (s/m/h) and whole-minute formatting work as expected.
+        let mut unit_editor = EditorState::new_blank();
+        unit_editor.name = "Units".to_owned();
+        unit_editor.allowance_mins = "1H".to_owned();
+        unit_editor.break_work_mins = "2M".to_owned();
+        unit_editor.break_break_mins = "30S".to_owned();
+        let unit_settings = unit_editor.build_settings().expect("unit suffixes should parse");
+        assert_eq!(unit_settings.allowance, Some(DailyAllowance { daily_limit_secs: 3600 }));
+        assert_eq!(unit_settings.breaks, Some(BreakConfig { work_secs: 120, break_secs: 30 }));
+
+        let mut unit_block = sample_block(Uuid::from_u128(56), "Units", LockInfo::None, false, false);
+        unit_block.settings = unit_settings;
+        let round_editor = EditorState::from_block(&unit_block);
+        assert_eq!(round_editor.allowance_mins, "60");
+        assert_eq!(round_editor.break_work_mins, "2");
+        assert_eq!(round_editor.break_break_mins, "30s");
+
+        for bad in ["0s", "86401s", "1441m", "25h", "s", "30x"] {
+            unit_editor.allowance_mins = bad.to_owned();
+            assert!(unit_editor.build_settings().is_err(), "allowance `{bad}` should fail");
+        }
+    }
+
+    #[test]
+    fn stats_date_stepping_handles_boundaries_and_clamps_to_today() {
+        // Month, year, and leap-year stepping.
+        assert_eq!(prev_date_str("2026-03-01"), "2026-02-28");
+        assert_eq!(prev_date_str("2024-03-01"), "2024-02-29");
+        assert_eq!(prev_date_str("2026-01-01"), "2025-12-31");
+        assert_eq!(step_date_str("2026-12-31", 1), Some("2027-01-01".to_owned()));
+        assert_eq!(step_date_str("invalid", -1), None);
+
+        // Next clamps at today.
+        assert_eq!(next_date_clamped("2026-12-16", "2026-12-18"), "2026-12-17");
+        assert_eq!(next_date_clamped("2026-12-17", "2026-12-18"), "2026-12-18");
+        assert_eq!(next_date_clamped("2026-12-18", "2026-12-18"), "2026-12-18");
+        assert_eq!(next_date_clamped("2026-12-20", "2026-12-18"), "2026-12-18");
+
+        // BastionApp Prev / Next / Today message flow.
+        let mut app = test_app();
+        let today = local_today_date();
+        app.stats_date = today.clone();
+
+        let _ = app.update(Message::StatsPrevDay);
+        assert_eq!(app.stats_date, prev_date_str(&today));
+        assert!(app.stats_loading);
+
+        let _ = app.update(Message::StatsNextDay);
+        assert_eq!(app.stats_date, today);
+
+        // Pressing Next on today is a no-op.
+        app.stats_loading = false;
+        let _ = app.update(Message::StatsNextDay);
+        assert_eq!(app.stats_date, today);
+        assert!(!app.stats_loading);
+
+        // Jumping to Today from a past date resets stats_date.
+        app.stats_date = "2020-01-15".to_owned();
+        let _ = app.update(Message::StatsToday);
+        assert_eq!(app.stats_date, today);
+    }
+
+    #[test]
+    fn active_window_target_and_polling_guards() {
+        let win_with_proc = ActiveWindow {
+            app_id: "firefox".to_owned(),
+            process_name: Some("  firefox-bin ".to_owned()),
+            exe_path: None,
+            title: None,
+        };
+        assert_eq!(active_window_target(&win_with_proc), Some("firefox-bin".to_owned()));
+
+        let win_app_id_only = ActiveWindow {
+            app_id: " org.kde.kate ".to_owned(),
+            process_name: Some("   ".to_owned()),
+            exe_path: None,
+            title: None,
+        };
+        assert_eq!(active_window_target(&win_app_id_only), Some("org.kde.kate".to_owned()));
+
+        let win_empty = ActiveWindow { app_id: "  ".to_owned(), process_name: None, exe_path: None, title: None };
+        assert_eq!(active_window_target(&win_empty), None);
+
+        // WindowPollTick is guarded when disconnected, inactive tracker, or already polling.
+        let mut app = test_app();
+        assert!(!app.should_poll_window());
+        let _ = app.update(Message::WindowPollTick);
+        assert!(!app.polling_window);
+
+        // When GUI tracker is active, should_poll_window depends on daemon's window_tracker.active.
+        app.window_tracker =
+            Arc::new(LinuxWindowTracker::with_runner(WindowTrackerKind::Hyprland, SystemWindowCommandRunner));
+
+        let mut active_daemon_status = sample_status(0, 0, 0);
+        active_daemon_status.window_tracker =
+            WindowTrackerStatus { kind: WindowTrackerKind::Hyprland, active: true, detail: None };
+        app.snapshot = Some(DaemonSnapshot { status: active_daemon_status, blocks: Vec::new() });
+        assert!(!app.should_poll_window());
+        let _ = app.update(Message::WindowPollTick);
+        assert!(!app.polling_window);
+
+        let mut inactive_daemon_status = sample_status(0, 0, 0);
+        inactive_daemon_status.window_tracker =
+            WindowTrackerStatus { kind: WindowTrackerKind::None, active: false, detail: None };
+        app.snapshot = Some(DaemonSnapshot { status: inactive_daemon_status, blocks: Vec::new() });
+        assert!(app.should_poll_window());
+
+        app.polling_window = true;
+        let _ = app.update(Message::WindowUsageReported(Ok(vec![])));
+        assert!(!app.polling_window);
     }
 }

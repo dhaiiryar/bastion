@@ -5,8 +5,9 @@ pub mod codec;
 pub mod protocol;
 
 pub use bastion_platform::{
-    AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus,
-    ClockGuardStatus, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
+    ActiveWindow, AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind,
+    BrowserPolicyStatus, ClockGuardStatus, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind,
+    WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
 };
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
@@ -113,7 +114,10 @@ mod tests {
         assert_eq!(resp_json["blocked"], true);
         let resp_round: Response = serde_json::from_value(resp_json).unwrap();
         assert_eq!(resp_round, resp);
+    }
 
+    #[test]
+    fn daemon_status_serde_round_trip_and_legacy_defaults() {
         let status = DaemonStatus {
             daemon_version: "0.1.0".to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -176,6 +180,13 @@ mod tests {
                 terminated_session_count: 0,
                 detail: Some("session locker active".to_owned()),
             },
+            window_tracker: WindowTrackerStatus {
+                kind: WindowTrackerKind::Hyprland,
+                active: true,
+                detail: Some("window tracker active".to_owned()),
+            },
+            active_allowance_count: 2,
+            active_break_count: 1,
         };
         let status_json = serde_json::to_string(&status).unwrap();
         let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
@@ -200,6 +211,9 @@ mod tests {
         assert_eq!(legacy_status.tamper_guard, TamperGuardStatus::default());
         assert_eq!(legacy_status.frozen, FrozenStatus::default());
         assert_eq!(legacy_status.session_locker, SessionLockerStatus::default());
+        assert_eq!(legacy_status.window_tracker, WindowTrackerStatus::default());
+        assert_eq!(legacy_status.active_allowance_count, 0);
+        assert_eq!(legacy_status.active_break_count, 0);
         assert_eq!(legacy_status.block_count, 1);
     }
 
@@ -412,5 +426,118 @@ mod tests {
         assert_eq!(err_json["error"]["source"]["kind"], "cannot_weaken_allowlist");
         let err_round: Response = serde_json::from_value(err_json).unwrap();
         assert_eq!(err_round, err_resp);
+    }
+
+    #[test]
+    fn stats_allowance_and_break_serde_round_trip() {
+        use bastion_core::{
+            AllowanceStatus, Block, BlockSettings, BreakPhase, BreakStatus, Context, DailyReport, StatsError,
+            UsageEntry, UsageKind,
+        };
+        use jiff::civil::date;
+
+        let block_id = Uuid::from_u128(99);
+
+        let full_window_req = Request::ReportWindowUsage {
+            window: ActiveWindow {
+                app_id: "com.valvesoftware.Steam".to_owned(),
+                process_name: Some("steamwebhelper".to_owned()),
+                exe_path: Some("/app/bin/steam".into()),
+                title: Some("Steam".to_owned()),
+            },
+            duration_secs: 15,
+        };
+        let minimal_window_req = Request::ReportWindowUsage {
+            window: ActiveWindow { app_id: "firefox".to_owned(), process_name: None, exe_path: None, title: None },
+            duration_secs: 5,
+        };
+
+        let requests = [
+            Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 30 },
+            full_window_req,
+            minimal_window_req,
+            Request::GetDailyReport { date: Some("2026-12-18".to_owned()) },
+            Request::GetDailyReport { date: None },
+            Request::GetUsageRange { start_date: "2026-12-11".to_owned(), end_date: "2026-12-18".to_owned() },
+            Request::GetAllowances,
+            Request::GetBreaks,
+            Request::SkipBreak { id: block_id },
+        ];
+        for req in requests {
+            let val = serde_json::to_value(&req).unwrap();
+            let round: Request = serde_json::from_value(val).unwrap();
+            assert_eq!(round, req);
+        }
+
+        let minimal_daily: Request = serde_json::from_value(serde_json::json!({ "op": "get_daily_report" })).unwrap();
+        assert_eq!(minimal_daily, Request::GetDailyReport { date: None });
+
+        let report = DailyReport {
+            date: "2026-12-18".to_owned(),
+            total_site_secs: 120,
+            total_app_secs: 60,
+            sites: vec![UsageEntry { kind: UsageKind::Site, target: "reddit.com".to_owned(), total_secs: 120 }],
+            apps: vec![UsageEntry { kind: UsageKind::App, target: "steam".to_owned(), total_secs: 60 }],
+        };
+        let allowance = AllowanceStatus {
+            block_id,
+            block_name: "Social".to_owned(),
+            date: "2026-12-18".to_owned(),
+            daily_limit_secs: 1800,
+            used_secs: 120,
+            remaining_secs: 1680,
+            exhausted: false,
+        };
+        let break_status = BreakStatus {
+            block_id,
+            block_name: "Focus".to_owned(),
+            work_secs: 1500,
+            break_secs: 300,
+            phase: BreakPhase::Work,
+            remaining_secs: 900,
+            anchor: jiff::Timestamp::from_second(1_000).unwrap(),
+        };
+
+        let responses = [
+            Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![block_id] },
+            Response::DailyReport(report.clone()),
+            Response::UsageRange { reports: vec![report] },
+            Response::Allowances { allowances: vec![allowance.clone()] },
+            Response::Breaks { breaks: vec![break_status.clone()] },
+            Response::BreakStatus(break_status.clone()),
+        ];
+        for resp in responses {
+            let val = serde_json::to_value(&resp).unwrap();
+            let round: Response = serde_json::from_value(val).unwrap();
+            assert_eq!(round, resp);
+        }
+
+        let stats_err: ApiError = StatsError::InvalidDate("bad".to_owned()).into();
+        let err_resp = Response::Error { error: stats_err };
+        let err_json = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(err_json["error"]["kind"], "stats");
+        let err_round: Response = serde_json::from_value(err_json).unwrap();
+        assert_eq!(err_round, err_resp);
+
+        let block = Block::new(block_id, BlockSettings::new("Social"));
+        let ctx =
+            Context { now: jiff::Timestamp::UNIX_EPOCH, local: date(2026, 12, 18).at(12, 0, 0, 0), boot_id: "boot-1" };
+        let info = BlockInfo::from_block(&block, &ctx).with_runtime_status(Some(allowance), Some(break_status));
+        assert!(info.allowance_status.is_some());
+        assert!(info.break_status.is_some());
+        let info_json = serde_json::to_value(&info).unwrap();
+        let info_round: BlockInfo = serde_json::from_value(info_json).unwrap();
+        assert_eq!(info_round, info);
+
+        let legacy_info: BlockInfo = serde_json::from_value(serde_json::json!({
+            "id": block_id,
+            "settings": { "name": "Social", "enabled": true },
+            "lock": { "kind": "none" },
+            "active": true,
+            "locked": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_info.allowance_status, None);
+        assert_eq!(legacy_info.break_status, None);
     }
 }

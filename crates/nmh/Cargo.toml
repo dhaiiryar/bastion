@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+bastion-core.workspace = true
 bastion-ipc.workspace = true
 bastion-platform.workspace = true
 clap.workspace = true

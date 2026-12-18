@@ -17,7 +17,18 @@ export interface StatusRequest {
   type: "status";
 }
 
-export type NativeRequest = HeartbeatRequest | CheckUrlRequest | StatusRequest;
+export interface ReportUsageRequest {
+  id?: number;
+  type: "report_usage";
+  domain: string;
+  duration_secs: number;
+}
+
+export type NativeRequest =
+  | HeartbeatRequest
+  | CheckUrlRequest
+  | StatusRequest
+  | ReportUsageRequest;
 
 export interface HeartbeatAckResponse {
   id: number;
@@ -44,6 +55,13 @@ export interface StatusResponse {
   locked_block_count: number;
 }
 
+export interface UsageAckResponse {
+  id?: number;
+  type: "usage_ack";
+  recorded_secs: number;
+  triggered_blocks: string[];
+}
+
 export interface ErrorResponse {
   id: number;
   type: "error";
@@ -55,6 +73,7 @@ export type NativeResponse =
   | HeartbeatAckResponse
   | UrlCheckResponse
   | StatusResponse
+  | UsageAckResponse
   | ErrorResponse;
 
 export interface ExtensionState {

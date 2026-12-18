@@ -3,22 +3,24 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bastion_core::{
-    AppIdentity, Block, BlockId, Context, FrozenError, FrozenMode, FrozenSession, Lock, LockError, PolicySnapshot,
-    Proof, check_change, rules::normalize_host,
+    AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, FrozenError, FrozenMode,
+    FrozenSession, Lock, LockError, PolicySnapshot, Proof, RuntimeBlockState, UsageKind, check_change, evaluate_break,
+    format_local_date, normalize_app_target, normalize_site_target, rules::normalize_host, validate_date,
+    validate_usage_duration,
 };
 use bastion_ipc::{
     ApiError, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION, Request, Response,
 };
 use bastion_platform::{
-    AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, SessionLockerStatus, TamperGuardStatus,
-    WebEnforcerStatus,
+    ActiveWindow, AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, SessionLockerStatus,
+    TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
 };
 use jiff::{SignedDuration, Timestamp};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::clock::ClockTracker;
@@ -39,6 +41,9 @@ pub struct DaemonState {
     blocks: HashMap<BlockId, Block>,
     frozen: Option<FrozenSession>,
     challenges: HashMap<Uuid, PendingChallenge>,
+    allowance_date: String,
+    allowance_usage: HashMap<BlockId, u32>,
+    break_anchors: HashMap<BlockId, Timestamp>,
     store: Store,
     boot_id: String,
     clock: Arc<ClockTracker>,
@@ -72,10 +77,23 @@ impl DaemonState {
         if store.load_clock_anchor()?.is_none() {
             store.save_clock_anchor(&clock.persisted_anchor())?;
         }
+        let now = clock.effective_now();
+        let today = format_local_date(clock.effective_local());
+        let allowance_usage = store.load_allowance_usage(&today)?;
+        let mut break_anchors = store.load_break_anchors()?;
+        for (&id, block) in &blocks {
+            if block.settings.breaks.is_some() && !break_anchors.contains_key(&id) {
+                store.save_break_anchor(id, now)?;
+                break_anchors.insert(id, now);
+            }
+        }
         Ok(Self {
             blocks,
             frozen,
             challenges: HashMap::new(),
+            allowance_date: today,
+            allowance_usage,
+            break_anchors,
             store,
             boot_id,
             clock,
@@ -99,6 +117,122 @@ impl DaemonState {
 
     pub fn effective_now(&self) -> Timestamp {
         self.clock.effective_now()
+    }
+
+    pub fn effective_local(&self) -> jiff::civil::DateTime {
+        self.clock.effective_local()
+    }
+
+    pub fn ensure_allowance_date(&mut self, date: &str) {
+        if self.allowance_date != date {
+            date.clone_into(&mut self.allowance_date);
+            match self.store.load_allowance_usage(date) {
+                Ok(usage) => self.allowance_usage = usage,
+                Err(err) => {
+                    warn!(error = %err, date = %date, "failed to load allowance usage on date rollover");
+                    self.allowance_usage.clear();
+                }
+            }
+        }
+    }
+
+    pub fn ensure_current_allowance_date(&mut self) -> String {
+        let today = format_local_date(self.clock.effective_local());
+        self.ensure_allowance_date(&today);
+        today
+    }
+
+    fn allowance_used_for(&self, block_id: BlockId, today: &str) -> u32 {
+        if self.allowance_date == today { self.allowance_usage.get(&block_id).copied().unwrap_or(0) } else { 0 }
+    }
+
+    pub fn runtime_block_state(&self, ctx: &Context<'_>) -> RuntimeBlockState {
+        let today = format_local_date(ctx.local);
+        let mut runtime = RuntimeBlockState::default();
+        for block in self.blocks.values() {
+            if !block.is_active(ctx.local) {
+                continue;
+            }
+            if let Some(allowance) = block.settings.allowance {
+                let used = self.allowance_used_for(block.id, &today);
+                if used < allowance.daily_limit_secs {
+                    runtime.allowance_remaining.insert(block.id);
+                }
+            }
+            if let Some(breaks) = block.settings.breaks {
+                let anchor = self.break_anchors.get(&block.id).copied().unwrap_or(ctx.now);
+                let (phase, _) = evaluate_break(&breaks, anchor, ctx.now);
+                if phase == BreakPhase::Break {
+                    runtime.on_break.insert(block.id);
+                }
+            }
+        }
+        runtime
+    }
+
+    pub fn next_break_transition_delay(&self, now: Timestamp, local: jiff::civil::DateTime) -> Option<Duration> {
+        self.blocks
+            .values()
+            .filter(|block| block.is_active(local))
+            .filter_map(|block| {
+                let breaks = block.settings.breaks?;
+                let anchor = self.break_anchors.get(&block.id).copied().unwrap_or(now);
+                let (_phase, remaining) = evaluate_break(&breaks, anchor, now);
+                Some(Duration::from_secs(u64::from(remaining).saturating_add(1)))
+            })
+            .min()
+    }
+
+    pub fn seconds_until_next_midnight(&self) -> Duration {
+        let now = self.clock.effective_now();
+        let zoned = now.to_zoned_datetime(jiff::tz::TimeZone::system());
+        if let Ok(tomorrow) = zoned.tomorrow()
+            && let Ok(midnight_zoned) = tomorrow.start_of_day()
+        {
+            let secs = (midnight_zoned.timestamp() - now).as_secs().max(0);
+            return Duration::from_secs(u64::try_from(secs).unwrap_or(0).saturating_add(1));
+        }
+        let local = zoned.datetime();
+        let secs_today = u64::try_from(local.hour()).unwrap_or(0) * 3_600
+            + u64::try_from(local.minute()).unwrap_or(0) * 60
+            + u64::try_from(local.second()).unwrap_or(0);
+        Duration::from_secs(86_400u64.saturating_sub(secs_today).saturating_add(1))
+    }
+
+    pub fn allowance_status_for(&self, block: &Block, today: &str) -> Option<AllowanceStatus> {
+        let allowance = block.settings.allowance?;
+        let used_secs = self.allowance_used_for(block.id, today);
+        let remaining_secs = allowance.daily_limit_secs.saturating_sub(used_secs);
+        Some(AllowanceStatus {
+            block_id: block.id,
+            block_name: block.settings.name.clone(),
+            date: today.to_owned(),
+            daily_limit_secs: allowance.daily_limit_secs,
+            used_secs,
+            remaining_secs,
+            exhausted: used_secs >= allowance.daily_limit_secs,
+        })
+    }
+
+    pub fn break_status_for(&self, block: &Block, now: Timestamp) -> Option<BreakStatus> {
+        let breaks = block.settings.breaks?;
+        let anchor = self.break_anchors.get(&block.id).copied().unwrap_or(now);
+        let (phase, remaining_secs) = evaluate_break(&breaks, anchor, now);
+        Some(BreakStatus {
+            block_id: block.id,
+            block_name: block.settings.name.clone(),
+            work_secs: breaks.work_secs,
+            break_secs: breaks.break_secs,
+            phase,
+            remaining_secs,
+            anchor,
+        })
+    }
+
+    fn make_block_info(&self, block: &Block, ctx: &Context<'_>, today: &str) -> BlockInfo {
+        let allowance_status = self.allowance_status_for(block, today);
+        let break_status = self.break_status_for(block, ctx.now);
+        BlockInfo::from_block(block, ctx).with_runtime_status(allowance_status, break_status)
     }
 
     pub fn active_frozen(&self) -> Option<&FrozenSession> {
@@ -143,7 +277,8 @@ impl DaemonState {
     pub fn policy_snapshot(&self) -> PolicySnapshot {
         let ctx = self.now_context();
         let blocks: Vec<Block> = self.blocks.values().cloned().collect();
-        PolicySnapshot::from_blocks_and_frozen(&blocks, ctx.local, self.active_frozen(), ctx.now)
+        let runtime = self.runtime_block_state(&ctx);
+        PolicySnapshot::from_blocks_with_runtime(&blocks, ctx.local, self.active_frozen(), ctx.now, &runtime)
     }
 
     #[expect(clippy::too_many_arguments, reason = "collects per-enforcer status snapshots alongside the request")]
@@ -156,6 +291,7 @@ impl DaemonState {
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
         session_locker: SessionLockerStatus,
+        window_tracker: WindowTrackerStatus,
     ) -> (Response, bool) {
         match self.try_handle(
             request,
@@ -165,6 +301,7 @@ impl DaemonState {
             app_enforcer,
             tamper_guard,
             session_locker,
+            window_tracker,
         ) {
             Ok(result) => result,
             Err(error) => (Response::Error { error }, false),
@@ -185,10 +322,19 @@ impl DaemonState {
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
         session_locker: SessionLockerStatus,
+        window_tracker: WindowTrackerStatus,
     ) -> Result<(Response, bool), ApiError> {
+        let _today = self.ensure_current_allowance_date();
         match request {
             Request::Status => Ok((
-                self.handle_status(web_enforcer, browser_policy, app_enforcer, tamper_guard, session_locker),
+                self.handle_status(
+                    web_enforcer,
+                    browser_policy,
+                    app_enforcer,
+                    tamper_guard,
+                    session_locker,
+                    window_tracker,
+                ),
                 false,
             )),
             Request::ListBlocks => Ok((self.handle_list_blocks(), false)),
@@ -225,6 +371,19 @@ impl DaemonState {
             Request::CheckLogin { username, uid, service } => {
                 Ok((self.handle_check_login(&username, uid, service.as_deref()), false))
             }
+            Request::ReportUsage { kind, target, duration_secs } => {
+                self.handle_report_usage(kind, &target, duration_secs)
+            }
+            Request::ReportWindowUsage { window, duration_secs } => {
+                self.handle_report_window_usage(&window, duration_secs)
+            }
+            Request::GetDailyReport { date } => self.handle_get_daily_report(date).map(|r| (r, false)),
+            Request::GetUsageRange { start_date, end_date } => {
+                self.handle_get_usage_range(&start_date, &end_date).map(|r| (r, false))
+            }
+            Request::GetAllowances => Ok((self.handle_get_allowances(), false)),
+            Request::GetBreaks => Ok((self.handle_get_breaks(), false)),
+            Request::SkipBreak { id } => self.handle_skip_break(id).map(|r| (r, true)),
         }
     }
 
@@ -235,14 +394,23 @@ impl DaemonState {
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
         session_locker: SessionLockerStatus,
+        window_tracker: WindowTrackerStatus,
     ) -> Response {
         let ctx = self.now_context();
         let mut active_block_count = 0usize;
         let mut locked_block_count = 0usize;
+        let mut active_allowance_count = 0usize;
+        let mut active_break_count = 0usize;
         for block in self.blocks.values() {
             let active = block.is_active(ctx.local);
             if active {
                 active_block_count += 1;
+                if block.settings.allowance.is_some() {
+                    active_allowance_count += 1;
+                }
+                if block.settings.breaks.is_some() {
+                    active_break_count += 1;
+                }
             }
             if is_block_locked(block, &ctx) {
                 locked_block_count += 1;
@@ -269,6 +437,9 @@ impl DaemonState {
             tamper_guard,
             frozen: self.frozen_status(),
             session_locker,
+            window_tracker,
+            active_allowance_count,
+            active_break_count,
         })
     }
 
@@ -439,17 +610,197 @@ impl DaemonState {
         Response::HeartbeatAck { server_time: ctx.now, active_web_blocks, next_heartbeat_secs }
     }
 
+    pub fn record_active_window_usage(
+        &mut self,
+        window: &ActiveWindow,
+        duration_secs: u32,
+    ) -> Result<Vec<BlockId>, ApiError> {
+        validate_usage_duration(duration_secs)?;
+        let raw_target = non_empty_trimmed(window.process_name.as_deref()).unwrap_or(&window.app_id);
+        let normalized_target = normalize_app_target(raw_target)?;
+        let today = self.ensure_current_allowance_date();
+        let local = self.clock.effective_local();
+
+        let exe_path = window.exe_path.as_deref();
+        let comm = non_empty_trimmed(window.process_name.as_deref())
+            .or_else(|| exe_path.and_then(Path::file_name).and_then(|s| s.to_str()))
+            .unwrap_or(&normalized_target);
+        let appimage_path = exe_path.filter(|p| {
+            p.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+        });
+        let app_id = non_empty_trimmed(Some(&window.app_id));
+        let identity = AppIdentity {
+            exe: exe_path,
+            comm,
+            sha256: None,
+            flatpak_id: app_id,
+            snap_name: app_id,
+            appimage_path,
+            desktop_id: app_id,
+        };
+        self.record_usage_internal(UsageKind::App, &normalized_target, Some(&identity), duration_secs, &today, local)
+    }
+
+    fn handle_report_window_usage(
+        &mut self,
+        window: &ActiveWindow,
+        duration_secs: u32,
+    ) -> Result<(Response, bool), ApiError> {
+        let triggered_blocks = self.record_active_window_usage(window, duration_secs)?;
+        let mutated = !triggered_blocks.is_empty();
+        Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
+    }
+
+    fn handle_report_usage(
+        &mut self,
+        kind: UsageKind,
+        target: &str,
+        duration_secs: u32,
+    ) -> Result<(Response, bool), ApiError> {
+        validate_usage_duration(duration_secs)?;
+        let normalized_target = match kind {
+            UsageKind::Site => normalize_site_target(target)?,
+            UsageKind::App => normalize_app_target(target)?,
+        };
+        let today = self.ensure_current_allowance_date();
+        let local = self.clock.effective_local();
+
+        let triggered_blocks = if kind == UsageKind::App {
+            let exe_path = normalized_target.contains('/').then(|| Path::new(normalized_target.as_str()));
+            let comm =
+                exe_path.and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or(normalized_target.as_str());
+            let appimage_path = exe_path.filter(|p| {
+                p.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+            });
+            let identity = AppIdentity {
+                exe: exe_path,
+                comm,
+                sha256: None,
+                flatpak_id: Some(normalized_target.as_str()),
+                snap_name: Some(normalized_target.as_str()),
+                appimage_path,
+                desktop_id: Some(normalized_target.as_str()),
+            };
+            self.record_usage_internal(kind, &normalized_target, Some(&identity), duration_secs, &today, local)?
+        } else {
+            self.record_usage_internal(kind, &normalized_target, None, duration_secs, &today, local)?
+        };
+        let mutated = !triggered_blocks.is_empty();
+        Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
+    }
+
+    fn record_usage_internal(
+        &mut self,
+        kind: UsageKind,
+        normalized_target: &str,
+        app_identity: Option<&AppIdentity<'_>>,
+        duration_secs: u32,
+        today: &str,
+        local: jiff::civil::DateTime,
+    ) -> Result<Vec<BlockId>, ApiError> {
+        self.store
+            .add_usage(today, kind, normalized_target, duration_secs)
+            .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+
+        let mut matching_blocks: Vec<(BlockId, u32)> = Vec::new();
+        for block in self.blocks.values() {
+            if !block.is_active(local) {
+                continue;
+            }
+            let Some(allowance) = block.settings.allowance else {
+                continue;
+            };
+            let matches = match kind {
+                UsageKind::Site => block.settings.blocks_domain(normalized_target),
+                UsageKind::App => app_identity.is_some_and(|id| block.settings.blocks_app_identity(id)),
+            };
+            if matches {
+                matching_blocks.push((block.id, allowance.daily_limit_secs));
+            }
+        }
+        matching_blocks.sort_by_key(|(id, _)| *id);
+
+        let mut triggered_blocks = Vec::new();
+        for (block_id, daily_limit_secs) in matching_blocks {
+            let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
+            let new_used = self
+                .store
+                .add_allowance_usage(block_id, today, duration_secs)
+                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.allowance_usage.insert(block_id, new_used);
+            if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
+                triggered_blocks.push(block_id);
+            }
+        }
+        Ok(triggered_blocks)
+    }
+
+    fn handle_get_daily_report(&self, date: Option<String>) -> Result<Response, ApiError> {
+        let target_date = match date {
+            Some(d) => {
+                validate_date(&d)?;
+                d
+            }
+            None => format_local_date(self.clock.effective_local()),
+        };
+        let report =
+            self.store.load_daily_report(&target_date).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        Ok(Response::DailyReport(report))
+    }
+
+    fn handle_get_usage_range(&self, start_date: &str, end_date: &str) -> Result<Response, ApiError> {
+        let start = validate_date(start_date)?;
+        let end = validate_date(end_date)?;
+        if start > end {
+            return Err(ApiError::InvalidInput { message: "start_date must be <= end_date".to_owned() });
+        }
+        let reports = self
+            .store
+            .load_usage_range(start_date, end_date)
+            .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        Ok(Response::UsageRange { reports })
+    }
+
+    fn handle_get_allowances(&self) -> Response {
+        let today = format_local_date(self.clock.effective_local());
+        let mut allowances: Vec<AllowanceStatus> =
+            self.blocks.values().filter_map(|b| self.allowance_status_for(b, &today)).collect();
+        allowances.sort_by(|a, b| a.block_name.cmp(&b.block_name).then_with(|| a.block_id.cmp(&b.block_id)));
+        Response::Allowances { allowances }
+    }
+
+    fn handle_get_breaks(&self) -> Response {
+        let now = self.clock.effective_now();
+        let mut breaks: Vec<BreakStatus> = self.blocks.values().filter_map(|b| self.break_status_for(b, now)).collect();
+        breaks.sort_by(|a, b| a.block_name.cmp(&b.block_name).then_with(|| a.block_id.cmp(&b.block_id)));
+        Response::Breaks { breaks }
+    }
+
+    fn handle_skip_break(&mut self, id: BlockId) -> Result<Response, ApiError> {
+        let block = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?.clone();
+        if block.settings.breaks.is_none() {
+            return Err(ApiError::InvalidInput { message: "block does not have scheduled breaks".to_owned() });
+        }
+        let now = self.clock.effective_now();
+        self.store.save_break_anchor(id, now).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        self.break_anchors.insert(id, now);
+        let status = self.break_status_for(&block, now).expect("checked breaks is Some");
+        Ok(Response::BreakStatus(status))
+    }
+
     fn handle_list_blocks(&self) -> Response {
         let ctx = self.now_context();
-        let mut infos: Vec<BlockInfo> = self.blocks.values().map(|b| BlockInfo::from_block(b, &ctx)).collect();
+        let today = format_local_date(ctx.local);
+        let mut infos: Vec<BlockInfo> = self.blocks.values().map(|b| self.make_block_info(b, &ctx, &today)).collect();
         infos.sort_by(|a, b| a.settings.name.cmp(&b.settings.name).then_with(|| a.id.cmp(&b.id)));
         Response::Blocks { blocks: infos }
     }
 
     fn handle_get_block(&self, id: BlockId) -> Result<Response, ApiError> {
         let ctx = self.now_context();
+        let today = format_local_date(ctx.local);
         let block = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?;
-        Ok(Response::Block(BlockInfo::from_block(block, &ctx)))
+        Ok(Response::Block(self.make_block_info(block, &ctx, &today)))
     }
 
     fn handle_create_block(
@@ -457,17 +808,27 @@ impl DaemonState {
         mut settings: bastion_core::BlockSettings,
         lock_spec: Option<LockSpec>,
     ) -> Result<Response, ApiError> {
-        let ctx = self.now_context();
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let today = format_local_date(local);
         settings.normalize();
         settings.validate()?;
-        let lock = match lock_spec {
-            Some(spec) => resolve_lock(spec, &ctx)?,
-            None => Lock::None,
+        let lock = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            match lock_spec {
+                Some(spec) => resolve_lock(spec, &ctx)?,
+                None => Lock::None,
+            }
         };
         let block = Block { id: Uuid::new_v4(), settings, lock };
         block.validate()?;
         self.store.upsert(&block).map_err(|e| ApiError::Internal { message: e.to_string() })?;
-        let info = BlockInfo::from_block(&block, &ctx);
+        if block.settings.breaks.is_some() {
+            self.store.save_break_anchor(block.id, now).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.break_anchors.insert(block.id, now);
+        }
+        let ctx = Context { now, local, boot_id: &self.boot_id };
+        let info = self.make_block_info(&block, &ctx, &today);
         self.blocks.insert(block.id, block);
         Ok(Response::Block(info))
     }
@@ -480,18 +841,43 @@ impl DaemonState {
         proof: ClientProof,
     ) -> Result<Response, ApiError> {
         let current = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?.clone();
-        let ctx = self.now_context();
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let today = format_local_date(local);
         settings.normalize();
-        let new_lock = match lock_spec {
-            Some(spec) => resolve_lock(spec, &ctx)?,
-            None => current.lock.clone(),
+        let proposed = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            let new_lock = match lock_spec {
+                Some(spec) => resolve_lock(spec, &ctx)?,
+                None => current.lock.clone(),
+            };
+            let proposed = Block { id, settings, lock: new_lock };
+            let (core_proof, used_challenge) = self.resolve_proof(id, proof)?;
+            check_change(&current, Some(&proposed), &ctx, &core_proof)?;
+            (proposed, used_challenge)
         };
-        let proposed = Block { id, settings, lock: new_lock };
-        let (core_proof, used_challenge) = self.resolve_proof(id, proof)?;
-        check_change(&current, Some(&proposed), &ctx, &core_proof)?;
+        let (proposed, used_challenge) = proposed;
 
         self.store.upsert(&proposed).map_err(|e| ApiError::Internal { message: e.to_string() })?;
-        let info = BlockInfo::from_block(&proposed, &ctx);
+        match (current.settings.breaks, proposed.settings.breaks) {
+            (_, Some(_)) => {
+                if current.settings.breaks != proposed.settings.breaks || !self.break_anchors.contains_key(&id) {
+                    self.store.save_break_anchor(id, now).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                    self.break_anchors.insert(id, now);
+                }
+            }
+            (Some(_), None) => {
+                self.store.delete_break_anchor(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                self.break_anchors.remove(&id);
+            }
+            (None, None) => {
+                if self.break_anchors.remove(&id).is_some() {
+                    self.store.delete_break_anchor(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                }
+            }
+        }
+        let ctx = Context { now, local, boot_id: &self.boot_id };
+        let info = self.make_block_info(&proposed, &ctx, &today);
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -502,13 +888,14 @@ impl DaemonState {
     fn handle_set_lock(&mut self, id: BlockId, lock_spec: LockSpec, proof: ClientProof) -> Result<Response, ApiError> {
         let current = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?.clone();
         let ctx = self.now_context();
+        let today = format_local_date(ctx.local);
         let new_lock = resolve_lock(lock_spec, &ctx)?;
         let proposed = Block { id, settings: current.settings.clone(), lock: new_lock };
         let (core_proof, used_challenge) = self.resolve_proof(id, proof)?;
         check_change(&current, Some(&proposed), &ctx, &core_proof)?;
 
         self.store.upsert(&proposed).map_err(|e| ApiError::Internal { message: e.to_string() })?;
-        let info = BlockInfo::from_block(&proposed, &ctx);
+        let info = self.make_block_info(&proposed, &ctx, &today);
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -523,6 +910,9 @@ impl DaemonState {
         check_change(&current, None, &ctx, &core_proof)?;
 
         self.store.delete(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        if self.break_anchors.remove(&id).is_some() {
+            self.store.delete_break_anchor(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        }
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -629,10 +1019,11 @@ pub fn read_boot_id() -> Result<String> {
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use bastion_core::BlockSettings;
+    use bastion_core::{BlockSettings, BreakConfig, DailyAllowance};
     use bastion_ipc::{AppEnforcerKind, BrowserKind, Request, Response};
     use bastion_platform::{
         AppEnforcerStatus, BrowserPolicyStatus, ClockGuard, SessionLockerKind, SessionLockerStatus, WebEnforcerStatus,
+        WindowTrackerKind,
     };
 
     use super::*;
@@ -654,6 +1045,7 @@ mod tests {
             AppEnforcerStatus::default(),
             TamperGuardStatus::default(),
             SessionLockerStatus::default(),
+            WindowTrackerStatus::default(),
         )
     }
 
@@ -764,6 +1156,11 @@ mod tests {
                 matched_block_names: vec!["apps".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn status_reports_enforcer_snapshots() {
+        let (_dir, mut state) = test_state();
 
         let expected_app_status = AppEnforcerStatus {
             kind: AppEnforcerKind::Fanotify,
@@ -786,6 +1183,11 @@ mod tests {
             terminated_session_count: 0,
             detail: Some("systemd-logind idle".to_owned()),
         };
+        let expected_window_tracker = WindowTrackerStatus {
+            kind: WindowTrackerKind::Hyprland,
+            active: true,
+            detail: Some("hyprland active".to_owned()),
+        };
         let (status_resp, mutated) = state.handle(
             Request::Status,
             1000,
@@ -794,6 +1196,7 @@ mod tests {
             expected_app_status.clone(),
             expected_tamper_status.clone(),
             expected_session_locker.clone(),
+            expected_window_tracker.clone(),
         );
         assert!(!mutated);
         let Response::Status(status) = status_resp else {
@@ -802,6 +1205,7 @@ mod tests {
         assert_eq!(status.app_enforcer, expected_app_status);
         assert_eq!(status.tamper_guard, expected_tamper_status);
         assert_eq!(status.session_locker, expected_session_locker);
+        assert_eq!(status.window_tracker, expected_window_tracker);
     }
 
     #[test]
@@ -1052,5 +1456,156 @@ mod tests {
         };
         assert_eq!(extended.remaining_secs, 600);
         assert_eq!(extended.allowed_apps, vec!["firefox".parse().unwrap()]);
+    }
+
+    #[test]
+    fn allowance_rollover_breaks_and_active_window_usage() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-stats.db");
+        let store = Store::open(&db_path).expect("open store");
+        let base_wall = 1_800_000_000i64;
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-stats".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-stats".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut allowance_settings = BlockSettings::new("social-allowance");
+        allowance_settings.web_rules = vec!["reddit.com".parse().unwrap()];
+        allowance_settings.app_rules = vec!["steam".parse().unwrap()];
+        allowance_settings.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: allowance_settings, lock: None });
+        let Response::Block(allowance_block) = resp else {
+            panic!("expected block");
+        };
+
+        let mut break_settings = BlockSettings::new("pomodoro");
+        break_settings.web_rules = vec!["news.com".parse().unwrap()];
+        break_settings.breaks = Some(BreakConfig { work_secs: 100, break_secs: 20 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: break_settings, lock: None });
+        let Response::Block(break_block) = resp else {
+            panic!("expected block");
+        };
+
+        // Initially allowance has remaining budget -> reddit.com not blocked.
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "reddit.com".to_owned() });
+        assert_eq!(
+            resp,
+            Response::DomainCheck { host: "reddit.com".to_owned(), blocked: false, matched_blocks: vec![] }
+        );
+
+        // Active window usage counts toward app allowance and exhausts it at 60s.
+        let triggered = state
+            .record_active_window_usage(
+                &ActiveWindow {
+                    app_id: "steam".to_owned(),
+                    process_name: Some("steam".to_owned()),
+                    exe_path: Some("/usr/games/steam".into()),
+                    title: None,
+                },
+                60,
+            )
+            .expect("record active window usage");
+        assert_eq!(triggered, vec![allowance_block.id]);
+
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "reddit.com".to_owned() });
+        assert_eq!(
+            resp,
+            Response::DomainCheck {
+                host: "reddit.com".to_owned(),
+                blocked: true,
+                matched_blocks: vec![allowance_block.id],
+            }
+        );
+
+        // Advance clock by 25 hours -> date rolls over and allowance resets.
+        guard.wall_secs.store(base_wall + 90_000, Ordering::Release);
+        guard.boottime_secs.store(100 + 90_000, Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "reddit.com".to_owned() });
+        assert_eq!(
+            resp,
+            Response::DomainCheck { host: "reddit.com".to_owned(), blocked: false, matched_blocks: vec![] }
+        );
+
+        // `break_block` was anchored at `base_wall` (period 120s) and `90_000 % 120 == 0`,
+        // so advancing +100s from `base_wall + 90_000` enters the Break phase.
+        guard.wall_secs.store(base_wall + 90_100, Ordering::Release);
+        guard.boottime_secs.store(100 + 90_100, Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "news.com".to_owned() });
+        assert_eq!(resp, Response::DomainCheck { host: "news.com".to_owned(), blocked: false, matched_blocks: vec![] });
+
+        // SkipBreak resets anchor -> immediately back to Work (blocking news.com).
+        let (resp, mutated) = handle_req(&mut state, Request::SkipBreak { id: break_block.id });
+        assert!(mutated);
+        assert!(matches!(resp, Response::BreakStatus(s) if s.phase == BreakPhase::Work && s.remaining_secs == 100));
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "news.com".to_owned() });
+        assert_eq!(
+            resp,
+            Response::DomainCheck { host: "news.com".to_owned(), blocked: true, matched_blocks: vec![break_block.id] }
+        );
+
+        // Status counts active allowance & break blocks.
+        let (resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        assert_eq!(status.active_allowance_count, 1);
+        assert_eq!(status.active_break_count, 1);
+    }
+
+    #[test]
+    fn report_window_usage_matches_exe_path_and_flatpak_despite_different_process_name() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-window-usage.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock = Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-win".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-win".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut exe_settings = BlockSettings::new("custom-exe");
+        exe_settings.app_rules = vec!["/opt/custom/launcher".parse().unwrap()];
+        exe_settings.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: exe_settings, lock: None });
+        let Response::Block(exe_block) = resp else {
+            panic!("expected exe block");
+        };
+
+        let mut flatpak_settings = BlockSettings::new("flatpak-app");
+        flatpak_settings.app_rules = vec!["flatpak:com.valvesoftware.Steam".parse().unwrap()];
+        flatpak_settings.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: flatpak_settings, lock: None });
+        let Response::Block(flatpak_block) = resp else {
+            panic!("expected flatpak block");
+        };
+
+        let window = ActiveWindow {
+            app_id: "com.valvesoftware.Steam".to_owned(),
+            process_name: Some("steamwebhelper".to_owned()),
+            exe_path: Some("/opt/custom/launcher".into()),
+            title: Some("Steam".to_owned()),
+        };
+
+        let (resp, mutated) = handle_req(&mut state, Request::ReportWindowUsage { window, duration_secs: 30 });
+        assert!(mutated);
+        assert_eq!(
+            resp,
+            Response::UsageRecorded {
+                recorded_secs: 30,
+                triggered_blocks: {
+                    let mut ids = vec![exe_block.id, flatpak_block.id];
+                    ids.sort();
+                    ids
+                },
+            }
+        );
+
+        let empty_window = ActiveWindow { app_id: "  ".to_owned(), process_name: None, exe_path: None, title: None };
+        let (err_resp, mutated) =
+            handle_req(&mut state, Request::ReportWindowUsage { window: empty_window, duration_secs: 10 });
+        assert!(!mutated);
+        assert!(matches!(err_resp, Response::Error { error: ApiError::Stats { .. } }));
     }
 }

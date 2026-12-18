@@ -61,6 +61,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         .push(view_web_rules_section(editor))
         .push(view_app_rules_section(editor))
         .push(view_schedule_section(editor))
+        .push(view_allowance_and_breaks_section(editor))
         .push(view_action_bar(editor));
 
     content.into()
@@ -375,6 +376,71 @@ fn preset_button(label: &str, preset: SchedulePreset) -> Element<'_, Message> {
         .style(theme::secondary_button_style)
         .on_press(Message::EditorApplyPreset(preset))
         .into()
+}
+
+fn view_allowance_and_breaks_section(editor: &EditorState) -> Element<'_, Message> {
+    let mut allowance_col = column![
+        text("Optional Daily Allowance (minutes, or e.g. 30s)").size(14).color(theme::TEXT_PRIMARY),
+        text(
+            "Permit up to N minutes per day (1..=1440, or s/m/h like 30s) before this block starts enforcing. Leave empty for no allowance.",
+        )
+        .size(12)
+        .color(theme::TEXT_MUTED),
+        text_input("e.g. 30 (mins, or 30s)", &editor.allowance_mins)
+            .on_input(Message::EditorAllowanceMinsChanged)
+            .padding(9)
+            .style(theme::input_style)
+            .width(240),
+    ]
+    .spacing(8);
+
+    if editor.mode == Mode::Allowlist && !editor.allowance_mins.trim().is_empty() {
+        allowance_col = allowance_col
+            .push(text("Daily allowance is only valid in Blocklist mode.").size(12).color(theme::AMBER_SCHEDULED));
+    }
+
+    let breaks_col = column![
+        text("Optional Pomodoro Break Cycle (minutes, or s/m/h)").size(14).color(theme::TEXT_PRIMARY),
+        text("Alternate between enforcement (work) and brief rest windows (break). Leave both empty to disable.")
+            .size(12)
+            .color(theme::TEXT_MUTED),
+        row![
+            column![
+                text("Work").size(12).color(theme::TEXT_MUTED),
+                text_input("e.g. 25 (mins, or 90s)", &editor.break_work_mins)
+                    .on_input(Message::EditorBreakWorkMinsChanged)
+                    .padding(9)
+                    .style(theme::input_style),
+            ]
+            .spacing(4)
+            .width(180),
+            column![
+                text("Break").size(12).color(theme::TEXT_MUTED),
+                text_input("e.g. 5 (mins, or 30s)", &editor.break_break_mins)
+                    .on_input(Message::EditorBreakBreakMinsChanged)
+                    .padding(9)
+                    .style(theme::input_style),
+            ]
+            .spacing(4)
+            .width(180),
+        ]
+        .spacing(14),
+    ]
+    .spacing(8);
+
+    container(
+        column![
+            text("Allowances & Pomodoro Breaks").size(16).color(theme::TEXT_PRIMARY),
+            allowance_col,
+            rule::horizontal(1),
+            breaks_col,
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(theme::card_style)
+    .into()
 }
 
 fn view_action_bar(editor: &EditorState) -> Element<'_, Message> {

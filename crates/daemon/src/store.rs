@@ -1,13 +1,14 @@
 //! SQLite persistence for `bastiond`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use bastion_core::{Block, BlockId, FrozenSession};
+use bastion_core::{Block, BlockId, DailyReport, FrozenSession, UsageEntry, UsageKind};
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const SCHEMA_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS blocks (
         id TEXT PRIMARY KEY,
@@ -25,6 +26,23 @@ const SCHEMA_TABLES_SQL: &str = "
         id INTEGER PRIMARY KEY CHECK (id = 1),
         data TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS usage_daily (
+        date TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target TEXT NOT NULL,
+        total_secs INTEGER NOT NULL,
+        PRIMARY KEY (date, kind, target)
+    );
+    CREATE TABLE IF NOT EXISTS allowance_usage (
+        block_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        used_secs INTEGER NOT NULL,
+        PRIMARY KEY (block_id, date)
+    );
+    CREATE TABLE IF NOT EXISTS break_anchors (
+        block_id TEXT PRIMARY KEY,
+        anchor_secs INTEGER NOT NULL
     );
 ";
 
@@ -59,11 +77,9 @@ impl Store {
         )
         .context("failed to configure SQLite pragmas")?;
 
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .context("failed to read SQLite schema version")?;
+        let version = read_schema_version(&conn)?;
         match version {
-            0..=2 => {
+            0..=3 => {
                 conn.execute_batch(&format!(
                     "{SCHEMA_TABLES_SQL}
                     PRAGMA user_version = {SCHEMA_VERSION};"
@@ -86,21 +102,19 @@ impl Store {
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("failed to open SQLite database `{}` read-only", path.display()))?;
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .context("failed to read SQLite schema version")?;
+        let version = read_schema_version(&conn)?;
         match version {
-            1 | 2 | SCHEMA_VERSION => Ok(Some(Self { conn })),
-            other => bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, {SCHEMA_VERSION})"),
+            1 | 2 | 3 | SCHEMA_VERSION => Ok(Some(Self { conn })),
+            other => bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, {SCHEMA_VERSION})"),
         }
     }
 
+    fn schema_version(&self) -> Result<i32> {
+        read_schema_version(&self.conn)
+    }
+
     pub fn load_clock_anchor(&self) -> Result<Option<PersistedClockAnchor>> {
-        let version: i32 = self
-            .conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .context("failed to read SQLite schema version")?;
-        if version < 2 {
+        if self.schema_version()? < 2 {
             return Ok(None);
         }
         self.conn
@@ -145,11 +159,7 @@ impl Store {
     }
 
     pub fn load_frozen_session(&self) -> Result<Option<FrozenSession>> {
-        let version: i32 = self
-            .conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .context("failed to read SQLite schema version")?;
-        if version < 3 {
+        if self.schema_version()? < 3 {
             return Ok(None);
         }
         let json = self
@@ -222,6 +232,184 @@ impl Store {
             .execute("DELETE FROM blocks WHERE id = ?1", params![id.to_string()])
             .context("failed to delete block")?;
         Ok(changed > 0)
+    }
+
+    pub fn add_usage(&self, date: &str, kind: UsageKind, target: &str, secs: u32) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO usage_daily (date, kind, target, total_secs)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(date, kind, target) DO UPDATE SET total_secs = total_secs + excluded.total_secs",
+                params![date, kind.to_string(), target, i64::from(secs)],
+            )
+            .context("failed to persist daily usage")?;
+        Ok(())
+    }
+
+    pub fn load_daily_report(&self, date: &str) -> Result<DailyReport> {
+        if self.schema_version()? < 4 {
+            return Ok(empty_daily_report(date));
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT kind, target, total_secs
+                 FROM usage_daily
+                 WHERE date = ?1
+                 ORDER BY total_secs DESC, target ASC",
+            )
+            .context("failed to prepare daily report query")?;
+        let rows = stmt
+            .query_map(params![date], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })
+            .context("failed to query daily report")?;
+
+        let mut report = empty_daily_report(date);
+        for row in rows {
+            let (kind_raw, target, secs_raw) = row.context("failed to read daily usage row")?;
+            let kind: UsageKind = kind_raw.parse().context("invalid usage kind stored in SQLite")?;
+            let total_secs = secs_raw.max(0).cast_unsigned();
+            push_usage_entry(&mut report, UsageEntry { kind, target, total_secs });
+        }
+        Ok(report)
+    }
+
+    pub fn load_usage_range(&self, start_date: &str, end_date: &str) -> Result<Vec<DailyReport>> {
+        if start_date > end_date {
+            bail!("start_date `{start_date}` must be <= end_date `{end_date}`");
+        }
+        if self.schema_version()? < 4 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT date, kind, target, total_secs
+                 FROM usage_daily
+                 WHERE date >= ?1 AND date <= ?2
+                 ORDER BY date ASC, total_secs DESC, target ASC",
+            )
+            .context("failed to prepare usage range query")?;
+        let rows = stmt
+            .query_map(params![start_date, end_date], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .context("failed to query usage range")?;
+
+        let mut by_date: BTreeMap<String, DailyReport> = BTreeMap::new();
+        for row in rows {
+            let (date, kind_raw, target, secs_raw) = row.context("failed to read usage range row")?;
+            let kind: UsageKind = kind_raw.parse().context("invalid usage kind stored in SQLite")?;
+            let total_secs = secs_raw.max(0).cast_unsigned();
+            let report = by_date.entry(date.clone()).or_insert_with(|| empty_daily_report(&date));
+            push_usage_entry(report, UsageEntry { kind, target, total_secs });
+        }
+        Ok(by_date.into_values().collect())
+    }
+
+    pub fn load_allowance_usage(&self, date: &str) -> Result<HashMap<BlockId, u32>> {
+        if self.schema_version()? < 4 {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT block_id, used_secs FROM allowance_usage WHERE date = ?1")
+            .context("failed to prepare allowance usage query")?;
+        let rows = stmt
+            .query_map(params![date], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .context("failed to query allowance usage")?;
+
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id_raw, used_raw) = row.context("failed to read allowance usage row")?;
+            let block_id: BlockId = id_raw.parse().context("invalid block_id in allowance_usage")?;
+            let used_secs = u32::try_from(used_raw.max(0)).unwrap_or(u32::MAX);
+            out.insert(block_id, used_secs);
+        }
+        Ok(out)
+    }
+
+    pub fn add_allowance_usage(&self, block_id: BlockId, date: &str, secs: u32) -> Result<u32> {
+        let used_raw: i64 = self
+            .conn
+            .query_row(
+                "INSERT INTO allowance_usage (block_id, date, used_secs)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(block_id, date) DO UPDATE SET used_secs = used_secs + excluded.used_secs
+                 RETURNING used_secs",
+                params![block_id.to_string(), date, i64::from(secs)],
+                |row| row.get(0),
+            )
+            .context("failed to persist allowance usage")?;
+        Ok(u32::try_from(used_raw.max(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn load_break_anchors(&self) -> Result<HashMap<BlockId, Timestamp>> {
+        if self.schema_version()? < 4 {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT block_id, anchor_secs FROM break_anchors")
+            .context("failed to prepare break anchors query")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .context("failed to query break anchors")?;
+
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id_raw, secs_raw) = row.context("failed to read break anchor row")?;
+            let block_id: BlockId = id_raw.parse().context("invalid block_id in break_anchors")?;
+            let anchor = Timestamp::from_second(secs_raw).context("invalid anchor_secs in break_anchors")?;
+            out.insert(block_id, anchor);
+        }
+        Ok(out)
+    }
+
+    pub fn save_break_anchor(&self, block_id: BlockId, anchor: Timestamp) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO break_anchors (block_id, anchor_secs)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(block_id) DO UPDATE SET anchor_secs = excluded.anchor_secs",
+                params![block_id.to_string(), anchor.as_second()],
+            )
+            .context("failed to persist break anchor")?;
+        Ok(())
+    }
+
+    pub fn delete_break_anchor(&self, block_id: BlockId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM break_anchors WHERE block_id = ?1", params![block_id.to_string()])
+            .context("failed to delete break anchor")?;
+        Ok(())
+    }
+}
+
+fn read_schema_version(conn: &Connection) -> Result<i32> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0)).context("failed to read SQLite schema version")
+}
+
+fn empty_daily_report(date: &str) -> DailyReport {
+    DailyReport { date: date.to_owned(), total_site_secs: 0, total_app_secs: 0, sites: Vec::new(), apps: Vec::new() }
+}
+
+fn push_usage_entry(report: &mut DailyReport, entry: UsageEntry) {
+    match entry.kind {
+        UsageKind::Site => {
+            report.total_site_secs = report.total_site_secs.saturating_add(entry.total_secs);
+            report.sites.push(entry);
+        }
+        UsageKind::App => {
+            report.total_app_secs = report.total_app_secs.saturating_add(entry.total_secs);
+            report.apps.push(entry);
+        }
     }
 }
 
@@ -490,32 +678,204 @@ mod tests {
         drop(conn);
 
         let ro_v2 = Store::open_read_only(&v2_db).unwrap().expect("v2 db exists");
-        assert_eq!(ro_v2.load_all().unwrap(), vec![block.clone()]);
-        assert_eq!(ro_v2.load_clock_anchor().unwrap(), Some(anchor.clone()));
+        assert_eq!(ro_v2.load_all().unwrap(), vec![block]);
+        assert_eq!(ro_v2.load_clock_anchor().unwrap(), Some(anchor));
         assert_eq!(ro_v2.load_frozen_session().unwrap(), None);
         let v2_version: i32 = ro_v2.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(v2_version, 2);
-        drop(ro_v2);
+    }
 
-        // v3 database is readable and returns blocks, clock anchor, and frozen session.
-        let v3_db = tmp.path().join("v3.db");
-        let rw = Store::open(&v3_db).unwrap();
-        rw.upsert(&block).unwrap();
-        rw.save_clock_anchor(&anchor).unwrap();
+    #[test]
+    fn open_read_only_handles_v3_and_v4_without_mutating() {
+        let tmp = TempDir::new().unwrap();
+        let block = sample_block(8, "v3-block");
+        let anchor = PersistedClockAnchor {
+            boot_id: "boot-ro-34".to_owned(),
+            wall_anchor_secs: 1_800_000_000,
+            boottime_anchor_secs: 50,
+            high_water_wall_secs: 1_800_000_100,
+        };
         let frozen = FrozenSession {
             mode: FrozenMode::Logout,
             started_at: Timestamp::from_second(1_800_000_000).unwrap(),
             end: Timestamp::from_second(1_800_001_800).unwrap(),
             allowed_apps: Vec::new(),
         };
+
+        let v3_db = tmp.path().join("v3.db");
+        let conn = Connection::open(&v3_db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE blocks (
+                id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE clock_anchor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                boot_id TEXT NOT NULL,
+                wall_anchor_secs INTEGER NOT NULL,
+                boottime_anchor_secs INTEGER NOT NULL,
+                high_water_wall_secs INTEGER NOT NULL
+            );
+            CREATE TABLE frozen_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+            params![block.id.to_string(), serde_json::to_string(&block).unwrap(), 1_700_000_000i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clock_anchor (id, boot_id, wall_anchor_secs, boottime_anchor_secs, high_water_wall_secs)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![anchor.boot_id, anchor.wall_anchor_secs, anchor.boottime_anchor_secs, anchor.high_water_wall_secs],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO frozen_session (id, data, updated_at) VALUES (1, ?1, ?2)",
+            params![serde_json::to_string(&frozen).unwrap(), 1_800_000_000i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ro_v3 = Store::open_read_only(&v3_db).unwrap().expect("v3 db exists");
+        assert_eq!(ro_v3.load_all().unwrap(), vec![block.clone()]);
+        assert_eq!(ro_v3.load_clock_anchor().unwrap(), Some(anchor.clone()));
+        assert_eq!(ro_v3.load_frozen_session().unwrap(), Some(frozen.clone()));
+        let v3_version: i32 = ro_v3.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(v3_version, 3);
+        drop(ro_v3);
+
+        let v4_db = tmp.path().join("v4.db");
+        let rw = Store::open(&v4_db).unwrap();
+        rw.upsert(&block).unwrap();
+        rw.save_clock_anchor(&anchor).unwrap();
         rw.save_frozen_session(&frozen).unwrap();
         drop(rw);
 
-        let ro_v3 = Store::open_read_only(&v3_db).unwrap().expect("v3 db exists");
-        assert_eq!(ro_v3.load_all().unwrap(), vec![block]);
-        assert_eq!(ro_v3.load_clock_anchor().unwrap(), Some(anchor));
-        assert_eq!(ro_v3.load_frozen_session().unwrap(), Some(frozen));
-        let v3_version: i32 = ro_v3.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(v3_version, 3);
+        let ro_v4 = Store::open_read_only(&v4_db).unwrap().expect("v4 db exists");
+        assert_eq!(ro_v4.load_all().unwrap(), vec![block]);
+        assert_eq!(ro_v4.load_clock_anchor().unwrap(), Some(anchor));
+        assert_eq!(ro_v4.load_frozen_session().unwrap(), Some(frozen));
+        let v4_version: i32 = ro_v4.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(v4_version, 4);
+    }
+
+    #[test]
+    fn migrates_v3_to_v4_preserving_existing_tables_and_adding_stats_tables() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("v3_migrate.db");
+        let block = sample_block(123, "focus");
+        let frozen = FrozenSession {
+            mode: FrozenMode::Lock,
+            started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+            end: Timestamp::from_second(1_800_003_600).unwrap(),
+            allowed_apps: Vec::new(),
+        };
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE blocks (
+                id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE clock_anchor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                boot_id TEXT NOT NULL,
+                wall_anchor_secs INTEGER NOT NULL,
+                boottime_anchor_secs INTEGER NOT NULL,
+                high_water_wall_secs INTEGER NOT NULL
+            );
+            CREATE TABLE frozen_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 3;
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+            params![block.id.to_string(), serde_json::to_string(&block).unwrap(), 1_700_000_000i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO frozen_session (id, data, updated_at) VALUES (1, ?1, ?2)",
+            params![serde_json::to_string(&frozen).unwrap(), 1_800_000_000i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&db).unwrap();
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.load_all().unwrap(), vec![block]);
+        assert_eq!(store.load_frozen_session().unwrap(), Some(frozen));
+        assert!(store.load_allowance_usage("2026-12-18").unwrap().is_empty());
+        assert!(store.load_break_anchors().unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_allowance_and_break_anchor_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("stats.db");
+        let store = Store::open(&db).unwrap();
+
+        store.add_usage("2026-12-18", UsageKind::Site, "reddit.com", 30).unwrap();
+        store.add_usage("2026-12-18", UsageKind::Site, "reddit.com", 45).unwrap();
+        store.add_usage("2026-12-18", UsageKind::Site, "alpha.com", 75).unwrap();
+        store.add_usage("2026-12-18", UsageKind::Site, "beta.com", 100).unwrap();
+        store.add_usage("2026-12-18", UsageKind::App, "steam", 60).unwrap();
+        store.add_usage("2026-12-19", UsageKind::App, "firefox", 120).unwrap();
+
+        let day1 = store.load_daily_report("2026-12-18").unwrap();
+        assert_eq!(day1.date, "2026-12-18");
+        assert_eq!(day1.total_site_secs, 250);
+        assert_eq!(day1.total_app_secs, 60);
+        assert_eq!(
+            day1.sites,
+            vec![
+                UsageEntry { kind: UsageKind::Site, target: "beta.com".to_owned(), total_secs: 100 },
+                UsageEntry { kind: UsageKind::Site, target: "alpha.com".to_owned(), total_secs: 75 },
+                UsageEntry { kind: UsageKind::Site, target: "reddit.com".to_owned(), total_secs: 75 },
+            ]
+        );
+        assert_eq!(day1.apps, vec![UsageEntry { kind: UsageKind::App, target: "steam".to_owned(), total_secs: 60 }]);
+
+        let range = store.load_usage_range("2026-12-18", "2026-12-20").unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(range[0].date, "2026-12-18");
+        assert_eq!(range[1].date, "2026-12-19");
+        assert_eq!(range[1].total_app_secs, 120);
+        assert!(store.load_usage_range("2026-12-20", "2026-12-18").is_err());
+
+        let block_a = Uuid::from_u128(10);
+        let block_b = Uuid::from_u128(20);
+        assert_eq!(store.add_allowance_usage(block_a, "2026-12-18", 25).unwrap(), 25);
+        assert_eq!(store.add_allowance_usage(block_a, "2026-12-18", 35).unwrap(), 60);
+        assert_eq!(store.add_allowance_usage(block_b, "2026-12-18", 15).unwrap(), 15);
+        let loaded_allowance = store.load_allowance_usage("2026-12-18").unwrap();
+        assert_eq!(loaded_allowance.get(&block_a), Some(&60));
+        assert_eq!(loaded_allowance.get(&block_b), Some(&15));
+        assert!(store.load_allowance_usage("2026-12-19").unwrap().is_empty());
+
+        let anchor = Timestamp::from_second(1_800_000_000).unwrap();
+        store.save_break_anchor(block_a, anchor).unwrap();
+        assert_eq!(store.load_break_anchors().unwrap().get(&block_a), Some(&anchor));
+        let anchor2 = Timestamp::from_second(1_800_001_000).unwrap();
+        store.save_break_anchor(block_a, anchor2).unwrap();
+        assert_eq!(store.load_break_anchors().unwrap().get(&block_a), Some(&anchor2));
+        store.delete_break_anchor(block_a).unwrap();
+        assert!(!store.load_break_anchors().unwrap().contains_key(&block_a));
     }
 }

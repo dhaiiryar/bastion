@@ -2,14 +2,18 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr as _;
 
 use anyhow::{Context as _, Result, bail};
 use bastion_core::schedule::parse_slots;
-use bastion_core::{AppRule, BlockSettings, FrozenMode, Mode, Schedule, WebRule};
+use bastion_core::{
+    AllowanceStatus, AppRule, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport, FrozenMode, Mode,
+    Schedule, UsageKind, WebRule,
+};
 use bastion_ipc::{
     AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof,
     ClockGuardStatus, DaemonStatus, FrozenStatus, LockInfo, LockSpec, Request, Response, SessionLockerKind,
-    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
+    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -78,6 +82,78 @@ enum Command {
     Freeze {
         #[command(subcommand)]
         action: FreezeAction,
+    },
+    /// Query usage statistics or record usage.
+    Stats(StatsArgs),
+    /// Inspect daily time allowances.
+    Allowance(AllowanceArgs),
+    /// Inspect and control periodic work/break cycles.
+    Breaks(BreaksArgs),
+}
+
+#[derive(Debug, Args)]
+struct StatsArgs {
+    #[command(subcommand)]
+    action: StatsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum StatsAction {
+    /// Show usage report for today or a specific date.
+    Today {
+        /// Local date in YYYY-MM-DD format (defaults to today).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+    },
+    /// Show daily usage summaries over an inclusive date range.
+    Range {
+        /// Start date in YYYY-MM-DD format.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: String,
+        /// End date in YYYY-MM-DD format.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: String,
+    },
+    /// Record a foreground usage sample manually.
+    Record {
+        /// Usage category (`site` or `app`).
+        #[arg(long, value_name = "site|app")]
+        kind: String,
+        /// Site domain/URL or application identifier.
+        #[arg(long, value_name = "TARGET")]
+        target: String,
+        /// Duration to record (e.g. 30s, 5m, 300).
+        #[arg(long, value_name = "DUR")]
+        duration: String,
+    },
+}
+
+#[derive(Debug, Args)]
+struct AllowanceArgs {
+    #[command(subcommand)]
+    action: AllowanceAction,
+}
+
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum AllowanceAction {
+    /// List today's allowance status for all blocks with allowances.
+    List,
+}
+
+#[derive(Debug, Args)]
+struct BreaksArgs {
+    #[command(subcommand)]
+    action: BreaksAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum BreaksAction {
+    /// List active work/break cycles across blocks.
+    List,
+    /// End the current break immediately and reset back to the work phase.
+    Skip {
+        /// Block ID or name.
+        target: String,
     },
 }
 
@@ -202,6 +278,15 @@ enum BlockAction {
         /// Create the block in disabled state.
         #[arg(long)]
         disabled: bool,
+        /// Optional daily time allowance before enforcement engages (e.g. 30m, 1h).
+        #[arg(long, value_name = "DUR")]
+        allowance: Option<String>,
+        /// Work interval duration for periodic breaks (requires `--break-duration`).
+        #[arg(long, value_name = "DUR")]
+        break_work: Option<String>,
+        /// Break interval duration for periodic breaks (requires `--break-work`).
+        #[arg(long, value_name = "DUR")]
+        break_duration: Option<String>,
     },
     /// Delete a block.
     Rm {
@@ -300,6 +385,9 @@ async fn run(cli: Cli) -> Result<bool> {
             client.call(&req).await?
         }
         Command::Freeze { action } => dispatch_freeze(&mut client, action).await?,
+        Command::Stats(args) => dispatch_stats(&mut client, args.action).await?,
+        Command::Allowance(args) => dispatch_allowance(&mut client, args.action).await?,
+        Command::Breaks(args) => dispatch_breaks(&mut client, args.action).await?,
     };
 
     print_response(&response, cli.json);
@@ -372,6 +460,44 @@ fn build_freeze_request(action: FreezeAction) -> Result<Request> {
     }
 }
 
+async fn dispatch_stats(client: &mut Client, action: StatsAction) -> Result<Response> {
+    let req = build_stats_request(action)?;
+    Ok(client.call(&req).await?)
+}
+
+fn build_stats_request(action: StatsAction) -> Result<Request> {
+    match action {
+        StatsAction::Today { date } => Ok(Request::GetDailyReport { date }),
+        StatsAction::Range { from, to } => Ok(Request::GetUsageRange { start_date: from, end_date: to }),
+        StatsAction::Record { kind, target, duration } => {
+            let kind = UsageKind::from_str(&kind)?;
+            let duration_secs = parse_duration_u32(&duration)?;
+            Ok(Request::ReportUsage { kind, target, duration_secs })
+        }
+    }
+}
+
+async fn dispatch_allowance(client: &mut Client, action: AllowanceAction) -> Result<Response> {
+    let req = build_allowance_request(action);
+    Ok(client.call(&req).await?)
+}
+
+fn build_allowance_request(action: AllowanceAction) -> Request {
+    match action {
+        AllowanceAction::List => Request::GetAllowances,
+    }
+}
+
+async fn dispatch_breaks(client: &mut Client, action: BreaksAction) -> Result<Response> {
+    match action {
+        BreaksAction::List => Ok(client.call(&Request::GetBreaks).await?),
+        BreaksAction::Skip { target } => {
+            let block = resolve_block(client, &target).await?;
+            Ok(client.call(&Request::SkipBreak { id: block.id }).await?)
+        }
+    }
+}
+
 async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Response> {
     match action {
         BlockAction::List => Ok(client.call(&Request::ListBlocks).await?),
@@ -379,33 +505,30 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
             let block = resolve_block(client, &target).await?;
             Ok(Response::Block(block))
         }
-        BlockAction::Add { name, mode, web_rules, app_rules, schedule, schedule_lock, disabled } => {
-            let web_rules: Vec<WebRule> = web_rules
-                .iter()
-                .map(|r| r.parse().with_context(|| format!("invalid web rule `{r}`")))
-                .collect::<Result<_>>()?;
-            let app_rules: Vec<AppRule> = app_rules
-                .iter()
-                .map(|r| r.parse().with_context(|| format!("invalid app rule `{r}`")))
-                .collect::<Result<_>>()?;
-            let schedule = if schedule.is_empty() {
-                Schedule::Always
-            } else {
-                let mut slots = Vec::new();
-                for spec in &schedule {
-                    slots.extend(parse_slots(spec).with_context(|| format!("invalid schedule `{spec}`"))?);
-                }
-                Schedule::Weekly(slots)
-            };
-            let settings = BlockSettings {
+        BlockAction::Add {
+            name,
+            mode,
+            web_rules,
+            app_rules,
+            schedule,
+            schedule_lock,
+            disabled,
+            allowance,
+            break_work,
+            break_duration,
+        } => {
+            let settings = build_block_add_settings(
                 name,
-                mode: mode.into(),
-                web_rules,
-                app_rules,
-                enabled: !disabled,
-                schedule,
+                mode,
+                &web_rules,
+                &app_rules,
+                &schedule,
                 schedule_lock,
-            };
+                disabled,
+                allowance.as_deref(),
+                break_work.as_deref(),
+                break_duration.as_deref(),
+            )?;
             Ok(client.call(&Request::CreateBlock { settings, lock: None }).await?)
         }
         BlockAction::Rm { target, proof } => {
@@ -437,6 +560,62 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
                 .await?)
         }
     }
+}
+
+#[expect(clippy::too_many_arguments, reason = "maps CLI block add flags into BlockSettings")]
+fn build_block_add_settings(
+    name: String,
+    mode: ModeArg,
+    web_rules: &[String],
+    app_rules: &[String],
+    schedule: &[String],
+    schedule_lock: bool,
+    disabled: bool,
+    allowance: Option<&str>,
+    break_work: Option<&str>,
+    break_duration: Option<&str>,
+) -> Result<BlockSettings> {
+    let web_rules: Vec<WebRule> = web_rules
+        .iter()
+        .map(|r| r.parse().with_context(|| format!("invalid web rule `{r}`")))
+        .collect::<Result<_>>()?;
+    let app_rules: Vec<AppRule> = app_rules
+        .iter()
+        .map(|r| r.parse().with_context(|| format!("invalid app rule `{r}`")))
+        .collect::<Result<_>>()?;
+    let schedule = if schedule.is_empty() {
+        Schedule::Always
+    } else {
+        let mut slots = Vec::new();
+        for spec in schedule {
+            slots.extend(parse_slots(spec).with_context(|| format!("invalid schedule `{spec}`"))?);
+        }
+        Schedule::Weekly(slots)
+    };
+    let allowance = match allowance {
+        Some(dur) => Some(DailyAllowance { daily_limit_secs: parse_duration_u32(dur)? }),
+        None => None,
+    };
+    let breaks = match (break_work, break_duration) {
+        (Some(work), Some(brk)) => {
+            Some(BreakConfig { work_secs: parse_duration_u32(work)?, break_secs: parse_duration_u32(brk)? })
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            bail!("both `--break-work` and `--break-duration` are required together")
+        }
+        (None, None) => None,
+    };
+    Ok(BlockSettings {
+        name,
+        mode: mode.into(),
+        web_rules,
+        app_rules,
+        enabled: !disabled,
+        schedule,
+        schedule_lock,
+        allowance,
+        breaks,
+    })
 }
 
 async fn dispatch_lock(client: &mut Client, action: LockAction) -> Result<Response> {
@@ -554,6 +733,11 @@ fn parse_duration_secs(input: &str) -> Result<i64> {
     Ok(total)
 }
 
+fn parse_duration_u32(input: &str) -> Result<u32> {
+    let secs = parse_duration_secs(input)?;
+    u32::try_from(secs).with_context(|| format!("duration `{input}` ({secs}s) is out of range"))
+}
+
 fn print_response(response: &Response, json: bool) {
     if json {
         println!("{}", serde_json::to_string_pretty(response).expect("response is serialisable"));
@@ -593,28 +777,57 @@ fn print_response(response: &Response, json: bool) {
         Response::LoginCheck { allowed, reason, frozen_until } => {
             println!("{}", format_login_check(*allowed, reason.as_deref(), *frozen_until));
         }
+        Response::UsageRecorded { recorded_secs, triggered_blocks } => {
+            println!("{}", format_usage_recorded(*recorded_secs, triggered_blocks));
+        }
+        Response::DailyReport(report) => println!("{}", format_daily_report(report)),
+        Response::UsageRange { reports } => println!("{}", format_usage_range(reports)),
+        Response::Allowances { allowances } => println!("{}", format_allowances(allowances)),
+        Response::Breaks { breaks } => println!("{}", format_breaks(breaks)),
+        Response::BreakStatus(status) => println!("{}", format_break_status(status)),
         Response::Error { error } => eprintln!("error: {error}"),
     }
 }
 
 fn print_status(status: &DaemonStatus) {
-    println!("bastiond v{} (protocol v{})", status.daemon_version, status.protocol_version);
-    println!("boot id: {}", status.boot_id);
-    println!("now:     {}", status.now);
-    println!(
-        "blocks:  {} total, {} active, {} locked",
-        status.block_count, status.active_block_count, status.locked_block_count
-    );
-    println!("web:     {}", format_web_enforcer(&status.web_enforcer));
-    println!("browser: {}", format_browser_enforcer(&status.browser_enforcer));
+    println!("{}", format_status(status));
+}
+
+fn format_status(status: &DaemonStatus) -> String {
+    let mut lines = vec![
+        format!("bastiond v{} (protocol v{})", status.daemon_version, status.protocol_version),
+        format!("boot id: {}", status.boot_id),
+        format!("now:     {}", status.now),
+        format!(
+            "blocks:  {} total, {} active, {} locked",
+            status.block_count, status.active_block_count, status.locked_block_count
+        ),
+        format!("web:     {}", format_web_enforcer(&status.web_enforcer)),
+        format!("browser: {}", format_browser_enforcer(&status.browser_enforcer)),
+    ];
     for hb in &status.browser_enforcer.active_heartbeats {
-        println!("  heartbeat: {}", format_browser_heartbeat(hb));
+        lines.push(format!("  heartbeat: {}", format_browser_heartbeat(hb)));
     }
-    println!("app:     {}", format_app_enforcer(&status.app_enforcer));
-    println!("clock:   {}", format_clock_guard(&status.clock_guard));
-    println!("tamper:  {}", format_tamper_guard(&status.tamper_guard));
-    println!("frozen:  {}", format_frozen_summary(&status.frozen));
-    println!("session: {}", format_session_locker(&status.session_locker));
+    lines.push(format!("app:     {}", format_app_enforcer(&status.app_enforcer)));
+    lines.push(format!("clock:   {}", format_clock_guard(&status.clock_guard)));
+    lines.push(format!("tamper:  {}", format_tamper_guard(&status.tamper_guard)));
+    lines.push(format!("frozen:  {}", format_frozen_summary(&status.frozen)));
+    lines.push(format!("session: {}", format_session_locker(&status.session_locker)));
+    lines.push(format!("window:  {}", format_window_tracker(&status.window_tracker)));
+    lines.push(format!(
+        "limits:  {} active allowances, {} active breaks",
+        status.active_allowance_count, status.active_break_count
+    ));
+    lines.join("\n")
+}
+
+fn format_window_tracker(tracker: &WindowTrackerStatus) -> String {
+    let state = if tracker.active { "active" } else { "inactive" };
+    let mut parts = vec![format!("{} ({state})", tracker.kind)];
+    if let Some(detail) = &tracker.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
 }
 
 fn format_frozen_summary(frozen: &FrozenStatus) -> String {
@@ -786,40 +999,163 @@ fn format_web_enforcer(web: &WebEnforcerStatus) -> String {
 }
 
 fn print_block_list(blocks: &[BlockInfo]) {
+    println!("{}", format_block_list(blocks));
+}
+
+fn format_block_list(blocks: &[BlockInfo]) -> String {
     if blocks.is_empty() {
-        println!("No blocks configured.");
-        return;
+        return "No blocks configured.".to_owned();
     }
-    for b in blocks {
-        let state = if b.active {
-            "active"
-        } else if b.settings.enabled {
-            "scheduled"
-        } else {
-            "disabled"
-        };
-        let lock = format_lock(&b.lock, b.locked);
-        println!("{}  {:<20}  {:<9}  lock: {}", b.id, b.settings.name, state, lock);
-    }
+    let lines: Vec<String> = blocks
+        .iter()
+        .map(|b| {
+            let state = if b.active {
+                "active"
+            } else if b.settings.enabled {
+                "scheduled"
+            } else {
+                "disabled"
+            };
+            let lock = format_lock(&b.lock, b.locked);
+            let mut parts = vec![format!("{}  {:<20}  {:<9}  lock: {}", b.id, b.settings.name, state, lock)];
+            if let Some(allowance) = &b.allowance_status {
+                parts.push(format!("allowance: {}", format_allowance_summary(allowance)));
+            }
+            if let Some(brk) = &b.break_status {
+                parts.push(format!("break: {}", format_break_summary(brk)));
+            }
+            parts.join("  ")
+        })
+        .collect();
+    lines.join("\n")
 }
 
 fn print_block_detail(b: &BlockInfo) {
-    println!("id:            {}", b.id);
-    println!("name:          {}", b.settings.name);
-    println!("enabled:       {}", b.settings.enabled);
-    println!("active:        {}", b.active);
-    println!("mode:          {:?}", b.settings.mode);
-    println!("schedule:      {}", b.settings.schedule);
-    println!("schedule_lock: {}", b.settings.schedule_lock);
-    println!("lock:          {}", format_lock(&b.lock, b.locked));
+    println!("{}", format_block(b));
+}
+
+fn format_block(b: &BlockInfo) -> String {
+    let mut lines = vec![
+        format!("id:            {}", b.id),
+        format!("name:          {}", b.settings.name),
+        format!("enabled:       {}", b.settings.enabled),
+        format!("active:        {}", b.active),
+        format!("mode:          {:?}", b.settings.mode),
+        format!("schedule:      {}", b.settings.schedule),
+        format!("schedule_lock: {}", b.settings.schedule_lock),
+        format!("lock:          {}", format_lock(&b.lock, b.locked)),
+    ];
+    if let Some(allowance) = &b.allowance_status {
+        lines.push(format!("allowance:     {}", format_allowance_summary(allowance)));
+    } else if let Some(cfg) = &b.settings.allowance {
+        lines.push(format!("allowance:     {}s daily limit", cfg.daily_limit_secs));
+    }
+    if let Some(brk) = &b.break_status {
+        lines.push(format!(
+            "breaks:        {} (work={}s, break={}s)",
+            format_break_summary(brk),
+            brk.work_secs,
+            brk.break_secs
+        ));
+    } else if let Some(cfg) = &b.settings.breaks {
+        lines.push(format!("breaks:        work={}s, break={}s", cfg.work_secs, cfg.break_secs));
+    }
     if !b.settings.web_rules.is_empty() {
         let rules: Vec<String> = b.settings.web_rules.iter().map(ToString::to_string).collect();
-        println!("web_rules:     {}", rules.join(", "));
+        lines.push(format!("web_rules:     {}", rules.join(", ")));
     }
     if !b.settings.app_rules.is_empty() {
         let rules: Vec<String> = b.settings.app_rules.iter().map(ToString::to_string).collect();
-        println!("app_rules:     {}", rules.join(", "));
+        lines.push(format!("app_rules:     {}", rules.join(", ")));
     }
+    lines.join("\n")
+}
+
+fn format_allowance_summary(a: &AllowanceStatus) -> String {
+    let state = if a.exhausted { "exhausted".to_owned() } else { format!("{}s remaining", a.remaining_secs) };
+    format!("{}s / {}s ({state})", a.used_secs, a.daily_limit_secs)
+}
+
+fn format_break_summary(b: &BreakStatus) -> String {
+    format!("{} ({}s remaining)", b.phase, b.remaining_secs)
+}
+
+fn format_usage_recorded(recorded_secs: u32, triggered_blocks: &[Uuid]) -> String {
+    if triggered_blocks.is_empty() {
+        format!("Recorded {recorded_secs}s of usage.")
+    } else {
+        let ids: Vec<String> = triggered_blocks.iter().map(ToString::to_string).collect();
+        format!("Recorded {recorded_secs}s of usage (triggered blocks: {}).", ids.join(", "))
+    }
+}
+
+fn format_daily_report(report: &DailyReport) -> String {
+    let mut lines = vec![
+        format!("date:            {}", report.date),
+        format!("total_site_secs: {}s", report.total_site_secs),
+        format!("total_app_secs:  {}s", report.total_app_secs),
+        "top sites:".to_owned(),
+    ];
+    if report.sites.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for entry in &report.sites {
+            lines.push(format!("  {:<30} {}s", entry.target, entry.total_secs));
+        }
+    }
+    lines.push("top apps:".to_owned());
+    if report.apps.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for entry in &report.apps {
+            lines.push(format!("  {:<30} {}s", entry.target, entry.total_secs));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_usage_range(reports: &[DailyReport]) -> String {
+    if reports.is_empty() {
+        return "No usage recorded in range.".to_owned();
+    }
+    let lines: Vec<String> = reports
+        .iter()
+        .map(|r| {
+            let total = r.total_site_secs + r.total_app_secs;
+            format!("{}  sites: {}s  apps: {}s  total: {}s", r.date, r.total_site_secs, r.total_app_secs, total)
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn format_allowances(allowances: &[AllowanceStatus]) -> String {
+    if allowances.is_empty() {
+        return "No allowances configured.".to_owned();
+    }
+    let lines: Vec<String> = allowances
+        .iter()
+        .map(|a| format!("{}  {:<20}  {}  {}", a.block_id, a.block_name, a.date, format_allowance_summary(a)))
+        .collect();
+    lines.join("\n")
+}
+
+fn format_breaks(breaks: &[BreakStatus]) -> String {
+    if breaks.is_empty() {
+        return "No break schedules configured.".to_owned();
+    }
+    let lines: Vec<String> = breaks.iter().map(format_break_status).collect();
+    lines.join("\n")
+}
+
+fn format_break_status(b: &BreakStatus) -> String {
+    format!(
+        "{}  {:<20}  {}  (work={}s, break={}s)",
+        b.block_id,
+        b.block_name,
+        format_break_summary(b),
+        b.work_secs,
+        b.break_secs
+    )
 }
 
 fn format_lock(lock: &LockInfo, engaged: bool) -> String {
@@ -1153,5 +1489,289 @@ mod tests {
             format_login_check(false, Some("frozen logout active"), Some(Timestamp::from_second(700).unwrap())),
             "login: denied (reason=frozen logout active, frozen_until=1970-01-01T00:11:40Z)"
         );
+    }
+
+    fn parse_block_add(args: &[&str]) -> Result<BlockSettings> {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Command::Block {
+            action:
+                BlockAction::Add {
+                    name,
+                    mode,
+                    web_rules,
+                    app_rules,
+                    schedule,
+                    schedule_lock,
+                    disabled,
+                    allowance,
+                    break_work,
+                    break_duration,
+                },
+        } = cli.command
+        else {
+            panic!("expected block add");
+        };
+        build_block_add_settings(
+            name,
+            mode,
+            &web_rules,
+            &app_rules,
+            &schedule,
+            schedule_lock,
+            disabled,
+            allowance.as_deref(),
+            break_work.as_deref(),
+            break_duration.as_deref(),
+        )
+    }
+
+    #[test]
+    fn parses_block_add_allowance_and_breaks_and_rejects_partial_breaks() {
+        let settings = parse_block_add(&[
+            "bastionctl",
+            "block",
+            "add",
+            "social",
+            "--web",
+            "reddit.com",
+            "--allowance",
+            "30m",
+            "--break-work",
+            "25m",
+            "--break-duration",
+            "5m",
+        ])
+        .unwrap();
+        assert_eq!(settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800 }));
+        assert_eq!(settings.breaks, Some(BreakConfig { work_secs: 1500, break_secs: 300 }));
+
+        let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--break-work", "25m"]).unwrap_err();
+        assert!(err.to_string().contains("--break-work") && err.to_string().contains("--break-duration"));
+
+        let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--break-duration", "5m"]).unwrap_err();
+        assert!(err.to_string().contains("--break-work") && err.to_string().contains("--break-duration"));
+    }
+
+    #[test]
+    fn parses_stats_allowance_and_breaks_subcommands() {
+        let today_default = Cli::try_parse_from(["bastionctl", "stats", "today"]).unwrap();
+        let Command::Stats(args) = today_default.command else { panic!("expected stats") };
+        assert_eq!(build_stats_request(args.action).unwrap(), Request::GetDailyReport { date: None });
+
+        let today_date = Cli::try_parse_from(["bastionctl", "stats", "today", "--date", "2026-12-18"]).unwrap();
+        let Command::Stats(args) = today_date.command else { panic!("expected stats") };
+        assert_eq!(
+            build_stats_request(args.action).unwrap(),
+            Request::GetDailyReport { date: Some("2026-12-18".to_owned()) }
+        );
+
+        let range = Cli::try_parse_from(["bastionctl", "stats", "range", "--from", "2026-12-01", "--to", "2026-12-18"])
+            .unwrap();
+        let Command::Stats(args) = range.command else { panic!("expected stats") };
+        assert_eq!(
+            build_stats_request(args.action).unwrap(),
+            Request::GetUsageRange { start_date: "2026-12-01".to_owned(), end_date: "2026-12-18".to_owned() }
+        );
+
+        let record = Cli::try_parse_from([
+            "bastionctl",
+            "stats",
+            "record",
+            "--kind",
+            "site",
+            "--target",
+            "reddit.com",
+            "--duration",
+            "5m",
+        ])
+        .unwrap();
+        let Command::Stats(args) = record.command else { panic!("expected stats") };
+        assert_eq!(
+            build_stats_request(args.action).unwrap(),
+            Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 300 }
+        );
+
+        let record_app = Cli::try_parse_from([
+            "bastionctl",
+            "stats",
+            "record",
+            "--kind",
+            "app",
+            "--target",
+            "steam",
+            "--duration",
+            "90",
+        ])
+        .unwrap();
+        let Command::Stats(args) = record_app.command else { panic!("expected stats") };
+        assert_eq!(
+            build_stats_request(args.action).unwrap(),
+            Request::ReportUsage { kind: UsageKind::App, target: "steam".to_owned(), duration_secs: 90 }
+        );
+
+        let bad_kind = Cli::try_parse_from([
+            "bastionctl",
+            "stats",
+            "record",
+            "--kind",
+            "invalid",
+            "--target",
+            "steam",
+            "--duration",
+            "10s",
+        ])
+        .unwrap();
+        let Command::Stats(args) = bad_kind.command else { panic!("expected stats") };
+        assert!(build_stats_request(args.action).is_err());
+
+        let allowance = Cli::try_parse_from(["bastionctl", "allowance", "list"]).unwrap();
+        let Command::Allowance(args) = allowance.command else { panic!("expected allowance") };
+        assert_eq!(build_allowance_request(args.action), Request::GetAllowances);
+
+        let breaks_list = Cli::try_parse_from(["bastionctl", "breaks", "list"]).unwrap();
+        let Command::Breaks(args) = breaks_list.command else { panic!("expected breaks") };
+        assert!(matches!(args.action, BreaksAction::List));
+
+        let breaks_skip = Cli::try_parse_from(["bastionctl", "breaks", "skip", "pomodoro"]).unwrap();
+        let Command::Breaks(args) = breaks_skip.command else { panic!("expected breaks") };
+        match args.action {
+            BreaksAction::Skip { target } => assert_eq!(target, "pomodoro"),
+            BreaksAction::List => panic!("expected breaks skip"),
+        }
+    }
+
+    #[test]
+    fn formats_stats_and_usage_responses() {
+        use bastion_core::UsageEntry;
+
+        let id = Uuid::from_u128(42);
+        assert_eq!(format_usage_recorded(120, &[]), "Recorded 120s of usage.");
+        assert_eq!(format_usage_recorded(60, &[id]), format!("Recorded 60s of usage (triggered blocks: {id})."));
+
+        let report = DailyReport {
+            date: "2026-12-18".to_owned(),
+            total_site_secs: 900,
+            total_app_secs: 600,
+            sites: vec![UsageEntry { kind: UsageKind::Site, target: "reddit.com".to_owned(), total_secs: 900 }],
+            apps: vec![UsageEntry { kind: UsageKind::App, target: "firefox".to_owned(), total_secs: 600 }],
+        };
+        let report_out = format_daily_report(&report);
+        assert!(report_out.contains("date:            2026-12-18"));
+        assert!(report_out.contains("total_site_secs: 900s"));
+        assert!(report_out.contains("total_app_secs:  600s"));
+        assert!(report_out.contains("reddit.com"));
+        assert!(report_out.contains("900s"));
+        assert!(report_out.contains("firefox"));
+        assert!(report_out.contains("600s"));
+
+        let empty_report = DailyReport {
+            date: "2026-12-19".to_owned(),
+            total_site_secs: 0,
+            total_app_secs: 0,
+            sites: vec![],
+            apps: vec![],
+        };
+        assert_eq!(format_usage_range(&[]), "No usage recorded in range.");
+        let range_out = format_usage_range(&[report.clone(), empty_report]);
+        assert!(range_out.contains("2026-12-18  sites: 900s  apps: 600s  total: 1500s"));
+        assert!(range_out.contains("2026-12-19  sites: 0s  apps: 0s  total: 0s"));
+
+        let json_resp = Response::DailyReport(report);
+        let serialized = serde_json::to_string_pretty(&json_resp).unwrap();
+        assert!(serialized.contains("\"kind\": \"daily_report\""));
+    }
+
+    #[test]
+    fn formats_allowances_breaks_blocks_and_status() {
+        use bastion_core::BreakPhase;
+        use bastion_ipc::WindowTrackerKind;
+
+        let id = Uuid::from_u128(42);
+        let allowance_remaining = AllowanceStatus {
+            block_id: id,
+            block_name: "social".to_owned(),
+            date: "2026-12-18".to_owned(),
+            daily_limit_secs: 1800,
+            used_secs: 600,
+            remaining_secs: 1200,
+            exhausted: false,
+        };
+        let allowance_exhausted = AllowanceStatus {
+            block_id: Uuid::from_u128(43),
+            block_name: "video".to_owned(),
+            date: "2026-12-18".to_owned(),
+            daily_limit_secs: 600,
+            used_secs: 600,
+            remaining_secs: 0,
+            exhausted: true,
+        };
+        assert_eq!(format_allowances(&[]), "No allowances configured.");
+        let allowances_out = format_allowances(&[allowance_remaining.clone(), allowance_exhausted]);
+        assert!(allowances_out.contains("social"));
+        assert!(allowances_out.contains("600s / 1800s (1200s remaining)"));
+        assert!(allowances_out.contains("video"));
+        assert!(allowances_out.contains("600s / 600s (exhausted)"));
+
+        let brk = BreakStatus {
+            block_id: id,
+            block_name: "pomodoro".to_owned(),
+            work_secs: 1500,
+            break_secs: 300,
+            phase: BreakPhase::Break,
+            remaining_secs: 240,
+            anchor: Timestamp::from_second(1_000).unwrap(),
+        };
+        assert_eq!(format_breaks(&[]), "No break schedules configured.");
+        let breaks_out = format_breaks(std::slice::from_ref(&brk));
+        assert!(breaks_out.contains("pomodoro"));
+        assert!(breaks_out.contains("break (240s remaining)"));
+        assert!(breaks_out.contains("work=1500s, break=300s"));
+        assert_eq!(format_break_status(&brk), breaks_out);
+
+        let mut settings = BlockSettings::new("social");
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+        let block_info = BlockInfo {
+            id,
+            settings,
+            lock: LockInfo::None,
+            active: true,
+            locked: false,
+            allowance_status: Some(allowance_remaining),
+            break_status: Some(brk),
+        };
+        let list_out = format_block_list(std::slice::from_ref(&block_info));
+        assert!(list_out.contains("allowance: 600s / 1800s (1200s remaining)"));
+        assert!(list_out.contains("break: break (240s remaining)"));
+        let detail_out = format_block(&block_info);
+        assert!(detail_out.contains("allowance:     600s / 1800s (1200s remaining)"));
+        assert!(detail_out.contains("breaks:        break (240s remaining) (work=1500s, break=300s)"));
+
+        let status = DaemonStatus {
+            daemon_version: "0.1.0".to_owned(),
+            protocol_version: 1,
+            boot_id: "boot-1".to_owned(),
+            now: Timestamp::from_second(1_000).unwrap(),
+            block_count: 2,
+            active_block_count: 1,
+            locked_block_count: 1,
+            web_enforcer: WebEnforcerStatus::default(),
+            browser_enforcer: BrowserEnforcerStatus::default(),
+            app_enforcer: AppEnforcerStatus::default(),
+            clock_guard: ClockGuardStatus::default(),
+            tamper_guard: TamperGuardStatus::default(),
+            frozen: FrozenStatus::default(),
+            session_locker: SessionLockerStatus::default(),
+            window_tracker: WindowTrackerStatus {
+                kind: WindowTrackerKind::Hyprland,
+                active: true,
+                detail: Some("hyprctl activewindow".to_owned()),
+            },
+            active_allowance_count: 2,
+            active_break_count: 1,
+        };
+        let status_out = format_status(&status);
+        assert!(status_out.contains("window:  hyprland (active), hyprctl activewindow"));
+        assert!(status_out.contains("limits:  2 active allowances, 1 active breaks"));
     }
 }

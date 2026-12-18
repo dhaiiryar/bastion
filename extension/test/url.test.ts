@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildBlockedPageUrl, shouldCheckUrl } from "../src/url.js";
+import { buildBlockedPageUrl, extractHostname, shouldCheckUrl } from "../src/url.js";
 
 describe("shouldCheckUrl", () => {
   it("accepts http and https URLs", () => {
@@ -61,5 +61,33 @@ describe("buildBlockedPageUrl", () => {
     expect(parsed.pathname).toBe("/blocked.html");
     expect(parsed.searchParams.get("url")).toBe("https://example.com");
     expect(parsed.searchParams.get("blocks")).toBe("Work");
+  });
+});
+
+describe("extractHostname", () => {
+  it("extracts normalized lowercase hostnames for http and https URLs", () => {
+    expect(extractHostname("http://example.com")).toBe("example.com");
+    expect(extractHostname("https://Example.COM:8443/path?a=1#frag")).toBe("example.com");
+    expect(extractHostname("https://www.YouTube.com/shorts/abc")).toBe("www.youtube.com");
+    expect(extractHostname("https://sub.domain.example./foo")).toBe("sub.domain.example");
+  });
+
+  it("returns null for non-http(s) schemes, empty hosts, and invalid URLs", () => {
+    const ignored = [
+      "",
+      "not a url",
+      "example.com",
+      "http://",
+      "https://",
+      "chrome://settings",
+      "chrome-extension://bahldbmnikijppohkddifjndcknjmdol/blocked.html",
+      "moz-extension://12345678-1234-1234-1234-1234567890ab/blocked.html",
+      "about:blank",
+      "file:///etc/hosts",
+      "data:text/html,<h1>Hi</h1>",
+    ];
+    for (const url of ignored) {
+      expect(extractHostname(url)).toBeNull();
+    }
   });
 });

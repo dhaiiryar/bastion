@@ -10,11 +10,17 @@ pub mod lock;
 pub mod policy;
 pub mod rules;
 pub mod schedule;
+pub mod stats;
 
 pub use block::{Block, BlockId, BlockSettings, Mode, ValidationError};
-pub use engine::{EffectivePolicy, PolicySnapshot, evaluate};
+pub use engine::{EffectivePolicy, PolicySnapshot, RuntimeBlockState, evaluate};
 pub use frozen::{FrozenError, FrozenMode, FrozenSession, ParseFrozenModeError};
 pub use lock::{Context, Lock, LockError, Proof, Protection};
 pub use policy::{PolicyError, Weakening, check_change};
 pub use rules::{AppIdentity, AppRule, HostPattern, RuleError, WebRule};
 pub use schedule::{Schedule, ScheduleError, TimeSlot, Weekday};
+pub use stats::{
+    AllowanceStatus, BreakConfig, BreakPhase, BreakStatus, DailyAllowance, DailyReport, ParseUsageKindError,
+    StatsError, UsageEntry, UsageKind, evaluate_break, format_local_date, normalize_app_target, normalize_site_target,
+    validate_date, validate_usage_duration,
+};

@@ -14,17 +14,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use bastion_core::stats::MAX_USAGE_CHUNK_SECS;
 use bastion_core::{FrozenSession, PolicySnapshot};
 use bastion_platform::{
-    AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer,
-    NoopBrowserProcessController, NoopClockGuard, NoopSessionLocker, NoopTamperGuard, NoopWebBlocker, SessionLocker,
-    TamperGuard, WebBlocker,
+    ActiveWindowTracker, AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, ClockGuard, NoopAppBlocker,
+    NoopBrowserPolicyEnforcer, NoopBrowserProcessController, NoopClockGuard, NoopSessionLocker, NoopTamperGuard,
+    NoopWebBlocker, NoopWindowTracker, SessionLocker, TamperGuard, WebBlocker,
 };
 use bastion_platform_linux::{
     BYPASS_FWMARK, BoottimeClockGuard, BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID,
     DEFAULT_FIREFOX_EXTENSION_ID, DEFAULT_HOSTS_PATH, DEFAULT_NMH_BINARY_PATH, DEFAULT_NMH_HOST_NAME, DnsConfig,
     DnsNftablesWebBlocker, FanotifyAppBlocker, HostsWebBlocker, LinuxBrowserPolicyEnforcer, LinuxClockGuard,
-    LinuxTamperGuard, LogindSessionLocker, ProcConnectorAppBlocker, ProcfsBrowserController, discover_upstreams,
+    LinuxTamperGuard, LinuxWindowTracker, LogindSessionLocker, ProcConnectorAppBlocker, ProcfsBrowserController,
+    discover_upstreams,
 };
 use clap::{Parser, ValueEnum};
 use jiff::ZonedDateTime;
@@ -80,6 +82,12 @@ enum TamperGuardMode {
 enum SessionLockerMode {
     Auto,
     Logind,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum WindowTrackerMode {
+    Auto,
     None,
 }
 
@@ -174,6 +182,14 @@ struct Args {
     #[arg(long, value_enum, default_value_t = SessionLockerMode::Auto, env = "BASTIOND_SESSION_LOCKER")]
     session_locker: SessionLockerMode,
 
+    /// Active desktop window tracking backend.
+    #[arg(long, value_enum, default_value_t = WindowTrackerMode::Auto, env = "BASTIOND_WINDOW_TRACKER")]
+    window_tracker: WindowTrackerMode,
+
+    /// Interval in seconds between active window polls for usage tracking (0 disables polling).
+    #[arg(long, default_value_t = 5, env = "BASTIOND_STATS_POLL_SECS")]
+    stats_poll_secs: u64,
+
     /// Interval in seconds between periodic enforcer tamper/drift checks.
     #[arg(long, default_value_t = 10, env = "BASTIOND_NFT_CHECK_SECS", hide = true)]
     nft_check_secs: u64,
@@ -265,29 +281,17 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         }
     });
 
-    let ticker_handle = spawn_schedule_ticker(
-        Arc::clone(&state),
-        enforcers.clone(),
-        Arc::clone(&apply_lock),
-        Arc::clone(&schedule_notify),
-        shutdown_rx.clone(),
-        args.schedule_tick_secs,
-    );
-    let heartbeat_handle = spawn_heartbeat_loop(
-        Arc::clone(&state),
+    let background_tasks = spawn_background_tasks(
+        args,
+        &state,
+        &enforcers,
+        &apply_lock,
+        &schedule_notify,
         tracker,
         browser_controller,
-        shutdown_rx.clone(),
-        Duration::from_secs(args.heartbeat_check_secs.max(1)),
-    );
-    let tamper_handle = spawn_tamper_loop(
-        Arc::clone(&state),
-        enforcers.clone(),
-        Arc::clone(&apply_lock),
         tamper_notify,
         clock_jump_notify,
-        shutdown_rx.clone(),
-        Duration::from_secs(args.nft_check_secs.max(1)),
+        &shutdown_rx,
     );
 
     let serve_result = server::serve(
@@ -301,9 +305,7 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
     .await;
 
     let _ = shutdown_tx.send(true);
-    for (name, handle) in
-        [("schedule-ticker", ticker_handle), ("heartbeat-enforcer", heartbeat_handle), ("tamper-repair", tamper_handle)]
-    {
+    for (name, handle) in background_tasks {
         if let Err(err) = handle.await {
             warn!(error = %err, task = name, "background task panicked");
         }
@@ -322,6 +324,73 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
     }
 
     serve_result.map(|()| ExitCode::SUCCESS)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "wires shared state, enforcers, and shutdown signals to background tasks"
+)]
+fn spawn_background_tasks(
+    args: &Args,
+    state: &Arc<Mutex<DaemonState>>,
+    enforcers: &Enforcers,
+    apply_lock: &Arc<AsyncMutex<()>>,
+    schedule_notify: &Arc<Notify>,
+    tracker: Arc<Mutex<crate::heartbeat::HeartbeatTracker>>,
+    browser_controller: Arc<dyn BrowserProcessController>,
+    tamper_notify: Arc<Notify>,
+    clock_jump_notify: Arc<Notify>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Vec<(&'static str, tokio::task::JoinHandle<()>)> {
+    let mut tasks = vec![
+        (
+            "schedule-ticker",
+            spawn_schedule_ticker(
+                Arc::clone(state),
+                enforcers.clone(),
+                Arc::clone(apply_lock),
+                Arc::clone(schedule_notify),
+                shutdown_rx.clone(),
+                args.schedule_tick_secs,
+            ),
+        ),
+        (
+            "heartbeat-enforcer",
+            spawn_heartbeat_loop(
+                Arc::clone(state),
+                tracker,
+                browser_controller,
+                shutdown_rx.clone(),
+                Duration::from_secs(args.heartbeat_check_secs.max(1)),
+            ),
+        ),
+        (
+            "tamper-repair",
+            spawn_tamper_loop(
+                Arc::clone(state),
+                enforcers.clone(),
+                Arc::clone(apply_lock),
+                tamper_notify,
+                clock_jump_notify,
+                shutdown_rx.clone(),
+                Duration::from_secs(args.nft_check_secs.max(1)),
+            ),
+        ),
+    ];
+    if enforcers.window_tracker.status().active && args.stats_poll_secs > 0 {
+        tasks.push((
+            "window-tracker",
+            spawn_window_tracker_loop(
+                Arc::clone(state),
+                enforcers.clone(),
+                Arc::clone(apply_lock),
+                Arc::clone(schedule_notify),
+                shutdown_rx.clone(),
+                args.stats_poll_secs,
+            ),
+        ));
+    }
+    tasks
 }
 
 fn load_daemon_state(
@@ -412,10 +481,25 @@ async fn init_all_enforcers(
             return Err(err);
         }
     };
+    let window_tracker = init_window_tracker(args);
     Ok((
-        Enforcers { web: web_enforcer, browser_policy, app: app_enforcer, tamper: tamper_guard, session_locker },
+        Enforcers {
+            web: web_enforcer,
+            browser_policy,
+            app: app_enforcer,
+            tamper: tamper_guard,
+            session_locker,
+            window_tracker,
+        },
         browser_controller,
     ))
+}
+
+fn init_window_tracker(args: &Args) -> Arc<dyn ActiveWindowTracker> {
+    match args.window_tracker {
+        WindowTrackerMode::None => Arc::new(NoopWindowTracker::with_detail("disabled via --window-tracker none")),
+        WindowTrackerMode::Auto => Arc::new(LinuxWindowTracker::detect()),
+    }
 }
 
 async fn check_locks(
@@ -568,18 +652,26 @@ fn spawn_schedule_ticker(
                 break;
             }
             let tick_delay = next_tick_duration(tick_override);
-            let frozen_delay = {
+            let (frozen_delay, break_delay, midnight_delay) = {
                 let guard = state.lock().expect("daemon state mutex poisoned");
-                guard.active_frozen().map(|session| {
-                    let secs = u64::try_from(session.remaining_secs(guard.effective_now()).max(0)).unwrap_or(0);
+                let now = guard.effective_now();
+                let local = guard.effective_local();
+                let frozen_delay = guard.active_frozen().map(|session| {
+                    let secs = u64::try_from(session.remaining_secs(now).max(0)).unwrap_or(0);
                     // Add 1s so effective_now is past session.end when woken, avoiding sub-second spin.
                     Duration::from_secs(secs.saturating_add(1).max(1))
-                })
+                });
+                let break_delay = guard.next_break_transition_delay(now, local);
+                let midnight_delay = guard.seconds_until_next_midnight();
+                (frozen_delay, break_delay, midnight_delay)
             };
-            let delay = match frozen_delay {
-                Some(rem) => tick_delay.min(rem),
-                None => tick_delay,
-            };
+            let mut delay = tick_delay.min(midnight_delay);
+            if let Some(rem) = frozen_delay {
+                delay = delay.min(rem);
+            }
+            if let Some(rem) = break_delay {
+                delay = delay.min(rem);
+            }
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -587,13 +679,15 @@ fn spawn_schedule_ticker(
                     }
                 }
                 () = schedule_notify.notified() => {
-                    let guard = state.lock().expect("daemon state mutex poisoned");
+                    let mut guard = state.lock().expect("daemon state mutex poisoned");
+                    guard.ensure_current_allowance_date();
                     last_snapshot = guard.policy_snapshot();
                     last_frozen = guard.active_frozen().cloned();
                 }
                 () = tokio::time::sleep(delay) => {
                     let (snapshot, active_frozen) = {
-                        let guard = state.lock().expect("daemon state mutex poisoned");
+                        let mut guard = state.lock().expect("daemon state mutex poisoned");
+                        guard.ensure_current_allowance_date();
                         (guard.policy_snapshot(), guard.active_frozen().cloned())
                     };
                     if snapshot != last_snapshot || active_frozen != last_frozen {
@@ -606,6 +700,69 @@ fn spawn_schedule_ticker(
                     }
                     if let Err(err) = state.lock().expect("daemon state mutex poisoned").persist_clock_anchor() {
                         warn!(error = %err, "failed to persist clock anchor");
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_window_tracker_loop(
+    state: Arc<Mutex<DaemonState>>,
+    enforcers: Enforcers,
+    apply_lock: Arc<AsyncMutex<()>>,
+    schedule_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    poll_secs: u64,
+) -> tokio::task::JoinHandle<()> {
+    let clamped_secs = poll_secs.clamp(1, u64::from(MAX_USAGE_CHUNK_SECS));
+    let poll_secs_u32 = u32::try_from(clamped_secs).unwrap_or(MAX_USAGE_CHUNK_SECS);
+    let poll_interval = Duration::from_secs(clamped_secs);
+    tokio::spawn(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(poll_interval) => {
+                    let tracker = Arc::clone(&enforcers.window_tracker);
+                    let window_res = tokio::task::spawn_blocking(move || tracker.active_window()).await;
+                    match window_res {
+                        Ok(Ok(Some(win))) => {
+                            let triggered = {
+                                let mut guard = state.lock().expect("daemon state mutex poisoned");
+                                guard.record_active_window_usage(&win, poll_secs_u32)
+                            };
+                            match triggered {
+                                Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
+                                    info!(
+                                        ?triggered_blocks,
+                                        app_id = %win.app_id,
+                                        "daily allowance exhausted via active window tracking"
+                                    );
+                                    if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
+                                        error!(error = %err, "failed to apply policy after allowance exhaustion");
+                                    }
+                                    schedule_notify.notify_one();
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "failed to record active window usage");
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "active window poll failed");
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "active window poll task panicked");
+                        }
                     }
                 }
             }
@@ -669,20 +826,22 @@ async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<(
                 let app_shutdown = enforcers.app.shutdown();
                 let tamper_shutdown = enforcers.tamper.shutdown(true);
                 let session_shutdown = enforcers.session_locker.shutdown();
-                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)
+                let window_shutdown = enforcers.window_tracker.shutdown();
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown, window_shutdown)
             } else {
                 let tamper_shutdown = enforcers.tamper.shutdown(false);
                 let web_shutdown = enforcers.web.shutdown();
                 let browser_shutdown = enforcers.browser_policy.shutdown();
                 let app_shutdown = enforcers.app.shutdown();
                 let session_shutdown = enforcers.session_locker.shutdown();
-                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)
+                let window_shutdown = enforcers.window_tracker.shutdown();
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown, window_shutdown)
             }
         }
     })
     .await
     {
-        Ok((web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)) => {
+        Ok((web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown, window_shutdown)) => {
             if let Err(err) = web_shutdown {
                 warn!(error = %err, "web enforcer shutdown failed");
             }
@@ -697,6 +856,9 @@ async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<(
             }
             if let Err(err) = session_shutdown {
                 warn!(error = %err, "session locker shutdown failed");
+            }
+            if let Err(err) = window_shutdown {
+                warn!(error = %err, "window tracker shutdown failed");
             }
         }
         Err(err) => warn!(error = %err, "enforcer shutdown task panicked"),
@@ -1111,5 +1273,20 @@ mod tests {
             let parsed = Args::try_parse_from(["bastiond", "--session-locker", flag]).expect("parse session-locker");
             assert_eq!(parsed.session_locker, expected);
         }
+    }
+
+    #[test]
+    fn parses_window_tracker_and_stats_poll_flags() {
+        let default_args = Args::try_parse_from(["bastiond"]).expect("default args");
+        assert_eq!(default_args.window_tracker, WindowTrackerMode::Auto);
+        assert_eq!(default_args.stats_poll_secs, 5);
+
+        for (flag, expected) in [("auto", WindowTrackerMode::Auto), ("none", WindowTrackerMode::None)] {
+            let parsed = Args::try_parse_from(["bastiond", "--window-tracker", flag]).expect("parse window-tracker");
+            assert_eq!(parsed.window_tracker, expected);
+        }
+
+        let parsed = Args::try_parse_from(["bastiond", "--stats-poll-secs", "0"]).expect("parse stats-poll-secs");
+        assert_eq!(parsed.stats_poll_secs, 0);
     }
 }

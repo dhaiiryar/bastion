@@ -1,11 +1,12 @@
 //! Versioned IPC protocol types shared between `bastiond` and its clients.
 
 use bastion_core::{
-    AppRule, Block, BlockId, BlockSettings, FrozenError, FrozenMode, Lock, LockError, PolicyError, ValidationError,
+    AllowanceStatus, AppRule, Block, BlockId, BlockSettings, BreakStatus, DailyReport, FrozenError, FrozenMode, Lock,
+    LockError, PolicyError, StatsError, UsageKind, ValidationError,
 };
 use bastion_platform::{
-    AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, SessionLockerStatus, TamperGuardStatus,
-    WebEnforcerStatus,
+    ActiveWindow, AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, SessionLockerStatus,
+    TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -88,13 +89,37 @@ pub struct BlockInfo {
     pub active: bool,
     /// Whether weakening changes are currently protected by a lock or schedule-lock.
     pub locked: bool,
+    #[serde(default)]
+    pub allowance_status: Option<AllowanceStatus>,
+    #[serde(default)]
+    pub break_status: Option<BreakStatus>,
 }
 
 impl BlockInfo {
     pub fn from_block(block: &Block, ctx: &bastion_core::Context<'_>) -> Self {
         let active = block.is_active(ctx.local);
         let locked = block.lock.is_engaged(ctx) || (block.settings.schedule_lock && active);
-        Self { id: block.id, settings: block.settings.clone(), lock: LockInfo::from(&block.lock), active, locked }
+        Self {
+            id: block.id,
+            settings: block.settings.clone(),
+            lock: LockInfo::from(&block.lock),
+            active,
+            locked,
+            allowance_status: None,
+            break_status: None,
+        }
+    }
+
+    /// Attaches runtime allowance and break statuses to this block snapshot.
+    #[must_use]
+    pub fn with_runtime_status(
+        mut self,
+        allowance_status: Option<AllowanceStatus>,
+        break_status: Option<BreakStatus>,
+    ) -> Self {
+        self.allowance_status = allowance_status;
+        self.break_status = break_status;
+        self
     }
 }
 
@@ -153,6 +178,12 @@ pub struct DaemonStatus {
     pub frozen: FrozenStatus,
     #[serde(default)]
     pub session_locker: SessionLockerStatus,
+    #[serde(default)]
+    pub window_tracker: WindowTrackerStatus,
+    #[serde(default)]
+    pub active_allowance_count: usize,
+    #[serde(default)]
+    pub active_break_count: usize,
 }
 
 /// Request sent from a client to `bastiond`.
@@ -242,6 +273,28 @@ pub enum Request {
         #[serde(default)]
         service: Option<String>,
     },
+    ReportUsage {
+        kind: UsageKind,
+        target: String,
+        duration_secs: u32,
+    },
+    ReportWindowUsage {
+        window: ActiveWindow,
+        duration_secs: u32,
+    },
+    GetDailyReport {
+        #[serde(default)]
+        date: Option<String>,
+    },
+    GetUsageRange {
+        start_date: String,
+        end_date: String,
+    },
+    GetAllowances,
+    GetBreaks,
+    SkipBreak {
+        id: BlockId,
+    },
 }
 
 /// Response sent from `bastiond` to a client.
@@ -291,6 +344,21 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frozen_until: Option<Timestamp>,
     },
+    UsageRecorded {
+        recorded_secs: u32,
+        triggered_blocks: Vec<BlockId>,
+    },
+    DailyReport(DailyReport),
+    UsageRange {
+        reports: Vec<DailyReport>,
+    },
+    Allowances {
+        allowances: Vec<AllowanceStatus>,
+    },
+    Breaks {
+        breaks: Vec<BreakStatus>,
+    },
+    BreakStatus(BreakStatus),
     Error {
         error: ApiError,
     },
@@ -323,6 +391,11 @@ pub enum ApiError {
     Frozen {
         #[from]
         source: FrozenError,
+    },
+    #[error("stats error: {source}")]
+    Stats {
+        #[from]
+        source: StatsError,
     },
     #[error("random-text challenge not found or already used")]
     ChallengeNotFound,
