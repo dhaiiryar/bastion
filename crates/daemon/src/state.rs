@@ -10,10 +10,13 @@ use bastion_core::{
     AppIdentity, Block, BlockId, Context, Lock, LockError, PolicySnapshot, Proof, check_change, rules::normalize_host,
 };
 use bastion_ipc::{ApiError, BlockInfo, ClientProof, DaemonStatus, LockSpec, PROTOCOL_VERSION, Request, Response};
-use bastion_platform::{AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, WebEnforcerStatus};
-use jiff::{SignedDuration, ZonedDateTime};
+use bastion_platform::{
+    AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, TamperGuardStatus, WebEnforcerStatus,
+};
+use jiff::SignedDuration;
 use uuid::Uuid;
 
+use crate::clock::ClockTracker;
 use crate::heartbeat::{HeartbeatConfig, HeartbeatTracker};
 use crate::store::Store;
 
@@ -32,19 +35,26 @@ pub struct DaemonState {
     challenges: HashMap<Uuid, PendingChallenge>,
     store: Store,
     boot_id: String,
+    clock: Arc<ClockTracker>,
     heartbeat: Arc<Mutex<HeartbeatTracker>>,
     heartbeat_enforcement_enabled: bool,
 }
 
 impl DaemonState {
-    #[cfg_attr(not(test), expect(dead_code, reason = "convenience constructor with default HeartbeatConfig"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "convenience constructor with default ClockGuard and HeartbeatConfig")
+    )]
     pub fn load(store: Store, boot_id: String) -> Result<Self> {
-        Self::load_with_config(store, boot_id, HeartbeatConfig::default(), false)
+        let clock =
+            Arc::new(ClockTracker::new(Arc::new(NoopClockGuard::new()), boot_id.clone(), store.load_clock_anchor()?));
+        Self::load_with_config(store, boot_id, clock, HeartbeatConfig::default(), false)
     }
 
     pub fn load_with_config(
         store: Store,
         boot_id: String,
+        clock: Arc<ClockTracker>,
         heartbeat_config: HeartbeatConfig,
         heartbeat_enforcement_enabled: bool,
     ) -> Result<Self> {
@@ -52,11 +62,15 @@ impl DaemonState {
         for block in store.load_all()? {
             blocks.insert(block.id, block);
         }
+        if store.load_clock_anchor()?.is_none() {
+            store.save_clock_anchor(&clock.persisted_anchor())?;
+        }
         Ok(Self {
             blocks,
             challenges: HashMap::new(),
             store,
             boot_id,
+            clock,
             heartbeat: Arc::new(Mutex::new(HeartbeatTracker::new(heartbeat_config))),
             heartbeat_enforcement_enabled,
         })
@@ -64,6 +78,19 @@ impl DaemonState {
 
     pub fn block_count(&self) -> usize {
         self.blocks.len()
+    }
+
+    pub fn locked_block_count(&self) -> usize {
+        let ctx = self.now_context();
+        count_locked_blocks(self.blocks.values(), &ctx)
+    }
+
+    pub fn has_locked_blocks(&self) -> bool {
+        self.locked_block_count() > 0
+    }
+
+    pub fn persist_clock_anchor(&self) -> Result<()> {
+        self.store.save_clock_anchor(&self.clock.persisted_anchor())
     }
 
     pub fn heartbeat_tracker(&self) -> Arc<Mutex<HeartbeatTracker>> {
@@ -87,16 +114,16 @@ impl DaemonState {
         web_enforcer: WebEnforcerStatus,
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
+        tamper_guard: TamperGuardStatus,
     ) -> (Response, bool) {
-        match self.try_handle(request, peer_uid, web_enforcer, browser_policy, app_enforcer) {
+        match self.try_handle(request, peer_uid, web_enforcer, browser_policy, app_enforcer, tamper_guard) {
             Ok(result) => result,
             Err(error) => (Response::Error { error }, false),
         }
     }
 
     fn now_context(&self) -> Context<'_> {
-        let zoned = ZonedDateTime::now();
-        Context { now: zoned.timestamp(), local: zoned.datetime(), boot_id: &self.boot_id }
+        Context { now: self.clock.effective_now(), local: self.clock.effective_local(), boot_id: &self.boot_id }
     }
 
     fn try_handle(
@@ -106,9 +133,12 @@ impl DaemonState {
         web_enforcer: WebEnforcerStatus,
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
+        tamper_guard: TamperGuardStatus,
     ) -> Result<(Response, bool), ApiError> {
         match request {
-            Request::Status => Ok((self.handle_status(web_enforcer, browser_policy, app_enforcer), false)),
+            Request::Status => {
+                Ok((self.handle_status(web_enforcer, browser_policy, app_enforcer, tamper_guard), false))
+            }
             Request::ListBlocks => Ok((self.handle_list_blocks(), false)),
             Request::GetBlock { id } => self.handle_get_block(id).map(|r| (r, false)),
             Request::CreateBlock { settings, lock } => self.handle_create_block(settings, lock).map(|r| (r, true)),
@@ -143,6 +173,7 @@ impl DaemonState {
         web_enforcer: WebEnforcerStatus,
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
+        tamper_guard: TamperGuardStatus,
     ) -> Response {
         let ctx = self.now_context();
         let mut active_block_count = 0usize;
@@ -152,7 +183,7 @@ impl DaemonState {
             if active {
                 active_block_count += 1;
             }
-            if block.lock.is_engaged(&ctx) || (block.settings.schedule_lock && active) {
+            if is_block_locked(block, &ctx) {
                 locked_block_count += 1;
             }
         }
@@ -173,6 +204,8 @@ impl DaemonState {
             web_enforcer,
             browser_enforcer,
             app_enforcer,
+            clock_guard: self.clock.status(),
+            tamper_guard,
         })
     }
 
@@ -427,6 +460,16 @@ fn generate_random_text(length: u16) -> Result<String, ApiError> {
     Ok(out)
 }
 
+/// Returns whether a block is currently locked (either by an explicit lock or an active schedule lock).
+pub(crate) fn is_block_locked(block: &Block, ctx: &Context<'_>) -> bool {
+    block.lock.is_engaged(ctx) || (block.settings.schedule_lock && block.is_active(ctx.local))
+}
+
+/// Counts how many blocks in `blocks` are currently locked.
+pub(crate) fn count_locked_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block>, ctx: &Context<'_>) -> usize {
+    blocks.into_iter().filter(|block| is_block_locked(block, ctx)).count()
+}
+
 /// Reads the kernel's per-boot UUID from `/proc/sys/kernel/random/boot_id`.
 pub fn read_boot_id() -> Result<String> {
     let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
@@ -437,11 +480,14 @@ pub fn read_boot_id() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use bastion_core::BlockSettings;
     use bastion_ipc::{AppEnforcerKind, BrowserKind, Request, Response};
-    use bastion_platform::{AppEnforcerStatus, BrowserPolicyStatus, WebEnforcerStatus};
+    use bastion_platform::{AppEnforcerStatus, BrowserPolicyStatus, ClockGuard, WebEnforcerStatus};
 
     use super::*;
+    use crate::clock::test_support::MockClockGuard;
 
     fn test_state() -> (tempfile::TempDir, DaemonState) {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -450,31 +496,31 @@ mod tests {
         (dir, state)
     }
 
+    fn handle_req(state: &mut DaemonState, request: Request) -> (Response, bool) {
+        state.handle(
+            request,
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+            TamperGuardStatus::default(),
+        )
+    }
+
     #[test]
     fn load_and_handle_url_check_and_heartbeat() {
         let (_dir, mut state) = test_state();
 
         let mut settings = BlockSettings::new("focus");
         settings.web_rules = vec!["youtube.com/shorts".parse().expect("rule")];
-        let (resp, mutated) = state.handle(
-            Request::CreateBlock { settings, lock: None },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
-        );
+        let (resp, mutated) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         assert!(mutated);
         let Response::Block(created) = resp else {
             panic!("expected created block");
         };
 
-        let (resp, mutated) = state.handle(
-            Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
-        );
+        let (resp, mutated) =
+            handle_req(&mut state, Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() });
         assert!(!mutated);
         assert_eq!(
             resp,
@@ -486,16 +532,13 @@ mod tests {
             }
         );
 
-        let (resp, mutated) = state.handle(
+        let (resp, mutated) = handle_req(
+            &mut state,
             Request::BrowserHeartbeat {
                 browser: BrowserKind::Chrome,
                 extension_version: "0.1.0".to_owned(),
                 profile_id: None,
             },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
         );
         assert!(!mutated);
         assert!(matches!(resp, Response::HeartbeatAck { active_web_blocks: true, .. }));
@@ -505,7 +548,8 @@ mod tests {
     fn check_app_and_status_report_app_enforcer() {
         let (_dir, mut state) = test_state();
 
-        let (empty_resp, mutated) = state.handle(
+        let (empty_resp, mutated) = handle_req(
+            &mut state,
             Request::CheckApp {
                 exe: Some("   ".to_owned()),
                 name: None,
@@ -515,10 +559,6 @@ mod tests {
                 appimage: None,
                 desktop_id: None,
             },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
         );
         assert!(!mutated);
         assert!(matches!(empty_resp, Response::Error { error: ApiError::InvalidInput { .. } }));
@@ -526,19 +566,14 @@ mod tests {
         let mut settings = BlockSettings::new("apps");
         settings.app_rules =
             vec!["steam".parse().expect("name rule"), "appimage:Obsidian.AppImage".parse().expect("appimage rule")];
-        let (resp, _) = state.handle(
-            Request::CreateBlock { settings, lock: None },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
-        );
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         let Response::Block(created) = resp else {
             panic!("expected created block");
         };
 
         // `exe` derives both `comm` and `appimage_path`.
-        let (resp, mutated) = state.handle(
+        let (resp, mutated) = handle_req(
+            &mut state,
             Request::CheckApp {
                 exe: Some(" /opt/Obsidian.AppImage ".to_owned()),
                 name: None,
@@ -548,10 +583,6 @@ mod tests {
                 appimage: None,
                 desktop_id: None,
             },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
         );
         assert!(!mutated);
         assert_eq!(
@@ -563,7 +594,8 @@ mod tests {
             }
         );
 
-        let (resp, _) = state.handle(
+        let (resp, _) = handle_req(
+            &mut state,
             Request::CheckApp {
                 exe: Some("/usr/games/steam".to_owned()),
                 name: None,
@@ -573,10 +605,6 @@ mod tests {
                 appimage: None,
                 desktop_id: None,
             },
-            1000,
-            WebEnforcerStatus::default(),
-            BrowserPolicyStatus::default(),
-            AppEnforcerStatus::default(),
         );
         assert_eq!(
             resp,
@@ -593,17 +621,79 @@ mod tests {
             blocked_exec_count: 3,
             detail: Some("fanotify active".to_owned()),
         };
+        let expected_tamper_status = TamperGuardStatus {
+            active: true,
+            watched_paths: 2,
+            immutable_paths: 1,
+            repair_count: 4,
+            detail: Some("inotify active".to_owned()),
+        };
         let (status_resp, mutated) = state.handle(
             Request::Status,
             1000,
             WebEnforcerStatus::default(),
             BrowserPolicyStatus::default(),
             expected_app_status.clone(),
+            expected_tamper_status.clone(),
         );
         assert!(!mutated);
         let Response::Status(status) = status_resp else {
             panic!("expected status response");
         };
         assert_eq!(status.app_enforcer, expected_app_status);
+        assert_eq!(status.tamper_guard, expected_tamper_status);
+    }
+
+    #[test]
+    fn timer_lock_resists_wall_clock_jump_until_boottime_expires() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let base_wall = 1_800_000_000i64;
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-tamper".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-tamper".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut settings = BlockSettings::new("focus");
+        settings.web_rules = vec!["reddit.com".parse().expect("rule")];
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CreateBlock { settings, lock: Some(LockSpec::Timer { duration_secs: 3600 }) },
+        );
+        let Response::Block(created) = resp else {
+            panic!("expected block");
+        };
+        assert!(created.locked);
+        assert!(state.has_locked_blocks());
+        assert_eq!(state.locked_block_count(), 1);
+
+        // User jumps wall clock +2h forward while boottime only advances 1s.
+        guard.wall_secs.store(base_wall + 7_200, Ordering::Release);
+        guard.boottime_secs.store(101, Ordering::Release);
+
+        assert!(state.has_locked_blocks());
+        let (unlock_resp, mutated) =
+            handle_req(&mut state, Request::Unlock { id: created.id, proof: ClientProof::None });
+        assert!(!mutated);
+        assert!(matches!(unlock_resp, Response::Error { error: ApiError::Policy { .. } }));
+
+        let (status_resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = status_resp else {
+            panic!("expected status");
+        };
+        assert!(status.clock_guard.tamper_detected);
+        assert_eq!(status.locked_block_count, 1);
+
+        // Advance boottime past 3600s -> timer lock finally expires.
+        guard.boottime_secs.store(100 + 3_600, Ordering::Release);
+        assert!(!state.has_locked_blocks());
+        assert_eq!(state.locked_block_count(), 0);
+
+        let (unlock_resp, mutated) =
+            handle_req(&mut state, Request::Unlock { id: created.id, proof: ClientProof::None });
+        assert!(mutated);
+        assert!(matches!(unlock_resp, Response::Block(b) if !b.locked));
     }
 }

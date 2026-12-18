@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+# Package pre-removal guard: allow upgrades, block removal while Bastion locks are active.
+action="${1:-}"
+case "$action" in
+    upgrade|failed-upgrade|abort-install|abort-upgrade)
+        exit 0
+        ;;
+    remove|purge|deconfigure|0|"")
+        ;;
+    *[!0-9]*)
+        echo "bastion prerm: unknown action '$action'" >&2
+        exit 1
+        ;;
+    *)
+        if [ "$action" -ge 1 ] 2>/dev/null; then
+            exit 0
+        fi
+        ;;
+esac
+
+if [ -n "${BASTIOND_BIN:-}" ]; then
+    if [ ! -x "$BASTIOND_BIN" ]; then
+        echo "bastion prerm: BASTIOND_BIN='$BASTIOND_BIN' is not executable" >&2
+        exit 1
+    fi
+    BIN="$BASTIOND_BIN"
+elif [ -x /usr/bin/bastiond ]; then
+    BIN=/usr/bin/bastiond
+elif BIN=$(command -v bastiond 2>/dev/null) && [ -n "$BIN" ] && [ -x "$BIN" ]; then
+    :
+else
+    echo "bastion prerm: warning: bastiond binary not found; skipping lock check" >&2
+    exit 0
+fi
+
+if ! "$BIN" --check-locks; then
+    echo "bastion prerm: active Bastion locks prevent package removal; unlock or wait for expiry before removing." >&2
+    exit 1
+fi

@@ -6,7 +6,7 @@ pub mod protocol;
 
 pub use bastion_platform::{
     AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus,
-    WebEnforcerKind, WebEnforcerStatus,
+    ClockGuardStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
 };
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
@@ -146,12 +146,27 @@ mod tests {
                 blocked_exec_count: 5,
                 detail: Some("app enforcement active".to_owned()),
             },
+            clock_guard: ClockGuardStatus {
+                active: true,
+                clock_jump_count: 1,
+                clock_skew_secs: -3,
+                tamper_detected: true,
+                detail: Some("clock jump detected".to_owned()),
+            },
+            tamper_guard: TamperGuardStatus {
+                active: true,
+                watched_paths: 2,
+                immutable_paths: 2,
+                repair_count: 1,
+                detail: Some("tamper guard active".to_owned()),
+            },
         };
         let status_json = serde_json::to_string(&status).unwrap();
         let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
         assert_eq!(status_round, status);
 
-        // Older daemons/payloads without `web_enforcer`, `browser_enforcer`, or `app_enforcer` must deserialize using `Default`.
+        // Older daemons/payloads without `web_enforcer`, `browser_enforcer`, `app_enforcer`, `clock_guard`,
+        // or `tamper_guard` must deserialize using `Default`.
         let legacy_json = serde_json::json!({
             "daemon_version": "0.1.0",
             "protocol_version": PROTOCOL_VERSION,
@@ -165,6 +180,8 @@ mod tests {
         assert_eq!(legacy_status.web_enforcer, WebEnforcerStatus::default());
         assert_eq!(legacy_status.browser_enforcer, BrowserEnforcerStatus::default());
         assert_eq!(legacy_status.app_enforcer, AppEnforcerStatus::default());
+        assert_eq!(legacy_status.clock_guard, ClockGuardStatus::default());
+        assert_eq!(legacy_status.tamper_guard, TamperGuardStatus::default());
         assert_eq!(legacy_status.block_count, 1);
     }
 

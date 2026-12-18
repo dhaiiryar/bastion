@@ -109,6 +109,11 @@ pub trait NftRunner: Send + Sync + std::fmt::Debug {
 
     /// Applies an nftables script atomically.
     fn apply_script(&self, script: &str) -> Result<(), PlatformError>;
+
+    /// Returns whether the managed `inet bastion` nftables table currently exists.
+    fn is_table_present(&self) -> Result<bool, PlatformError> {
+        Ok(true)
+    }
 }
 
 /// Default [`NftRunner`] executing the system `nft` binary.
@@ -166,6 +171,18 @@ impl NftRunner for SystemNftRunner {
         }
 
         Ok(())
+    }
+
+    fn is_table_present(&self) -> Result<bool, PlatformError> {
+        let output = match Command::new("nft").args(["list", "table", "inet", TABLE_NAME]).output() {
+            Ok(output) => output,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PlatformError::Unavailable("`nft` binary not found".to_owned()));
+            }
+            Err(err) => return Err(PlatformError::Io(err)),
+        };
+
+        Ok(output.status.success())
     }
 }
 
@@ -225,6 +242,11 @@ impl<R: NftRunner> NftablesFirewall<R> {
         self.runner.apply_script(&script)?;
         self.enabled.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// Returns whether the managed nftables table is currently present in the kernel.
+    pub fn is_table_present(&self) -> Result<bool, PlatformError> {
+        self.runner.is_table_present()
     }
 
     /// Returns whether the firewall ruleset was last enabled without being disabled.

@@ -306,8 +306,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bastion_ipc::{
-        AppEnforcerStatus, BrowserEnforcerStatus, DaemonStatus, PROTOCOL_VERSION, WebEnforcerStatus, read_frame,
-        server_handshake, write_frame,
+        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION, TamperGuardStatus,
+        WebEnforcerStatus, read_frame, server_handshake, write_frame,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -425,6 +425,8 @@ mod tests {
                             web_enforcer: WebEnforcerStatus::default(),
                             browser_enforcer: BrowserEnforcerStatus::default(),
                             app_enforcer: AppEnforcerStatus::default(),
+                            clock_guard: ClockGuardStatus::default(),
+                            tamper_guard: TamperGuardStatus::default(),
                         }),
                         other => panic!("unexpected IPC request: {other:?}"),
                     };

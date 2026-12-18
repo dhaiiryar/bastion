@@ -1,7 +1,9 @@
 //! Versioned IPC protocol types shared between `bastiond` and its clients.
 
 use bastion_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
-use bastion_platform::{AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, WebEnforcerStatus};
+use bastion_platform::{
+    AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, TamperGuardStatus, WebEnforcerStatus,
+};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -124,6 +126,10 @@ pub struct DaemonStatus {
     pub browser_enforcer: BrowserEnforcerStatus,
     #[serde(default)]
     pub app_enforcer: AppEnforcerStatus,
+    #[serde(default)]
+    pub clock_guard: ClockGuardStatus,
+    #[serde(default)]
+    pub tamper_guard: TamperGuardStatus,
 }
 
 /// Request sent from a client to `bastiond`.
@@ -200,6 +206,7 @@ pub enum Request {
 /// Response sent from `bastiond` to a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "keep Status(DaemonStatus) unboxed for ergonomics and IPC API stability")]
 pub enum Response {
     Status(DaemonStatus),
     Blocks { blocks: Vec<BlockInfo> },

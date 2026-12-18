@@ -4,13 +4,16 @@ pub mod app_identity;
 pub mod app_policy;
 pub mod browser_policy;
 pub mod browser_process;
+pub mod clock_guard;
 pub mod desktop;
 pub mod dns;
 pub mod fanotify;
 pub mod hosts;
+pub mod immutable;
 pub mod nftables;
 pub mod proc_connector;
 mod sys_poll;
+pub mod tamper;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,17 +32,20 @@ pub use browser_policy::{
     DEFAULT_NMH_HOST_NAME, LinuxBrowserPolicyEnforcer,
 };
 pub use browser_process::{ProcfsBrowserController, classify_browser_name, detect_parent_browser};
+pub use clock_guard::{BoottimeClockGuard, LinuxClockGuard};
 pub use desktop::{DesktopResolver, parse_desktop_entry};
 pub use dns::{
     DEFAULT_BLOCKED_TTL_SECS, DEFAULT_DNS_PORT, DnsConfig, DnsForwarder, discover_upstreams, parse_resolv_conf,
 };
 pub use fanotify::{FanotifyAppBlocker, FanotifyEventMeta, parse_event_metadata, parse_executable_mount_points};
 pub use hosts::{BEGIN_MARKER, DEFAULT_HOSTS_PATH, END_MARKER, HostsWebBlocker, render_hosts};
+pub use immutable::{get_immutable, set_immutable, set_immutable_best_effort};
 pub use nftables::{
     BYPASS_FWMARK, DOH_IPV4, DOH_IPV6, NftRunner, NftablesFirewall, SystemNftRunner, TABLE_NAME, render_ruleset,
     render_teardown,
 };
 pub use proc_connector::{ProcConnectorAppBlocker, build_mcast_op_packet, parse_proc_exec_pids};
+pub use tamper::LinuxTamperGuard;
 
 /// Linux [`WebBlocker`] combining a local [`DnsForwarder`] sinkhole with an [`NftablesFirewall`].
 #[derive(Debug)]
@@ -163,6 +169,30 @@ impl<R: NftRunner> WebBlocker for DnsNftablesWebBlocker<R> {
             detail,
         }
     }
+
+    fn repair(&self, policy: &PolicySnapshot) -> Result<bool, PlatformError> {
+        let _guard = self.op_lock.lock().expect("enforcer op lock poisoned");
+        if self.shut_down.load(Ordering::Acquire) {
+            return Err(PlatformError::Unavailable("DNS enforcer is shut down".to_owned()));
+        }
+        if policy.is_empty() {
+            return Ok(false);
+        }
+        if self.firewall.is_table_present()? {
+            return Ok(false);
+        }
+
+        let prev_policy = {
+            let mut guard = self.policy.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *guard, policy.clone())
+        };
+        if let Err(err) = self.firewall.enable(self.listen_v4.port(), self.listen_v6.map(|a| a.port())) {
+            *self.policy.write().unwrap_or_else(PoisonError::into_inner) = prev_policy;
+            return Err(err);
+        }
+        self.active.store(true, Ordering::Release);
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -187,11 +217,12 @@ mod tests {
         scripts: Arc<Mutex<Vec<String>>>,
         fail_available: bool,
         fail_apply: Arc<AtomicBool>,
+        table_present: Arc<AtomicBool>,
     }
 
     impl NftRunner for MockNftRunner {
         fn check_available(&self) -> Result<(), PlatformError> {
-            if self.fail_available { Err(PlatformError::Unavailable("nft unavailable".to_owned())) } else { Ok(()) }
+            if self.fail_available { Err(PlatformError::Unavailable("mock unavailable".to_owned())) } else { Ok(()) }
         }
 
         fn apply_script(&self, script: &str) -> Result<(), PlatformError> {
@@ -201,8 +232,13 @@ mod tests {
                     stderr: "mock apply failure".to_owned(),
                 });
             }
+            self.table_present.store(script.contains("chain dns_redirect"), Ordering::Release);
             self.scripts.lock().expect("mock lock").push(script.to_owned());
             Ok(())
+        }
+
+        fn is_table_present(&self) -> Result<bool, PlatformError> {
+            Ok(self.table_present.load(Ordering::Acquire))
         }
     }
 
@@ -238,8 +274,12 @@ mod tests {
     async fn apply_enables_disables_and_shutdown_tears_down() {
         let scripts = Arc::new(Mutex::new(Vec::new()));
         let fail_apply = Arc::new(AtomicBool::new(false));
-        let runner =
-            MockNftRunner { scripts: Arc::clone(&scripts), fail_available: false, fail_apply: Arc::clone(&fail_apply) };
+        let runner = MockNftRunner {
+            scripts: Arc::clone(&scripts),
+            fail_available: false,
+            fail_apply: Arc::clone(&fail_apply),
+            table_present: Arc::new(AtomicBool::new(false)),
+        };
 
         let blocker = Arc::new(
             DnsNftablesWebBlocker::start_with_runner(test_dns_config(), runner)
@@ -306,8 +346,12 @@ mod tests {
     #[tokio::test]
     async fn shutdown_stops_dns_even_if_firewall_teardown_fails() {
         let fail_apply = Arc::new(AtomicBool::new(false));
-        let runner =
-            MockNftRunner { scripts: Arc::default(), fail_available: false, fail_apply: Arc::clone(&fail_apply) };
+        let runner = MockNftRunner {
+            scripts: Arc::default(),
+            fail_available: false,
+            fail_apply: Arc::clone(&fail_apply),
+            table_present: Arc::new(AtomicBool::new(false)),
+        };
         let blocker = Arc::new(
             DnsNftablesWebBlocker::start_with_runner(test_dns_config(), runner)
                 .await
@@ -328,8 +372,12 @@ mod tests {
     #[tokio::test]
     async fn apply_rolls_back_policy_and_preserves_active_state_on_firewall_failure() {
         let fail_apply = Arc::new(AtomicBool::new(false));
-        let runner =
-            MockNftRunner { scripts: Arc::default(), fail_available: false, fail_apply: Arc::clone(&fail_apply) };
+        let runner = MockNftRunner {
+            scripts: Arc::default(),
+            fail_available: false,
+            fail_apply: Arc::clone(&fail_apply),
+            table_present: Arc::new(AtomicBool::new(false)),
+        };
         let blocker = Arc::new(
             DnsNftablesWebBlocker::start_with_runner(test_dns_config(), runner)
                 .await
@@ -385,5 +433,68 @@ mod tests {
         fail_apply.store(false, Ordering::Release);
         let b = Arc::clone(&blocker);
         tokio::task::spawn_blocking(move || b.shutdown()).await.expect("join shutdown").expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn repair_restores_deleted_nftables_table() {
+        let scripts = Arc::new(Mutex::new(Vec::new()));
+        let table_present = Arc::new(AtomicBool::new(false));
+        let runner = MockNftRunner {
+            scripts: Arc::clone(&scripts),
+            fail_available: false,
+            fail_apply: Arc::new(AtomicBool::new(false)),
+            table_present: Arc::clone(&table_present),
+        };
+
+        let blocker = Arc::new(
+            DnsNftablesWebBlocker::start_with_runner(test_dns_config(), runner)
+                .await
+                .expect("start DnsNftablesWebBlocker"),
+        );
+
+        let policy = snapshot(&["reddit.com"]);
+        let b = Arc::clone(&blocker);
+        let p = policy.clone();
+        tokio::task::spawn_blocking(move || b.apply(&p)).await.expect("join apply").expect("apply");
+        assert!(table_present.load(Ordering::Acquire));
+
+        // When table is intact, repair is a no-op returning false.
+        let b = Arc::clone(&blocker);
+        let p = policy.clone();
+        assert!(!tokio::task::spawn_blocking(move || b.repair(&p)).await.expect("join repair").expect("repair"));
+
+        // Empty policy does not repair even if table is absent.
+        table_present.store(false, Ordering::Release);
+        let b = Arc::clone(&blocker);
+        assert!(
+            !tokio::task::spawn_blocking(move || b.repair(&PolicySnapshot::default()))
+                .await
+                .expect("join empty repair")
+                .expect("empty repair")
+        );
+
+        // Simulate external `nft delete table inet bastion` while policy is active.
+        let b = Arc::clone(&blocker);
+        let p = policy.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || b.repair(&p))
+                .await
+                .expect("join repair")
+                .expect("repair deleted table")
+        );
+        assert!(table_present.load(Ordering::Acquire));
+        assert!(blocker.status().active);
+        assert_eq!(scripts.lock().expect("lock scripts").len(), 2);
+
+        let b = Arc::clone(&blocker);
+        tokio::task::spawn_blocking(move || b.shutdown()).await.expect("join shutdown").expect("shutdown");
+
+        let b = Arc::clone(&blocker);
+        let p = policy.clone();
+        let err = tokio::task::spawn_blocking(move || b.repair(&p))
+            .await
+            .expect("join repair after shutdown")
+            .expect_err("repair after shutdown must fail");
+        assert!(matches!(err, PlatformError::Unavailable(_)));
     }
 }

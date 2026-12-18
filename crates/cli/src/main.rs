@@ -8,7 +8,8 @@ use bastion_core::schedule::parse_slots;
 use bastion_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
 use bastion_ipc::{
     AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof,
-    DaemonStatus, LockInfo, LockSpec, Request, Response, WebEnforcerKind, WebEnforcerStatus,
+    ClockGuardStatus, DaemonStatus, LockInfo, LockSpec, Request, Response, TamperGuardStatus, WebEnforcerKind,
+    WebEnforcerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -520,6 +521,8 @@ fn print_status(status: &DaemonStatus) {
         println!("  heartbeat: {}", format_browser_heartbeat(hb));
     }
     println!("app:     {}", format_app_enforcer(&status.app_enforcer));
+    println!("clock:   {}", format_clock_guard(&status.clock_guard));
+    println!("tamper:  {}", format_tamper_guard(&status.tamper_guard));
 }
 
 fn format_block_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names: &[String]) -> String {
@@ -548,6 +551,38 @@ fn format_app_enforcer(app: &AppEnforcerStatus) -> String {
         parts.push(format!("blocked_execs={}", app.blocked_exec_count));
     }
     if let Some(detail) = &app.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
+}
+
+fn format_clock_guard(clock: &ClockGuardStatus) -> String {
+    let state = if clock.active { "active" } else { "inactive" };
+    let mut parts = vec![state.to_owned()];
+    if clock.tamper_detected {
+        parts.push("TAMPER DETECTED".to_owned());
+    }
+    if clock.clock_jump_count > 0 {
+        parts.push(format!("jumps={}", clock.clock_jump_count));
+    }
+    if clock.clock_skew_secs != 0 {
+        parts.push(format!("skew={}s", clock.clock_skew_secs));
+    }
+    if let Some(detail) = &clock.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
+}
+
+fn format_tamper_guard(tamper: &TamperGuardStatus) -> String {
+    let state = if tamper.active { "active" } else { "inactive" };
+    let mut parts = vec![
+        state.to_owned(),
+        format!("watched={}", tamper.watched_paths),
+        format!("immutable={}", tamper.immutable_paths),
+        format!("repairs={}", tamper.repair_count),
+    ];
+    if let Some(detail) = &tamper.detail {
         parts.push(detail.clone());
     }
     parts.join(", ")
@@ -791,5 +826,45 @@ mod tests {
             healthy: false,
         };
         assert_eq!(format_browser_heartbeat(&stale), "firefox v0.2.0 (age 20s, stale)");
+    }
+
+    #[test]
+    fn formats_clock_guard_status() {
+        assert_eq!(format_clock_guard(&ClockGuardStatus::default()), "inactive");
+
+        let active_clean = ClockGuardStatus {
+            active: true,
+            clock_jump_count: 0,
+            clock_skew_secs: 0,
+            tamper_detected: false,
+            detail: None,
+        };
+        assert_eq!(format_clock_guard(&active_clean), "active");
+
+        let tampered = ClockGuardStatus {
+            active: true,
+            clock_jump_count: 2,
+            clock_skew_secs: -15,
+            tamper_detected: true,
+            detail: Some("backward jump detected".to_owned()),
+        };
+        assert_eq!(
+            format_clock_guard(&tampered),
+            "active, TAMPER DETECTED, jumps=2, skew=-15s, backward jump detected"
+        );
+    }
+
+    #[test]
+    fn formats_tamper_guard_status() {
+        assert_eq!(format_tamper_guard(&TamperGuardStatus::default()), "inactive, watched=0, immutable=0, repairs=0");
+
+        let active = TamperGuardStatus {
+            active: true,
+            watched_paths: 4,
+            immutable_paths: 3,
+            repair_count: 2,
+            detail: Some("inotify + chattr +i".to_owned()),
+        };
+        assert_eq!(format_tamper_guard(&active), "active, watched=4, immutable=3, repairs=2, inotify + chattr +i");
     }
 }
