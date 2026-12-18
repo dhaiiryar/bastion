@@ -6,13 +6,13 @@ pub mod protocol;
 
 pub use bastion_platform::{
     AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus,
-    ClockGuardStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
+    ClockGuardStatus, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
 };
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use protocol::{
-    ApiError, BlockInfo, ClientHello, ClientProof, DaemonStatus, LockInfo, LockSpec, PROTOCOL_VERSION, Request,
-    Response, ServerHello,
+    ApiError, BlockInfo, ClientHello, ClientProof, DaemonStatus, FrozenStatus, LockInfo, LockSpec, PROTOCOL_VERSION,
+    Request, Response, ServerHello,
 };
 
 #[cfg(test)]
@@ -160,13 +160,29 @@ mod tests {
                 repair_count: 1,
                 detail: Some("tamper guard active".to_owned()),
             },
+            frozen: FrozenStatus {
+                active: true,
+                mode: Some(bastion_core::FrozenMode::Allowlist),
+                started_at: Some(jiff::Timestamp::from_second(100).unwrap()),
+                end: Some(jiff::Timestamp::from_second(200).unwrap()),
+                remaining_secs: 50,
+                allowed_apps: vec!["firefox".parse().unwrap()],
+            },
+            session_locker: SessionLockerStatus {
+                kind: SessionLockerKind::Logind,
+                active: true,
+                mode: Some(bastion_core::FrozenMode::Lock),
+                relock_count: 2,
+                terminated_session_count: 0,
+                detail: Some("session locker active".to_owned()),
+            },
         };
         let status_json = serde_json::to_string(&status).unwrap();
         let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
         assert_eq!(status_round, status);
 
         // Older daemons/payloads without `web_enforcer`, `browser_enforcer`, `app_enforcer`, `clock_guard`,
-        // or `tamper_guard` must deserialize using `Default`.
+        // `tamper_guard`, `frozen`, or `session_locker` must deserialize using `Default`.
         let legacy_json = serde_json::json!({
             "daemon_version": "0.1.0",
             "protocol_version": PROTOCOL_VERSION,
@@ -182,6 +198,8 @@ mod tests {
         assert_eq!(legacy_status.app_enforcer, AppEnforcerStatus::default());
         assert_eq!(legacy_status.clock_guard, ClockGuardStatus::default());
         assert_eq!(legacy_status.tamper_guard, TamperGuardStatus::default());
+        assert_eq!(legacy_status.frozen, FrozenStatus::default());
+        assert_eq!(legacy_status.session_locker, SessionLockerStatus::default());
         assert_eq!(legacy_status.block_count, 1);
     }
 
@@ -297,5 +315,102 @@ mod tests {
         assert_eq!(resp_json["matched_block_names"], serde_json::json!(["Gaming"]));
         let resp_round: Response = serde_json::from_value(resp_json).unwrap();
         assert_eq!(resp_round, resp);
+    }
+
+    #[test]
+    fn frozen_and_check_login_serde_round_trip() {
+        let start_full = Request::StartFrozen {
+            mode: bastion_core::FrozenMode::Allowlist,
+            duration_secs: Some(1800),
+            until: Some(jiff::Timestamp::from_second(2000).unwrap()),
+            allowed_apps: vec!["firefox".parse().unwrap(), "desktop:org.mozilla.firefox".parse().unwrap()],
+        };
+        let start_json = serde_json::to_value(&start_full).unwrap();
+        assert_eq!(start_json["op"], "start_frozen");
+        assert_eq!(start_json["mode"], "allowlist");
+        assert_eq!(start_json["duration_secs"], 1800);
+        let start_round: Request = serde_json::from_value(start_json).unwrap();
+        assert_eq!(start_round, start_full);
+
+        let start_minimal: Request =
+            serde_json::from_value(serde_json::json!({ "op": "start_frozen", "mode": "lock" })).unwrap();
+        assert_eq!(
+            start_minimal,
+            Request::StartFrozen {
+                mode: bastion_core::FrozenMode::Lock,
+                duration_secs: None,
+                until: None,
+                allowed_apps: Vec::new(),
+            }
+        );
+
+        for (req, expected_op) in [(Request::GetFrozen, "get_frozen"), (Request::CancelFrozen, "cancel_frozen")] {
+            let val = serde_json::to_value(&req).unwrap();
+            assert_eq!(val["op"], expected_op);
+            let round: Request = serde_json::from_value(val).unwrap();
+            assert_eq!(round, req);
+        }
+
+        let check_login_full =
+            Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: Some("login".to_owned()) };
+        let check_login_json = serde_json::to_value(&check_login_full).unwrap();
+        assert_eq!(check_login_json["op"], "check_login");
+        assert_eq!(check_login_json["username"], "alice");
+        assert_eq!(check_login_json["uid"], 1000);
+        assert_eq!(check_login_json["service"], "login");
+        let check_login_round: Request = serde_json::from_value(check_login_json).unwrap();
+        assert_eq!(check_login_round, check_login_full);
+
+        let check_login_minimal: Request =
+            serde_json::from_value(serde_json::json!({ "op": "check_login", "username": "bob" })).unwrap();
+        assert_eq!(check_login_minimal, Request::CheckLogin { username: "bob".to_owned(), uid: None, service: None });
+
+        let default_frozen = FrozenStatus::default();
+        let default_frozen_json = serde_json::to_value(&default_frozen).unwrap();
+        assert_eq!(default_frozen_json, serde_json::json!({ "active": false, "remaining_secs": 0 }));
+        let default_frozen_round: FrozenStatus = serde_json::from_value(default_frozen_json).unwrap();
+        assert_eq!(default_frozen_round, default_frozen);
+
+        let frozen_resp = Response::Frozen(FrozenStatus {
+            active: true,
+            mode: Some(bastion_core::FrozenMode::Logout),
+            started_at: Some(jiff::Timestamp::from_second(100).unwrap()),
+            end: Some(jiff::Timestamp::from_second(700).unwrap()),
+            remaining_secs: 600,
+            allowed_apps: Vec::new(),
+        });
+        let frozen_resp_json = serde_json::to_value(&frozen_resp).unwrap();
+        assert_eq!(frozen_resp_json["kind"], "frozen");
+        assert_eq!(frozen_resp_json["active"], true);
+        assert_eq!(frozen_resp_json["mode"], "logout");
+        let frozen_resp_round: Response = serde_json::from_value(frozen_resp_json).unwrap();
+        assert_eq!(frozen_resp_round, frozen_resp);
+
+        let login_allowed = Response::LoginCheck { allowed: true, reason: None, frozen_until: None };
+        let login_allowed_json = serde_json::to_value(&login_allowed).unwrap();
+        assert_eq!(login_allowed_json, serde_json::json!({ "kind": "login_check", "allowed": true }));
+        let login_allowed_round: Response = serde_json::from_value(login_allowed_json).unwrap();
+        assert_eq!(login_allowed_round, login_allowed);
+
+        let login_denied = Response::LoginCheck {
+            allowed: false,
+            reason: Some("frozen lock active".to_owned()),
+            frozen_until: Some(jiff::Timestamp::from_second(700).unwrap()),
+        };
+        let login_denied_json = serde_json::to_value(&login_denied).unwrap();
+        assert_eq!(login_denied_json["kind"], "login_check");
+        assert_eq!(login_denied_json["allowed"], false);
+        assert_eq!(login_denied_json["reason"], "frozen lock active");
+        let login_denied_round: Response = serde_json::from_value(login_denied_json).unwrap();
+        assert_eq!(login_denied_round, login_denied);
+
+        let api_err: ApiError = bastion_core::FrozenError::CannotWeakenAllowlist.into();
+        let err_resp = Response::Error { error: api_err };
+        let err_json = serde_json::to_value(&err_resp).unwrap();
+        assert_eq!(err_json["kind"], "error");
+        assert_eq!(err_json["error"]["kind"], "frozen");
+        assert_eq!(err_json["error"]["source"]["kind"], "cannot_weaken_allowlist");
+        let err_round: Response = serde_json::from_value(err_json).unwrap();
+        assert_eq!(err_round, err_resp);
     }
 }

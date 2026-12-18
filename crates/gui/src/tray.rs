@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use bastion_core::FrozenMode;
 use iced::futures::SinkExt as _;
 use ksni::TrayMethods as _;
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -18,22 +19,23 @@ pub enum TrayVisualState {
     Locked,
 }
 
-/// Summary of daemon connectivity, block counts, and window visibility for the tray.
+/// Summary of daemon connectivity, block counts, frozen state, and window visibility for the tray.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TraySummary {
     pub connected: bool,
     pub active_blocks: usize,
     pub locked_blocks: usize,
     pub total_blocks: usize,
+    pub frozen_mode: Option<FrozenMode>,
     pub window_visible: bool,
 }
 
 impl TraySummary {
-    /// Derives the tray icon visual state from current connectivity and block counts.
+    /// Derives the tray icon visual state from current connectivity, frozen state, and block counts.
     pub fn visual_state(&self) -> TrayVisualState {
         if !self.connected {
             TrayVisualState::Disconnected
-        } else if self.locked_blocks > 0 {
+        } else if self.frozen_mode.is_some() || self.locked_blocks > 0 {
             TrayVisualState::Locked
         } else if self.active_blocks > 0 {
             TrayVisualState::Active
@@ -45,6 +47,9 @@ impl TraySummary {
     fn status_title(&self) -> String {
         if !self.connected {
             return "Bastion — Disconnected".to_owned();
+        }
+        if let Some(mode) = self.frozen_mode {
+            return format!("Bastion — Frozen ({mode})");
         }
         match (self.active_blocks, self.locked_blocks) {
             (0, 0) => "Bastion — Idle".to_owned(),
@@ -280,32 +285,74 @@ mod tests {
 
     #[test]
     fn tray_summary_visual_state_and_title() {
-        let disconnected =
-            TraySummary { connected: false, active_blocks: 2, locked_blocks: 1, total_blocks: 2, window_visible: true };
+        let disconnected = TraySummary {
+            connected: false,
+            active_blocks: 2,
+            locked_blocks: 1,
+            total_blocks: 2,
+            frozen_mode: None,
+            window_visible: true,
+        };
         assert_eq!(disconnected.visual_state(), TrayVisualState::Disconnected);
         assert_eq!(disconnected.status_title(), "Bastion — Disconnected");
 
-        let idle =
-            TraySummary { connected: true, active_blocks: 0, locked_blocks: 0, total_blocks: 2, window_visible: false };
+        let idle = TraySummary {
+            connected: true,
+            active_blocks: 0,
+            locked_blocks: 0,
+            total_blocks: 2,
+            frozen_mode: None,
+            window_visible: false,
+        };
         assert_eq!(idle.visual_state(), TrayVisualState::Idle);
         assert_eq!(idle.status_title(), "Bastion — Idle");
 
-        let active =
-            TraySummary { connected: true, active_blocks: 2, locked_blocks: 0, total_blocks: 3, window_visible: true };
+        let active = TraySummary {
+            connected: true,
+            active_blocks: 2,
+            locked_blocks: 0,
+            total_blocks: 3,
+            frozen_mode: None,
+            window_visible: true,
+        };
         assert_eq!(active.visual_state(), TrayVisualState::Active);
         assert_eq!(active.status_title(), "Bastion — 2 active");
 
-        let locked =
-            TraySummary { connected: true, active_blocks: 2, locked_blocks: 1, total_blocks: 3, window_visible: true };
+        let locked = TraySummary {
+            connected: true,
+            active_blocks: 2,
+            locked_blocks: 1,
+            total_blocks: 3,
+            frozen_mode: None,
+            window_visible: true,
+        };
         assert_eq!(locked.visual_state(), TrayVisualState::Locked);
         assert_eq!(locked.status_title(), "Bastion — 2 active, 1 locked");
+
+        let frozen = TraySummary {
+            connected: true,
+            active_blocks: 0,
+            locked_blocks: 0,
+            total_blocks: 1,
+            frozen_mode: Some(FrozenMode::Logout),
+            window_visible: true,
+        };
+        assert_eq!(frozen.visual_state(), TrayVisualState::Locked);
+        assert_eq!(frozen.status_title(), "Bastion — Frozen (logout)");
     }
 
     #[test]
     fn tray_menu_and_callbacks_emit_expected_events() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tray = BastionTray::new(
-            TraySummary { connected: true, active_blocks: 1, locked_blocks: 0, total_blocks: 1, window_visible: true },
+            TraySummary {
+                connected: true,
+                active_blocks: 1,
+                locked_blocks: 0,
+                total_blocks: 1,
+                frozen_mode: None,
+                window_visible: true,
+            },
             tx,
         );
 

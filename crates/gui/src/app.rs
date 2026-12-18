@@ -6,8 +6,8 @@ use std::str::FromStr as _;
 use std::time::Duration;
 
 use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
-use bastion_core::{AppRule, BlockId, BlockSettings, Mode, Schedule, WebRule};
-use bastion_ipc::{BlockInfo, ClientProof, LockInfo, LockSpec, Request, Response};
+use bastion_core::{AppRule, BlockId, BlockSettings, FrozenMode, Mode, Schedule, WebRule};
+use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
 use iced::{Size, Subscription, Task, Theme, window};
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -30,6 +30,7 @@ pub enum Page {
     Blocks,
     Editor,
     RuleTester,
+    Frozen,
 }
 
 /// Severity of the transient top status banner.
@@ -486,8 +487,129 @@ fn non_empty(value: &str) -> Option<String> {
     if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
 }
 
+/// Form state for configuring and confirming a Frozen Turkey session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrozenFormState {
+    pub mode: FrozenMode,
+    pub duration_input: String,
+    pub allow_app_input: String,
+    pub allow_apps: Vec<AppRule>,
+    pub allow_app_error: Option<String>,
+    pub validation_error: Option<String>,
+    pub confirm_armed: bool,
+    pub submitting: bool,
+}
+
+impl Default for FrozenFormState {
+    fn default() -> Self {
+        Self {
+            mode: FrozenMode::Lock,
+            duration_input: "30m".to_owned(),
+            allow_app_input: String::new(),
+            allow_apps: Vec::new(),
+            allow_app_error: None,
+            validation_error: None,
+            confirm_armed: false,
+            submitting: false,
+        }
+    }
+}
+
+impl FrozenFormState {
+    /// Parses `allow_app_input` and appends it if valid and not already present, disarming confirmation.
+    pub fn add_allow_app(&mut self) -> Result<(), String> {
+        let trimmed = self.allow_app_input.trim();
+        if trimmed.is_empty() {
+            let err = "enter an application rule (e.g. firefox, /usr/bin/firefox, flatpak:...)".to_owned();
+            self.allow_app_error = Some(err.clone());
+            return Err(err);
+        }
+        match AppRule::from_str(trimmed) {
+            Ok(rule) => {
+                if !self.allow_apps.contains(&rule) {
+                    self.allow_apps.push(rule);
+                }
+                self.allow_app_input.clear();
+                self.allow_app_error = None;
+                self.validation_error = None;
+                self.confirm_armed = false;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.allow_app_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Removes the allowed-app rule at `index` if in bounds, disarming confirmation.
+    pub fn remove_allow_app(&mut self, index: usize) {
+        if index < self.allow_apps.len() {
+            self.allow_apps.remove(index);
+            self.validation_error = None;
+            self.confirm_armed = false;
+        }
+    }
+
+    /// Updates the selected [`FrozenMode`], clearing validation error and disarming confirmation.
+    pub fn select_mode(&mut self, mode: FrozenMode) {
+        self.mode = mode;
+        self.validation_error = None;
+        self.confirm_armed = false;
+    }
+
+    /// Updates `duration_input`, clearing validation error and disarming confirmation.
+    pub fn set_duration(&mut self, value: String) {
+        self.duration_input = value;
+        self.validation_error = None;
+        self.confirm_armed = false;
+    }
+
+    /// Sets `duration_input` to a preset string, clearing validation error and disarming confirmation.
+    pub fn set_preset_duration(&mut self, preset: &str) {
+        preset.clone_into(&mut self.duration_input);
+        self.validation_error = None;
+        self.confirm_armed = false;
+    }
+
+    /// Validates the form against an optional currently active [`FrozenStatus`].
+    pub fn build_request_params(
+        &self,
+        active_frozen: Option<&FrozenStatus>,
+    ) -> Result<(FrozenMode, i64, Vec<AppRule>), String> {
+        let secs = parse_duration_secs(&self.duration_input)?;
+        if secs <= 0 {
+            return Err("frozen duration must be positive".to_owned());
+        }
+
+        if let Some(active) = active_frozen.filter(|f| f.active) {
+            if let Some(active_mode) = active.mode
+                && self.mode != active_mode
+            {
+                return Err(format!("cannot change frozen mode from `{active_mode}` to `{}` while active", self.mode));
+            }
+            if secs < active.remaining_secs {
+                return Err(format!(
+                    "cannot shorten active frozen session (remaining: {}s, requested: {secs}s)",
+                    active.remaining_secs
+                ));
+            }
+            if self.mode == FrozenMode::Allowlist
+                && self.allow_apps.iter().any(|rule| !active.allowed_apps.contains(rule))
+            {
+                return Err("cannot weaken active frozen allowlist by adding allowed apps".to_owned());
+            }
+        }
+
+        let allowed_apps = if self.mode == FrozenMode::Allowlist { self.allow_apps.clone() } else { Vec::new() };
+        Ok((self.mode, secs, allowed_apps))
+    }
+}
+
 /// Messages processed by [`BastionApp::update`].
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant, reason = "SnapshotLoaded carries DaemonSnapshot once per refresh")]
 pub enum Message {
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
@@ -565,6 +687,18 @@ pub enum Message {
     TesterAppDesktopChanged(String),
     TesterRunPressed,
     TesterCheckCompleted(Result<CheckResult, String>),
+
+    FrozenModeSelected(FrozenMode),
+    FrozenDurationChanged(String),
+    FrozenPresetSelected(&'static str),
+    FrozenAllowAppInputChanged(String),
+    FrozenAllowAppAdd,
+    FrozenAllowAppRemove(usize),
+    FrozenArmPressed,
+    FrozenCancelConfirmPressed,
+    FrozenStartConfirmed,
+    FrozenCancelSessionPressed,
+    FrozenCompleted(Result<FrozenStatus, String>),
 }
 
 /// Root `iced::daemon` application state for `bastion-gui`.
@@ -585,6 +719,7 @@ pub struct BastionApp {
     pub lock_dialog: Option<LockDialogState>,
     pub proof_dialog: Option<ProofDialogState>,
     pub tester: TesterState,
+    pub frozen_form: FrozenFormState,
     pub banner: Option<Banner>,
 }
 
@@ -607,6 +742,7 @@ impl BastionApp {
             lock_dialog: None,
             proof_dialog: None,
             tester: TesterState::default(),
+            frozen_form: FrozenFormState::default(),
             banner: None,
         };
 
@@ -623,6 +759,10 @@ impl BastionApp {
     /// Window title for `iced::daemon`.
     pub fn title(&self, _window: window::Id) -> String {
         match &self.snapshot {
+            Some(snap) if snap.status.frozen.active => {
+                let mode = snap.status.frozen.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
+                format!("Bastion (Frozen: {mode})")
+            }
             Some(snap) if snap.status.locked_block_count > 0 => {
                 format!(
                     "Bastion ({} active, {} locked)",
@@ -788,6 +928,18 @@ impl BastionApp {
             | Message::TesterRunPressed
             | Message::TesterCheckCompleted(_) => self.handle_tester_message(message),
 
+            Message::FrozenModeSelected(_)
+            | Message::FrozenDurationChanged(_)
+            | Message::FrozenPresetSelected(_)
+            | Message::FrozenAllowAppInputChanged(_)
+            | Message::FrozenAllowAppAdd
+            | Message::FrozenAllowAppRemove(_)
+            | Message::FrozenArmPressed
+            | Message::FrozenCancelConfirmPressed
+            | Message::FrozenStartConfirmed
+            | Message::FrozenCancelSessionPressed
+            | Message::FrozenCompleted(_) => self.handle_frozen_message(message),
+
             _ => Task::none(),
         }
     }
@@ -800,9 +952,21 @@ impl BastionApp {
     /// Applies a fetched snapshot or connection error and trims stale expanded-block state.
     pub fn apply_snapshot(&mut self, result: Result<DaemonSnapshot, String>) {
         self.refreshing = false;
+        let was_frozen_active = self.snapshot.as_ref().is_some_and(|s| s.status.frozen.active);
         match result {
             Ok(snapshot) => {
                 self.expanded_blocks.retain(|id| snapshot.blocks.iter().any(|b| b.id == *id));
+                if !was_frozen_active && snapshot.status.frozen.active {
+                    if let Some(mode) = snapshot.status.frozen.mode {
+                        self.frozen_form.mode = mode;
+                        if mode == FrozenMode::Allowlist {
+                            self.frozen_form.allow_apps.clone_from(&snapshot.status.frozen.allowed_apps);
+                        }
+                    }
+                    self.frozen_form.allow_app_error = None;
+                    self.frozen_form.validation_error = None;
+                    self.frozen_form.confirm_armed = false;
+                }
                 self.snapshot = Some(snapshot);
                 self.connection_error = None;
             }
@@ -854,6 +1018,7 @@ impl BastionApp {
                 active_blocks: snap.status.active_block_count,
                 locked_blocks: snap.status.locked_block_count,
                 total_blocks: snap.status.block_count,
+                frozen_mode: snap.status.frozen.active.then_some(snap.status.frozen.mode).flatten(),
                 window_visible: self.main_window.is_some(),
             },
             None => TraySummary {
@@ -861,6 +1026,7 @@ impl BastionApp {
                 active_blocks: 0,
                 locked_blocks: 0,
                 total_blocks: 0,
+                frozen_mode: None,
                 window_visible: self.main_window.is_some(),
             },
         }
@@ -1529,6 +1695,117 @@ impl BastionApp {
             }
         }
     }
+
+    fn active_frozen_status(&self) -> Option<&FrozenStatus> {
+        self.snapshot.as_ref().map(|s| &s.status.frozen).filter(|f| f.active)
+    }
+
+    fn handle_frozen_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::FrozenModeSelected(mode) => {
+                if let Some(active) = self.active_frozen_status()
+                    && active.mode.is_some_and(|m| m != mode)
+                {
+                    return Task::none();
+                }
+                self.frozen_form.select_mode(mode);
+            }
+            Message::FrozenDurationChanged(value) => self.frozen_form.set_duration(value),
+            Message::FrozenPresetSelected(preset) => self.frozen_form.set_preset_duration(preset),
+            Message::FrozenAllowAppInputChanged(value) => {
+                self.frozen_form.allow_app_input = value;
+                self.frozen_form.allow_app_error = None;
+                self.frozen_form.confirm_armed = false;
+            }
+            Message::FrozenAllowAppAdd => {
+                let _ = self.frozen_form.add_allow_app();
+            }
+            Message::FrozenAllowAppRemove(index) => self.frozen_form.remove_allow_app(index),
+            Message::FrozenArmPressed => {
+                if self.frozen_form.submitting {
+                    return Task::none();
+                }
+                let active = self.active_frozen_status();
+                match self.frozen_form.build_request_params(active) {
+                    Ok(_) => {
+                        self.frozen_form.validation_error = None;
+                        self.frozen_form.confirm_armed = true;
+                    }
+                    Err(err) => {
+                        self.frozen_form.validation_error = Some(err);
+                        self.frozen_form.confirm_armed = false;
+                    }
+                }
+            }
+            Message::FrozenCancelConfirmPressed => {
+                self.frozen_form.confirm_armed = false;
+            }
+            Message::FrozenStartConfirmed => return self.submit_frozen_start(),
+            Message::FrozenCancelSessionPressed => return self.submit_frozen_cancel(),
+            Message::FrozenCompleted(result) => {
+                self.frozen_form.submitting = false;
+                self.frozen_form.confirm_armed = false;
+                match result {
+                    Ok(status) => {
+                        self.frozen_form.validation_error = None;
+                        if status.active {
+                            let mode_str = status.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
+                            self.banner = Some(Banner::success(format!(
+                                "Frozen Turkey ({mode_str}) active for {}s.",
+                                status.remaining_secs
+                            )));
+                        } else {
+                            self.banner = Some(Banner::success("Cleared Frozen Turkey session."));
+                        }
+                        if let Some(snap) = &mut self.snapshot {
+                            snap.status.frozen = status;
+                        }
+                        self.refreshing = true;
+                        return self.fetch_snapshot_task();
+                    }
+                    Err(err) => {
+                        self.frozen_form.validation_error = Some(err.clone());
+                        self.banner = Some(Banner::error(err));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn submit_frozen_start(&mut self) -> Task<Message> {
+        if self.frozen_form.submitting {
+            return Task::none();
+        }
+        let active = self.active_frozen_status();
+        let (mode, duration_secs, allowed_apps) = match self.frozen_form.build_request_params(active) {
+            Ok(params) => params,
+            Err(err) => {
+                self.frozen_form.validation_error = Some(err);
+                self.frozen_form.confirm_armed = false;
+                return Task::none();
+            }
+        };
+        self.frozen_form.submitting = true;
+        self.frozen_form.validation_error = None;
+        let socket = self.socket_path.clone();
+        Task::perform(
+            async move { ipc_client::start_frozen(&socket, mode, duration_secs, allowed_apps).await },
+            Message::FrozenCompleted,
+        )
+    }
+
+    fn submit_frozen_cancel(&mut self) -> Task<Message> {
+        if self.frozen_form.submitting {
+            return Task::none();
+        }
+        self.frozen_form.submitting = true;
+        self.frozen_form.validation_error = None;
+        self.frozen_form.confirm_armed = false;
+        let socket = self.socket_path.clone();
+        Task::perform(async move { ipc_client::cancel_frozen(&socket).await }, Message::FrozenCompleted)
+    }
 }
 
 fn main_window_settings() -> window::Settings {
@@ -1544,8 +1821,8 @@ fn main_window_settings() -> window::Settings {
 mod tests {
     use bastion_core::schedule::{TimeSlot, Weekday};
     use bastion_ipc::{
-        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION, TamperGuardStatus,
-        WebEnforcerStatus,
+        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus,
     };
 
     use super::*;
@@ -1567,6 +1844,7 @@ mod tests {
             lock_dialog: None,
             proof_dialog: None,
             tester: TesterState::default(),
+            frozen_form: FrozenFormState::default(),
             banner: None,
         }
     }
@@ -1585,6 +1863,8 @@ mod tests {
             app_enforcer: AppEnforcerStatus::default(),
             clock_guard: ClockGuardStatus::default(),
             tamper_guard: TamperGuardStatus::default(),
+            frozen: FrozenStatus::default(),
+            session_locker: SessionLockerStatus::default(),
         }
     }
 
@@ -1903,7 +2183,14 @@ mod tests {
 
         assert_eq!(
             app.tray_summary(),
-            TraySummary { connected: false, active_blocks: 0, locked_blocks: 0, total_blocks: 0, window_visible: true }
+            TraySummary {
+                connected: false,
+                active_blocks: 0,
+                locked_blocks: 0,
+                total_blocks: 0,
+                frozen_mode: None,
+                window_visible: true,
+            }
         );
 
         let block = sample_block(kept_id, "Social", LockInfo::Password, true, true);
@@ -1917,7 +2204,14 @@ mod tests {
         assert!(!app.expanded_blocks.contains(&stale_id));
         assert_eq!(
             app.tray_summary(),
-            TraySummary { connected: true, active_blocks: 2, locked_blocks: 1, total_blocks: 3, window_visible: true }
+            TraySummary {
+                connected: true,
+                active_blocks: 2,
+                locked_blocks: 1,
+                total_blocks: 3,
+                frozen_mode: None,
+                window_visible: true,
+            }
         );
 
         app.apply_snapshot(Err("socket gone".to_owned()));
@@ -2077,5 +2371,145 @@ mod tests {
         let banner = minimized_app.banner.as_ref().expect("fallback banner");
         assert_eq!(banner.kind, BannerKind::Error);
         assert!(banner.message.contains("dbus offline"));
+    }
+
+    #[test]
+    fn frozen_form_state_mode_apps_validation_and_confirmation_flow() {
+        let mut form = FrozenFormState::default();
+        assert_eq!(form.mode, FrozenMode::Lock);
+        assert_eq!(form.duration_input, "30m");
+        assert!(!form.confirm_armed);
+
+        // Add invalid / empty allow-app sets allow_app_error and leaves allow_apps empty.
+        form.allow_app_input = "   ".to_owned();
+        assert!(form.add_allow_app().is_err());
+        assert!(form.allow_app_error.is_some());
+        assert_eq!(form.allow_apps, []);
+
+        form.allow_app_input = "flatpak:bad".to_owned();
+        assert!(form.add_allow_app().is_err());
+        assert!(form.allow_app_error.is_some());
+        assert_eq!(form.allow_apps, []);
+
+        // Valid app rules append, dedup, clear input/error, and disarm confirmation.
+        form.confirm_armed = true;
+        form.allow_app_input = " firefox ".to_owned();
+        assert!(form.add_allow_app().is_ok());
+        assert_eq!(form.allow_app_input, "");
+        assert_eq!(form.allow_app_error, None);
+        assert!(!form.confirm_armed);
+        assert_eq!(form.allow_apps, vec![AppRule::from_str("firefox").unwrap()]);
+
+        form.allow_app_input = "firefox".to_owned();
+        assert!(form.add_allow_app().is_ok());
+        assert_eq!(form.allow_apps.len(), 1);
+
+        // Mode selection disarms confirmation and clears validation errors.
+        form.confirm_armed = true;
+        form.validation_error = Some("stale".to_owned());
+        form.select_mode(FrozenMode::Allowlist);
+        assert_eq!(form.mode, FrozenMode::Allowlist);
+        assert!(!form.confirm_armed);
+        assert_eq!(form.validation_error, None);
+
+        // Remove out-of-bounds is a no-op; valid index removes and disarms.
+        form.confirm_armed = true;
+        form.remove_allow_app(5);
+        assert!(form.confirm_armed);
+        assert_eq!(form.allow_apps.len(), 1);
+        form.remove_allow_app(0);
+        assert!(!form.confirm_armed);
+        assert_eq!(form.allow_apps, []);
+
+        // Duration validation: empty, invalid, zero/negative rejected; presets and valid strings succeed.
+        form.set_duration("0s".to_owned());
+        assert!(form.build_request_params(None).is_err());
+        form.set_duration("not-a-dur".to_owned());
+        assert!(form.build_request_params(None).is_err());
+        form.confirm_armed = true;
+        form.set_preset_duration("1h");
+        assert!(!form.confirm_armed);
+        assert_eq!(form.duration_input, "1h");
+        assert_eq!(form.build_request_params(None).unwrap(), (FrozenMode::Allowlist, 3600, vec![]));
+
+        // Non-allowlist modes ignore leftover allow_apps so daemon won't reject with AllowedAppsOnlyForAllowlist.
+        form.allow_app_input = "alacritty".to_owned();
+        form.add_allow_app().unwrap();
+        form.select_mode(FrozenMode::Logout);
+        assert_eq!(form.build_request_params(None).unwrap(), (FrozenMode::Logout, 3600, vec![]));
+    }
+
+    #[test]
+    fn frozen_app_flow_arm_disarm_active_constraints_and_double_submit_guard() {
+        let mut app = test_app();
+
+        // Arming with invalid duration sets validation_error and keeps confirm_armed false.
+        let _ = app.update(Message::FrozenDurationChanged("0m".to_owned()));
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(!app.frozen_form.confirm_armed);
+        assert!(app.frozen_form.validation_error.is_some());
+
+        // Arming with valid duration clears validation_error and arms confirmation.
+        let _ = app.update(Message::FrozenPresetSelected("1h"));
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(app.frozen_form.confirm_armed);
+        assert_eq!(app.frozen_form.validation_error, None);
+
+        // Editing duration or cancelling confirmation disarms.
+        let _ = app.update(Message::FrozenCancelConfirmPressed);
+        assert!(!app.frozen_form.confirm_armed);
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(app.frozen_form.confirm_armed);
+        let _ = app.update(Message::FrozenDurationChanged("45m".to_owned()));
+        assert!(!app.frozen_form.confirm_armed);
+
+        // Snapshot with active Allowlist session syncs form mode and allowed apps and updates tray summary.
+        let firefox: AppRule = "firefox".parse().unwrap();
+        let alacritty: AppRule = "alacritty".parse().unwrap();
+        let mut active_status = sample_status(0, 0, 0);
+        active_status.frozen = FrozenStatus {
+            active: true,
+            mode: Some(FrozenMode::Allowlist),
+            started_at: Some(Timestamp::from_second(100).unwrap()),
+            end: Some(Timestamp::from_second(3700).unwrap()),
+            remaining_secs: 3600,
+            allowed_apps: vec![firefox.clone(), alacritty.clone()],
+        };
+        app.apply_snapshot(Ok(DaemonSnapshot { status: active_status, blocks: vec![] }));
+        assert_eq!(app.frozen_form.mode, FrozenMode::Allowlist);
+        assert_eq!(app.frozen_form.allow_apps, vec![firefox.clone(), alacritty]);
+        assert_eq!(app.tray_summary().frozen_mode, Some(FrozenMode::Allowlist));
+
+        // While active, mode selection away from active mode is ignored.
+        let _ = app.update(Message::FrozenModeSelected(FrozenMode::Lock));
+        assert_eq!(app.frozen_form.mode, FrozenMode::Allowlist);
+
+        // Shortening duration while active fails validation on arm.
+        let _ = app.update(Message::FrozenPresetSelected("30m"));
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(!app.frozen_form.confirm_armed);
+        assert!(app.frozen_form.validation_error.as_deref().unwrap().contains("cannot shorten"));
+
+        // Tightening allowlist (removing alacritty) + extending (2h) succeeds validation on arm.
+        let _ = app.update(Message::FrozenAllowAppRemove(1));
+        let _ = app.update(Message::FrozenPresetSelected("2h"));
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(app.frozen_form.confirm_armed);
+        assert_eq!(app.frozen_form.validation_error, None);
+
+        // Adding a new app rule not in active allowlist fails validation on arm.
+        let _ = app.update(Message::FrozenAllowAppInputChanged("steam".to_owned()));
+        let _ = app.update(Message::FrozenAllowAppAdd);
+        let _ = app.update(Message::FrozenArmPressed);
+        assert!(!app.frozen_form.confirm_armed);
+        assert!(app.frozen_form.validation_error.as_deref().unwrap().contains("cannot weaken"));
+
+        // In-flight guard prevents double submit.
+        app.frozen_form.submitting = true;
+        app.frozen_form.validation_error = Some("sentinel".to_owned());
+        let _ = app.submit_frozen_start();
+        assert_eq!(app.frozen_form.validation_error.as_deref(), Some("sentinel"));
+        let _ = app.submit_frozen_cancel();
+        assert_eq!(app.frozen_form.validation_error.as_deref(), Some("sentinel"));
     }
 }

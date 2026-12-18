@@ -3,10 +3,12 @@
 mod blocks;
 mod dashboard;
 mod editor;
+mod frozen;
 mod modals;
 mod tester;
 
-use bastion_ipc::{BlockInfo, LockInfo};
+use bastion_core::FrozenMode;
+use bastion_ipc::{BlockInfo, LockInfo, SessionLockerKind};
 use iced::widget::{button, column, container, opaque, row, rule, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -27,6 +29,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         Page::Blocks => blocks::view(app),
         Page::Editor => editor::view(app),
         Page::RuleTester => tester::view(app),
+        Page::Frozen => frozen::view(app),
     };
     body = body.push(page_content);
 
@@ -76,6 +79,7 @@ fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
     let nav_dashboard = nav_button("Dashboard", app.page == Page::Dashboard, Message::Navigate(Page::Dashboard));
     let nav_blocks =
         nav_button("Blocks", matches!(app.page, Page::Blocks | Page::Editor), Message::Navigate(Page::Blocks));
+    let nav_frozen = nav_button("Frozen Turkey", app.page == Page::Frozen, Message::Navigate(Page::Frozen));
     let nav_tester = nav_button("Rule Tester", app.page == Page::RuleTester, Message::Navigate(Page::RuleTester));
 
     let new_block_btn = button(text("+ New Block").size(14))
@@ -104,7 +108,7 @@ fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
         brand,
         status_pill,
         rule::horizontal(1),
-        column![nav_dashboard, nav_blocks, nav_tester].spacing(6),
+        column![nav_dashboard, nav_blocks, nav_frozen, nav_tester].spacing(6),
         new_block_btn,
         space::vertical(),
         rule::horizontal(1),
@@ -232,5 +236,40 @@ pub(super) fn block_state_badge(block: &BlockInfo) -> (&'static str, Color) {
         ("Scheduled", theme::AMBER_SCHEDULED)
     } else {
         ("Disabled", theme::SLATE_DISABLED)
+    }
+}
+
+/// Formats a remaining duration in seconds cleanly for status views.
+pub(super) fn format_remaining_secs(secs: i64) -> String {
+    let total = secs.max(0);
+    let days = total / 86_400;
+    let hours = (total % 86_400) / 3600;
+    let mins = (total % 3600) / 60;
+    let rem = total % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}h {mins:02}m {rem:02}s ({total}s)")
+    } else if hours > 0 {
+        format!("{hours}h {mins:02}m {rem:02}s ({total}s)")
+    } else if mins > 0 {
+        format!("{mins}m {rem:02}s ({total}s)")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+/// Human-readable label for a [`FrozenMode`].
+pub(super) const fn format_frozen_mode(mode: FrozenMode) -> &'static str {
+    match mode {
+        FrozenMode::Lock => "Lock",
+        FrozenMode::Logout => "Logout",
+        FrozenMode::Allowlist => "Allowlist",
+    }
+}
+
+/// Human-readable label for a [`SessionLockerKind`].
+pub(super) const fn format_session_locker_kind(kind: SessionLockerKind) -> &'static str {
+    match kind {
+        SessionLockerKind::None => "none",
+        SessionLockerKind::Logind => "logind",
     }
 }

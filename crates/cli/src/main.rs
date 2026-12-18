@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use bastion_core::schedule::parse_slots;
-use bastion_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
+use bastion_core::{AppRule, BlockSettings, FrozenMode, Mode, Schedule, WebRule};
 use bastion_ipc::{
     AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof,
-    ClockGuardStatus, DaemonStatus, LockInfo, LockSpec, Request, Response, TamperGuardStatus, WebEnforcerKind,
-    WebEnforcerStatus,
+    ClockGuardStatus, DaemonStatus, FrozenStatus, LockInfo, LockSpec, Request, Response, SessionLockerKind,
+    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -73,6 +73,62 @@ enum Command {
         /// Freedesktop `.desktop` ID (e.g. steam.desktop).
         #[arg(long)]
         desktop: Option<String>,
+    },
+    /// Manage Frozen Turkey mode (temporary lockdown, logout, or app allowlist).
+    Freeze {
+        #[command(subcommand)]
+        action: FreezeAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FrozenModeArg {
+    Lock,
+    Logout,
+    Allowlist,
+}
+
+impl From<FrozenModeArg> for FrozenMode {
+    fn from(arg: FrozenModeArg) -> Self {
+        match arg {
+            FrozenModeArg::Lock => Self::Lock,
+            FrozenModeArg::Logout => Self::Logout,
+            FrozenModeArg::Allowlist => Self::Allowlist,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum FreezeAction {
+    /// Show current Frozen Turkey session status.
+    Status,
+    /// Start or extend a non-cancellable Frozen Turkey session.
+    Start {
+        /// Enforcement mode (`lock`, `logout`, or `allowlist`).
+        #[arg(long, value_enum)]
+        mode: FrozenModeArg,
+        /// Session duration (e.g. 30m, 2h, 1h30m, 3600).
+        #[arg(long, conflicts_with = "until")]
+        duration: Option<String>,
+        /// End timestamp as RFC 3339 UTC (e.g. 2027-01-01T00:00:00Z).
+        #[arg(long, conflicts_with = "duration")]
+        until: Option<String>,
+        /// Allowed application rule (repeatable, only valid in `allowlist` mode).
+        #[arg(long = "allow-app")]
+        allow_apps: Vec<String>,
+    },
+    /// Clear an expired Frozen Turkey session record (fails while active).
+    Cancel,
+    /// Query whether PAM login is allowed for a user right now.
+    CheckLogin {
+        /// Target username.
+        username: String,
+        /// Optional numeric UID.
+        #[arg(long)]
+        uid: Option<u32>,
+        /// Optional PAM service name (e.g. login, sshd, gdm).
+        #[arg(long)]
+        service: Option<String>,
     },
 }
 
@@ -243,6 +299,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let req = build_check_app_request(target, exe, name, sha256, flatpak, snap, appimage, desktop)?;
             client.call(&req).await?
         }
+        Command::Freeze { action } => dispatch_freeze(&mut client, action).await?,
     };
 
     print_response(&response, cli.json);
@@ -284,6 +341,35 @@ fn build_check_app_request(
     }
 
     Ok(Request::CheckApp { exe, name, sha256, flatpak_id, snap_name, appimage, desktop_id })
+}
+
+async fn dispatch_freeze(client: &mut Client, action: FreezeAction) -> Result<Response> {
+    let req = build_freeze_request(action)?;
+    Ok(client.call(&req).await?)
+}
+
+fn build_freeze_request(action: FreezeAction) -> Result<Request> {
+    match action {
+        FreezeAction::Status => Ok(Request::GetFrozen),
+        FreezeAction::Start { mode, duration, until, allow_apps } => {
+            let (duration_secs, until_ts) = match (duration, until) {
+                (Some(d), None) => (Some(parse_duration_secs(&d)?), None),
+                (None, Some(ts)) => {
+                    let parsed: Timestamp = ts.parse().with_context(|| format!("invalid RFC 3339 timestamp `{ts}`"))?;
+                    (None, Some(parsed))
+                }
+                (None, None) => bail!("supply either `--duration` or `--until`"),
+                (Some(_), Some(_)) => bail!("supply either `--duration` or `--until`, not both"),
+            };
+            let allowed_apps: Vec<AppRule> = allow_apps
+                .iter()
+                .map(|r| r.parse().with_context(|| format!("invalid app rule `{r}`")))
+                .collect::<Result<_>>()?;
+            Ok(Request::StartFrozen { mode: mode.into(), duration_secs, until: until_ts, allowed_apps })
+        }
+        FreezeAction::Cancel => Ok(Request::CancelFrozen),
+        FreezeAction::CheckLogin { username, uid, service } => Ok(Request::CheckLogin { username, uid, service }),
+    }
 }
 
 async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Response> {
@@ -503,6 +589,10 @@ fn print_response(response: &Response, json: bool) {
                 "heartbeat ack at {server_time} (active_web_blocks={active_web_blocks}, next={next_heartbeat_secs}s)"
             );
         }
+        Response::Frozen(frozen) => println!("{}", format_frozen_status(frozen)),
+        Response::LoginCheck { allowed, reason, frozen_until } => {
+            println!("{}", format_login_check(*allowed, reason.as_deref(), *frozen_until));
+        }
         Response::Error { error } => eprintln!("error: {error}"),
     }
 }
@@ -523,6 +613,77 @@ fn print_status(status: &DaemonStatus) {
     println!("app:     {}", format_app_enforcer(&status.app_enforcer));
     println!("clock:   {}", format_clock_guard(&status.clock_guard));
     println!("tamper:  {}", format_tamper_guard(&status.tamper_guard));
+    println!("frozen:  {}", format_frozen_summary(&status.frozen));
+    println!("session: {}", format_session_locker(&status.session_locker));
+}
+
+fn format_frozen_summary(frozen: &FrozenStatus) -> String {
+    if !frozen.active {
+        return "inactive".to_owned();
+    }
+    let mode = frozen.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
+    let mut parts = vec![format!("active (mode={mode})"), format!("remaining={}s", frozen.remaining_secs)];
+    if let Some(end) = frozen.end {
+        parts.push(format!("until={end}"));
+    }
+    if !frozen.allowed_apps.is_empty() {
+        parts.push(format!("allowed_apps={}", frozen.allowed_apps.len()));
+    }
+    parts.join(", ")
+}
+
+fn format_session_locker(locker: &SessionLockerStatus) -> String {
+    let kind = match locker.kind {
+        SessionLockerKind::None => "none",
+        SessionLockerKind::Logind => "logind",
+    };
+    let state = if locker.active { "active" } else { "inactive" };
+    let mut parts = vec![format!("{kind} ({state})")];
+    if let Some(mode) = locker.mode {
+        parts.push(format!("mode={mode}"));
+    }
+    parts.push(format!("relocks={}", locker.relock_count));
+    parts.push(format!("terminated={}", locker.terminated_session_count));
+    if let Some(detail) = &locker.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
+}
+
+fn format_frozen_status(frozen: &FrozenStatus) -> String {
+    if !frozen.active {
+        return "frozen: inactive".to_owned();
+    }
+    let mode = frozen.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
+    let mut lines = vec!["frozen:       active".to_owned(), format!("mode:         {mode}")];
+    if let Some(started_at) = frozen.started_at {
+        lines.push(format!("started_at:   {started_at}"));
+    }
+    if let Some(end) = frozen.end {
+        lines.push(format!("end:          {end}"));
+    }
+    lines.push(format!("remaining:    {}s", frozen.remaining_secs));
+    if frozen.mode == Some(FrozenMode::Allowlist) || !frozen.allowed_apps.is_empty() {
+        let apps = if frozen.allowed_apps.is_empty() {
+            "(none)".to_owned()
+        } else {
+            frozen.allowed_apps.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        };
+        lines.push(format!("allowed_apps: {apps}"));
+    }
+    lines.join("\n")
+}
+
+fn format_login_check(allowed: bool, reason: Option<&str>, frozen_until: Option<Timestamp>) -> String {
+    let base = if allowed { "login: allowed" } else { "login: denied" };
+    let mut details = Vec::new();
+    if let Some(reason) = reason {
+        details.push(format!("reason={reason}"));
+    }
+    if let Some(until) = frozen_until {
+        details.push(format!("frozen_until={until}"));
+    }
+    if details.is_empty() { base.to_owned() } else { format!("{base} ({})", details.join(", ")) }
 }
 
 fn format_block_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names: &[String]) -> String {
@@ -866,5 +1027,131 @@ mod tests {
             detail: Some("inotify + chattr +i".to_owned()),
         };
         assert_eq!(format_tamper_guard(&active), "active, watched=4, immutable=3, repairs=2, inotify + chattr +i");
+    }
+
+    #[test]
+    fn parses_freeze_subcommands_and_builds_requests() {
+        let status_cli = Cli::try_parse_from(["bastionctl", "freeze", "status"]).unwrap();
+        let Command::Freeze { action } = status_cli.command else { panic!("expected freeze command") };
+        assert_eq!(build_freeze_request(action).unwrap(), Request::GetFrozen);
+
+        let start_dur_cli =
+            Cli::try_parse_from(["bastionctl", "freeze", "start", "--mode", "lock", "--duration", "30m"]).unwrap();
+        let Command::Freeze { action } = start_dur_cli.command else { panic!("expected freeze command") };
+        assert_eq!(
+            build_freeze_request(action).unwrap(),
+            Request::StartFrozen {
+                mode: FrozenMode::Lock,
+                duration_secs: Some(1800),
+                until: None,
+                allowed_apps: vec![],
+            }
+        );
+
+        let start_until_cli = Cli::try_parse_from([
+            "bastionctl",
+            "freeze",
+            "start",
+            "--mode",
+            "allowlist",
+            "--until",
+            "2027-01-01T00:00:00Z",
+            "--allow-app",
+            "firefox",
+            "--allow-app",
+            "desktop:org.mozilla.firefox",
+        ])
+        .unwrap();
+        let Command::Freeze { action } = start_until_cli.command else { panic!("expected freeze command") };
+        assert_eq!(
+            build_freeze_request(action).unwrap(),
+            Request::StartFrozen {
+                mode: FrozenMode::Allowlist,
+                duration_secs: None,
+                until: Some("2027-01-01T00:00:00Z".parse().unwrap()),
+                allowed_apps: vec!["firefox".parse().unwrap(), "desktop:org.mozilla.firefox".parse().unwrap()],
+            }
+        );
+
+        // Missing both --duration and --until is rejected cleanly.
+        let missing_cli = Cli::try_parse_from(["bastionctl", "freeze", "start", "--mode", "logout"]).unwrap();
+        let Command::Freeze { action } = missing_cli.command else { panic!("expected freeze command") };
+        let err = build_freeze_request(action).unwrap_err();
+        assert!(err.to_string().contains("--duration") && err.to_string().contains("--until"));
+
+        // Supplying both --duration and --until is rejected by clap conflict rules.
+        assert!(
+            Cli::try_parse_from([
+                "bastionctl",
+                "freeze",
+                "start",
+                "--mode",
+                "lock",
+                "--duration",
+                "10m",
+                "--until",
+                "2027-01-01T00:00:00Z",
+            ])
+            .is_err()
+        );
+
+        let cancel_cli = Cli::try_parse_from(["bastionctl", "freeze", "cancel"]).unwrap();
+        let Command::Freeze { action } = cancel_cli.command else { panic!("expected freeze command") };
+        assert_eq!(build_freeze_request(action).unwrap(), Request::CancelFrozen);
+
+        let check_login_cli =
+            Cli::try_parse_from(["bastionctl", "freeze", "check-login", "alice", "--uid", "1000", "--service", "sshd"])
+                .unwrap();
+        let Command::Freeze { action } = check_login_cli.command else { panic!("expected freeze command") };
+        assert_eq!(
+            build_freeze_request(action).unwrap(),
+            Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: Some("sshd".to_owned()) }
+        );
+    }
+
+    #[test]
+    fn formats_frozen_session_locker_and_login_check() {
+        assert_eq!(format_frozen_summary(&FrozenStatus::default()), "inactive");
+        assert_eq!(format_frozen_status(&FrozenStatus::default()), "frozen: inactive");
+
+        let active_frozen = FrozenStatus {
+            active: true,
+            mode: Some(FrozenMode::Allowlist),
+            started_at: Some(Timestamp::from_second(100).unwrap()),
+            end: Some(Timestamp::from_second(700).unwrap()),
+            remaining_secs: 600,
+            allowed_apps: vec!["firefox".parse().unwrap(), "alacritty".parse().unwrap()],
+        };
+        assert_eq!(
+            format_frozen_summary(&active_frozen),
+            "active (mode=allowlist), remaining=600s, until=1970-01-01T00:11:40Z, allowed_apps=2"
+        );
+        let detail = format_frozen_status(&active_frozen);
+        assert!(detail.contains("frozen:       active"));
+        assert!(detail.contains("mode:         allowlist"));
+        assert!(detail.contains("started_at:   1970-01-01T00:01:40Z"));
+        assert!(detail.contains("end:          1970-01-01T00:11:40Z"));
+        assert!(detail.contains("remaining:    600s"));
+        assert!(detail.contains("allowed_apps: firefox, alacritty"));
+
+        assert_eq!(format_session_locker(&SessionLockerStatus::default()), "none (inactive), relocks=0, terminated=0");
+        let active_locker = SessionLockerStatus {
+            kind: SessionLockerKind::Logind,
+            active: true,
+            mode: Some(FrozenMode::Logout),
+            relock_count: 3,
+            terminated_session_count: 1,
+            detail: Some("logind dbus active".to_owned()),
+        };
+        assert_eq!(
+            format_session_locker(&active_locker),
+            "logind (active), mode=logout, relocks=3, terminated=1, logind dbus active"
+        );
+
+        assert_eq!(format_login_check(true, None, None), "login: allowed");
+        assert_eq!(
+            format_login_check(false, Some("frozen logout active"), Some(Timestamp::from_second(700).unwrap())),
+            "login: denied (reason=frozen logout active, frozen_until=1970-01-01T00:11:40Z)"
+        );
     }
 }

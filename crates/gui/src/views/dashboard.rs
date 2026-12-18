@@ -1,14 +1,17 @@
 //! Daemon status dashboard view (`bastionctl status` parity).
 
 use bastion_ipc::{
-    AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, TamperGuardStatus,
-    WebEnforcerKind, WebEnforcerStatus,
+    AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus,
+    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
 };
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 
-use super::{kv_row, page_header, pill_badge, view_disconnected_card};
-use crate::app::{BastionApp, Message};
+use super::{
+    format_frozen_mode, format_remaining_secs, format_session_locker_kind, kv_row, page_header, pill_badge,
+    view_disconnected_card,
+};
+use crate::app::{BastionApp, Message, Page};
 use crate::theme;
 
 /// Renders the Dashboard page.
@@ -97,6 +100,7 @@ fn metric_card(label: &str, count: usize, accent: Color) -> Element<'_, Message>
 fn view_subsystems(status: &DaemonStatus) -> Element<'_, Message> {
     column![
         text("Subsystems").size(18).color(theme::TEXT_PRIMARY),
+        view_frozen_and_session_locker(&status.frozen, &status.session_locker),
         view_web_enforcer(&status.web_enforcer),
         view_browser_enforcer(&status.browser_enforcer),
         view_app_enforcer(&status.app_enforcer),
@@ -106,6 +110,49 @@ fn view_subsystems(status: &DaemonStatus) -> Element<'_, Message> {
     .spacing(12)
     .width(Length::Fill)
     .into()
+}
+
+fn view_frozen_and_session_locker<'a>(
+    frozen: &'a FrozenStatus,
+    locker: &'a SessionLockerStatus,
+) -> Element<'a, Message> {
+    let frozen_badge = if frozen.active {
+        pill_badge("Active", theme::RED_LOCKED)
+    } else {
+        pill_badge("Inactive", theme::SLATE_DISABLED)
+    };
+    let mode_text = frozen.mode.map_or_else(|| "—".to_owned(), |m| format_frozen_mode(m).to_owned());
+    let remaining_text = if frozen.active { format_remaining_secs(frozen.remaining_secs) } else { "—".to_owned() };
+
+    let locker_kind = format_session_locker_kind(locker.kind);
+    let locker_state = if locker.active { "active" } else { "inactive" };
+
+    let mut body = column![
+        row![
+            text("Frozen Turkey & Session Locker").size(16).color(theme::TEXT_PRIMARY),
+            space::horizontal(),
+            frozen_badge,
+            button(text("Manage Frozen Turkey").size(12))
+                .padding([5, 12])
+                .style(theme::secondary_button_style)
+                .on_press(Message::Navigate(Page::Frozen)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        kv_row("Frozen State", if frozen.active { "Active" } else { "Inactive" }),
+        kv_row("Frozen Mode", mode_text),
+        kv_row("Remaining", remaining_text),
+        kv_row("Session Locker", format!("{locker_kind} ({locker_state})")),
+        kv_row("Relocks", locker.relock_count.to_string()),
+        kv_row("Terminated Sessions", locker.terminated_session_count.to_string()),
+    ]
+    .spacing(8);
+
+    if let Some(detail) = &locker.detail {
+        body = body.push(kv_row("Locker Detail", detail.as_str()));
+    }
+
+    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
 }
 
 fn view_web_enforcer(web: &WebEnforcerStatus) -> Element<'_, Message> {

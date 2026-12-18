@@ -2,9 +2,11 @@
 
 use std::path::Path;
 
+use jiff::Timestamp;
 use jiff::civil::DateTime;
 
 use crate::block::{Block, BlockId, Mode};
+use crate::frozen::{FrozenMode, FrozenSession};
 use crate::rules::{AppIdentity, AppRule, HostPattern, WebRule};
 
 /// The union of all blocks active at one moment.
@@ -78,15 +80,29 @@ impl<'a> EffectivePolicy<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicySnapshot {
     active: Vec<Block>,
+    frozen_allowlist: Option<Vec<AppRule>>,
 }
 
 impl PolicySnapshot {
     /// Selects the blocks that are enabled and inside their schedule at local time `at`,
     /// sorted deterministically by block ID.
     pub fn from_blocks(blocks: &[Block], at: DateTime) -> Self {
+        Self::from_blocks_and_frozen(blocks, at, None, Timestamp::UNIX_EPOCH)
+    }
+
+    /// Selects active blocks at local time `at` and applies any active frozen app allowlist at `now`.
+    pub fn from_blocks_and_frozen(
+        blocks: &[Block],
+        at: DateTime,
+        frozen: Option<&FrozenSession>,
+        now: Timestamp,
+    ) -> Self {
         let mut active: Vec<Block> = blocks.iter().filter(|b| b.is_active(at)).cloned().collect();
         active.sort_by_key(|b| b.id);
-        Self { active }
+        let frozen_allowlist = frozen
+            .filter(|session| session.is_active(now) && session.mode == FrozenMode::Allowlist)
+            .map(|session| session.allowed_apps.clone());
+        Self { active, frozen_allowlist }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -125,12 +141,35 @@ impl PolicySnapshot {
         self.active.iter().any(|block| block.settings.mode == Mode::Allowlist || !block.settings.web_rules.is_empty())
     }
 
+    /// Returns the active frozen app allowlist, if frozen allowlist mode is currently active.
+    pub fn frozen_allowlist(&self) -> Option<&[AppRule]> {
+        self.frozen_allowlist.as_deref()
+    }
+
+    /// Whether a frozen app allowlist is currently active.
+    pub fn has_frozen_allowlist(&self) -> bool {
+        self.frozen_allowlist.is_some()
+    }
+
+    /// Sorted, deduplicated `.desktop` application IDs permitted by the active frozen allowlist.
+    pub fn frozen_allowlist_desktop_app_ids(&self) -> Vec<String> {
+        match &self.frozen_allowlist {
+            Some(rules) => desktop_app_ids_in(rules.iter()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Whether `id` is blocked by the active frozen allowlist (active allowlist and no rule matches `id`).
+    pub fn is_blocked_by_frozen_allowlist(&self, id: &AppIdentity<'_>) -> bool {
+        self.frozen_allowlist.as_ref().is_some_and(|allowed| !allowed.iter().any(|r| r.matches_identity(id)))
+    }
+
     pub fn is_app_blocked(&self, exe: Option<&Path>, name: &str) -> bool {
         self.is_app_identity_blocked(&AppIdentity { exe, comm: name, ..AppIdentity::default() })
     }
 
     pub fn is_app_identity_blocked(&self, id: &AppIdentity<'_>) -> bool {
-        self.active.iter().any(|b| b.settings.blocks_app_identity(id))
+        self.active.iter().any(|b| b.settings.blocks_app_identity(id)) || self.is_blocked_by_frozen_allowlist(id)
     }
 
     /// Returns references to active blocks blocking `id`, in the snapshot's sorted order.
@@ -143,14 +182,15 @@ impl PolicySnapshot {
         self.blocking_blocks_for_app(id).into_iter().map(|b| b.id).collect()
     }
 
-    /// Whether any active block enforces at least one application rule.
+    /// Whether any active block enforces at least one application rule or a frozen allowlist is active.
     pub fn has_active_app_blocks(&self) -> bool {
-        has_active_app_blocks_in(self.active.iter())
+        self.frozen_allowlist.is_some() || has_active_app_blocks_in(self.active.iter())
     }
 
-    /// Whether any active block includes a `sha256:` application rule.
+    /// Whether any active block or frozen allowlist includes a `sha256:` application rule.
     pub fn has_sha256_app_rules(&self) -> bool {
         has_sha256_app_rules_in(self.active.iter())
+            || self.frozen_allowlist.as_ref().is_some_and(|rules| has_sha256_in_rules(rules.iter()))
     }
 
     /// Sorted, deduplicated `.desktop` application IDs from active blocks.
@@ -197,14 +237,17 @@ fn has_active_app_blocks_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> bool
     iter.any(|b| !b.settings.app_rules.is_empty())
 }
 
-fn has_sha256_app_rules_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> bool {
-    let mut iter = blocks;
-    iter.any(|b| b.settings.app_rules.iter().any(|r| matches!(r, AppRule::Sha256(_))))
+fn has_sha256_in_rules<'a>(mut rules: impl Iterator<Item = &'a AppRule>) -> bool {
+    rules.any(|r| matches!(r, AppRule::Sha256(_)))
 }
 
-fn active_desktop_app_ids_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<String> {
-    let mut ids: Vec<String> = blocks
-        .flat_map(|b| &b.settings.app_rules)
+fn has_sha256_app_rules_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> bool {
+    let mut iter = blocks;
+    iter.any(|b| has_sha256_in_rules(b.settings.app_rules.iter()))
+}
+
+fn desktop_app_ids_in<'a>(rules: impl Iterator<Item = &'a AppRule>) -> Vec<String> {
+    let mut ids: Vec<String> = rules
         .filter_map(|r| match r {
             AppRule::Desktop(id) => Some(id.clone()),
             _ => None,
@@ -213,6 +256,10 @@ fn active_desktop_app_ids_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec
     ids.sort();
     ids.dedup();
     ids
+}
+
+fn active_desktop_app_ids_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<String> {
+    desktop_app_ids_in(blocks.flat_map(|b| &b.settings.app_rules))
 }
 
 #[cfg(test)]
@@ -535,5 +582,85 @@ mod tests {
         assert!(!policy.is_app_identity_blocked(&unblocked));
         assert!(!snap.is_app_identity_blocked(&unblocked));
         assert_eq!(snap.blocking_block_ids_for_app(&unblocked), [] as [BlockId; 0]);
+    }
+
+    #[test]
+    fn snapshot_from_blocks_and_frozen_evaluates_allowlist_and_modes() {
+        let at = date(2026, 12, 14).at(12, 0, 0, 0);
+        let ts = |secs| Timestamp::from_second(secs).unwrap();
+        let digest = "ab".repeat(32);
+
+        let mut blocked_app_block = block(1, &[], "");
+        blocked_app_block.settings.app_rules = vec!["alacritty".parse().unwrap()];
+
+        let allowlist_session = FrozenSession {
+            mode: FrozenMode::Allowlist,
+            started_at: ts(100),
+            end: ts(200),
+            allowed_apps: vec![
+                "alacritty".parse().unwrap(),
+                "desktop:org.mozilla.firefox".parse().unwrap(),
+                "desktop:alacritty.desktop".parse().unwrap(),
+                "desktop:org.mozilla.firefox.desktop".parse().unwrap(),
+                format!("sha256:{digest}").parse().unwrap(),
+            ],
+        };
+
+        // Active allowlist session: blocks apps not in allowlist AND apps blocked by blocklist.
+        let snap = PolicySnapshot::from_blocks_and_frozen(
+            std::slice::from_ref(&blocked_app_block),
+            at,
+            Some(&allowlist_session),
+            ts(150),
+        );
+        assert!(snap.has_frozen_allowlist());
+        assert!(snap.frozen_allowlist().is_some());
+        assert!(snap.has_active_app_blocks());
+        assert!(snap.has_sha256_app_rules());
+        assert_eq!(
+            snap.frozen_allowlist_desktop_app_ids(),
+            vec!["alacritty.desktop".to_owned(), "org.mozilla.firefox.desktop".to_owned()]
+        );
+
+        let firefox = AppIdentity { desktop_id: Some("org.mozilla.firefox.desktop"), ..Default::default() };
+        assert!(!snap.is_blocked_by_frozen_allowlist(&firefox));
+        assert!(!snap.is_app_identity_blocked(&firefox));
+
+        let steam = AppIdentity { comm: "steam", ..Default::default() };
+        assert!(snap.is_blocked_by_frozen_allowlist(&steam));
+        assert!(snap.is_app_identity_blocked(&steam));
+
+        // Combined blocklist + allowlist: alacritty is in frozen allowlist, but blocked by block 1.
+        let alacritty = AppIdentity { comm: "alacritty", ..Default::default() };
+        assert!(!snap.is_blocked_by_frozen_allowlist(&alacritty));
+        assert!(snap.is_app_identity_blocked(&alacritty));
+
+        // Empty allowlist with no blocks still counts as active app blocks and blocks every app.
+        let empty_allowlist =
+            FrozenSession { mode: FrozenMode::Allowlist, started_at: ts(100), end: ts(200), allowed_apps: vec![] };
+        let strict_snap = PolicySnapshot::from_blocks_and_frozen(&[], at, Some(&empty_allowlist), ts(150));
+        assert!(strict_snap.has_frozen_allowlist());
+        assert!(strict_snap.has_active_app_blocks());
+        assert!(!strict_snap.has_sha256_app_rules());
+        assert!(strict_snap.is_app_identity_blocked(&firefox));
+
+        // Expired allowlist session is ignored.
+        let expired_snap = PolicySnapshot::from_blocks_and_frozen(&[], at, Some(&allowlist_session), ts(200));
+        assert!(!expired_snap.has_frozen_allowlist());
+        assert_eq!(expired_snap.frozen_allowlist(), None);
+        assert!(!expired_snap.has_active_app_blocks());
+        assert!(!expired_snap.has_sha256_app_rules());
+        assert_eq!(expired_snap.frozen_allowlist_desktop_app_ids(), Vec::<String>::new());
+        assert!(!expired_snap.is_blocked_by_frozen_allowlist(&steam));
+        assert!(!expired_snap.is_app_identity_blocked(&steam));
+
+        // Non-allowlist frozen modes (Lock, Logout) do not populate frozen_allowlist.
+        for mode in [FrozenMode::Lock, FrozenMode::Logout] {
+            let non_allowlist = FrozenSession { mode, started_at: ts(100), end: ts(200), allowed_apps: vec![] };
+            let mode_snap = PolicySnapshot::from_blocks_and_frozen(&[], at, Some(&non_allowlist), ts(150));
+            assert!(!mode_snap.has_frozen_allowlist());
+            assert!(!mode_snap.has_active_app_blocks());
+            assert!(!mode_snap.is_app_identity_blocked(&steam));
+        }
     }
 }

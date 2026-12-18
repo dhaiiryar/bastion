@@ -14,16 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use bastion_core::PolicySnapshot;
+use bastion_core::{FrozenSession, PolicySnapshot};
 use bastion_platform::{
     AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer,
-    NoopBrowserProcessController, NoopClockGuard, NoopTamperGuard, NoopWebBlocker, TamperGuard, WebBlocker,
+    NoopBrowserProcessController, NoopClockGuard, NoopSessionLocker, NoopTamperGuard, NoopWebBlocker, SessionLocker,
+    TamperGuard, WebBlocker,
 };
 use bastion_platform_linux::{
     BYPASS_FWMARK, BoottimeClockGuard, BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID,
     DEFAULT_FIREFOX_EXTENSION_ID, DEFAULT_HOSTS_PATH, DEFAULT_NMH_BINARY_PATH, DEFAULT_NMH_HOST_NAME, DnsConfig,
     DnsNftablesWebBlocker, FanotifyAppBlocker, HostsWebBlocker, LinuxBrowserPolicyEnforcer, LinuxClockGuard,
-    LinuxTamperGuard, ProcConnectorAppBlocker, ProcfsBrowserController, discover_upstreams,
+    LinuxTamperGuard, LogindSessionLocker, ProcConnectorAppBlocker, ProcfsBrowserController, discover_upstreams,
 };
 use clap::{Parser, ValueEnum};
 use jiff::ZonedDateTime;
@@ -72,6 +73,13 @@ enum ClockGuardMode {
 enum TamperGuardMode {
     Auto,
     Enforce,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SessionLockerMode {
+    Auto,
+    Logind,
     None,
 }
 
@@ -162,6 +170,10 @@ struct Args {
     #[arg(long, value_enum, default_value_t = TamperGuardMode::Auto, env = "BASTIOND_TAMPER_GUARD")]
     tamper_guard: TamperGuardMode,
 
+    /// Session-locking backend for Frozen Turkey modes.
+    #[arg(long, value_enum, default_value_t = SessionLockerMode::Auto, env = "BASTIOND_SESSION_LOCKER")]
+    session_locker: SessionLockerMode,
+
     /// Interval in seconds between periodic enforcer tamper/drift checks.
     #[arg(long, default_value_t = 10, env = "BASTIOND_NFT_CHECK_SECS", hide = true)]
     nft_check_secs: u64,
@@ -224,9 +236,10 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
     let (state, clock_tracker) = load_daemon_state(args, db_path, Arc::clone(&clock_jump_notify))?;
 
     let initial_snapshot = state.policy_snapshot();
+    let initial_frozen = state.active_frozen().cloned();
     let tamper_notify = Arc::new(Notify::new());
     let (enforcers, browser_controller) =
-        match init_all_enforcers(args, &initial_snapshot, Arc::clone(&tamper_notify)).await {
+        match init_all_enforcers(args, &initial_snapshot, initial_frozen.as_ref(), Arc::clone(&tamper_notify)).await {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = clock_tracker.shutdown();
@@ -235,13 +248,14 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         };
     let initial_managed_paths =
         server::collect_managed_paths(enforcers.web.as_ref(), enforcers.browser_policy.as_ref());
-    if let Err(err) = enforcers.tamper.update_targets(&initial_managed_paths, state.has_locked_blocks()) {
+    if let Err(err) = enforcers.tamper.update_targets(&initial_managed_paths, state.has_active_protections()) {
         warn!(error = %err, "failed to set initial tamper guard targets");
     }
 
     let tracker = state.heartbeat_tracker();
     let state = Arc::new(Mutex::new(state));
     let apply_lock = Arc::new(AsyncMutex::new(()));
+    let schedule_notify = Arc::new(Notify::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn({
         let shutdown_tx = shutdown_tx.clone();
@@ -255,6 +269,7 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         Arc::clone(&state),
         enforcers.clone(),
         Arc::clone(&apply_lock),
+        Arc::clone(&schedule_notify),
         shutdown_rx.clone(),
         args.schedule_tick_secs,
     );
@@ -275,8 +290,15 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         Duration::from_secs(args.nft_check_secs.max(1)),
     );
 
-    let serve_result =
-        server::serve(socket_path, Arc::clone(&state), enforcers.clone(), Arc::clone(&apply_lock), shutdown_rx).await;
+    let serve_result = server::serve(
+        socket_path,
+        Arc::clone(&state),
+        enforcers.clone(),
+        Arc::clone(&apply_lock),
+        schedule_notify,
+        shutdown_rx,
+    )
+    .await;
 
     let _ = shutdown_tx.send(true);
     for (name, handle) in
@@ -287,14 +309,14 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         }
     }
 
-    let has_locked_blocks = {
+    let has_active_protections = {
         let guard = state.lock().expect("daemon state mutex poisoned");
         if let Err(err) = guard.persist_clock_anchor() {
             warn!(error = %err, "failed to persist clock anchor on shutdown");
         }
-        guard.has_locked_blocks()
+        guard.has_active_protections()
     };
-    shutdown_all_enforcers(&enforcers, &apply_lock, has_locked_blocks).await;
+    shutdown_all_enforcers(&enforcers, &apply_lock, has_active_protections).await;
     if let Err(err) = clock_tracker.shutdown() {
         warn!(error = %err, "clock guard shutdown failed");
     }
@@ -351,6 +373,7 @@ fn load_daemon_state(
 async fn init_all_enforcers(
     args: &Args,
     initial_snapshot: &PolicySnapshot,
+    initial_frozen: Option<&FrozenSession>,
     tamper_notify: Arc<Notify>,
 ) -> Result<(Enforcers, Arc<dyn BrowserProcessController>)> {
     let web_enforcer = init_enforcer(args, initial_snapshot).await?;
@@ -379,7 +402,20 @@ async fn init_all_enforcers(
             return Err(err);
         }
     };
-    Ok((Enforcers { web: web_enforcer, browser_policy, app: app_enforcer, tamper: tamper_guard }, browser_controller))
+    let session_locker = match init_session_locker(args, initial_frozen).await {
+        Ok(locker) => locker,
+        Err(err) => {
+            shutdown_enforcer(web_enforcer).await;
+            let _ = tokio::task::spawn_blocking(move || browser_policy.shutdown()).await;
+            shutdown_app_enforcer(app_enforcer).await;
+            let _ = tokio::task::spawn_blocking(move || tamper_guard.shutdown(false)).await;
+            return Err(err);
+        }
+    };
+    Ok((
+        Enforcers { web: web_enforcer, browser_policy, app: app_enforcer, tamper: tamper_guard, session_locker },
+        browser_controller,
+    ))
 }
 
 async fn check_locks(
@@ -391,7 +427,11 @@ async fn check_locks(
     if let Ok(mut client) = bastion_ipc::Client::connect(socket_path).await
         && let Ok(bastion_ipc::Response::Status(status)) = client.call(&bastion_ipc::Request::Status).await
     {
-        return Ok(if status.locked_block_count > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS });
+        return Ok(if status.locked_block_count > 0 || status.frozen.active {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        });
     }
 
     let Some(store) = Store::open_read_only(db_path)? else {
@@ -403,15 +443,18 @@ async fn check_locks(
     };
     let blocks = store.load_all()?;
     let persisted = store.load_clock_anchor()?;
+    let frozen = store.load_frozen_session()?;
     let clock_guard: Arc<dyn ClockGuard> = if clock_mode == ClockGuardMode::None {
         Arc::new(NoopClockGuard::new())
     } else {
         Arc::new(BoottimeClockGuard::new())
     };
     let clock = ClockTracker::new(clock_guard, boot_id.clone(), persisted);
-    let ctx = bastion_core::Context { now: clock.effective_now(), local: clock.effective_local(), boot_id: &boot_id };
+    let now = clock.effective_now();
+    let ctx = bastion_core::Context { now, local: clock.effective_local(), boot_id: &boot_id };
     let locked_count = count_locked_blocks(&blocks, &ctx);
-    Ok(if locked_count > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+    let has_active_frozen = frozen.is_some_and(|session| session.is_active(now));
+    Ok(if locked_count > 0 || has_active_frozen { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
 fn init_clock_guard(args: &Args, clock_jump_notify: Arc<Notify>) -> Result<Arc<dyn ClockGuard>> {
@@ -511,24 +554,55 @@ fn spawn_schedule_ticker(
     state: Arc<Mutex<DaemonState>>,
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
+    schedule_notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
     tick_override: Option<NonZeroU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let (mut last_snapshot, mut last_frozen) = {
+            let guard = state.lock().expect("daemon state mutex poisoned");
+            (guard.policy_snapshot(), guard.active_frozen().cloned())
+        };
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            let delay = next_tick_duration(tick_override);
+            let tick_delay = next_tick_duration(tick_override);
+            let frozen_delay = {
+                let guard = state.lock().expect("daemon state mutex poisoned");
+                guard.active_frozen().map(|session| {
+                    let secs = u64::try_from(session.remaining_secs(guard.effective_now()).max(0)).unwrap_or(0);
+                    // Add 1s so effective_now is past session.end when woken, avoiding sub-second spin.
+                    Duration::from_secs(secs.saturating_add(1).max(1))
+                })
+            };
+            let delay = match frozen_delay {
+                Some(rem) => tick_delay.min(rem),
+                None => tick_delay,
+            };
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
+                () = schedule_notify.notified() => {
+                    let guard = state.lock().expect("daemon state mutex poisoned");
+                    last_snapshot = guard.policy_snapshot();
+                    last_frozen = guard.active_frozen().cloned();
+                }
                 () = tokio::time::sleep(delay) => {
-                    if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
-                        error!(error = %err, "failed to apply policy on schedule tick");
+                    let (snapshot, active_frozen) = {
+                        let guard = state.lock().expect("daemon state mutex poisoned");
+                        (guard.policy_snapshot(), guard.active_frozen().cloned())
+                    };
+                    if snapshot != last_snapshot || active_frozen != last_frozen {
+                        if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
+                            error!(error = %err, "failed to apply policy on schedule tick");
+                        } else {
+                            last_snapshot = snapshot;
+                            last_frozen = active_frozen;
+                        }
                     }
                     if let Err(err) = state.lock().expect("daemon state mutex poisoned").persist_clock_anchor() {
                         warn!(error = %err, "failed to persist clock anchor");
@@ -584,29 +658,31 @@ fn spawn_heartbeat_loop(
     })
 }
 
-async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<()>, has_locked_blocks: bool) {
+async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<()>, has_active_protections: bool) {
     let _apply_guard = apply_lock.lock().await;
     match tokio::task::spawn_blocking({
         let enforcers = enforcers.clone();
         move || {
-            if has_locked_blocks {
+            if has_active_protections {
                 let web_shutdown = enforcers.web.shutdown_preserving_files();
                 let browser_shutdown = enforcers.browser_policy.shutdown_preserving_files();
                 let app_shutdown = enforcers.app.shutdown();
                 let tamper_shutdown = enforcers.tamper.shutdown(true);
-                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)
+                let session_shutdown = enforcers.session_locker.shutdown();
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)
             } else {
                 let tamper_shutdown = enforcers.tamper.shutdown(false);
                 let web_shutdown = enforcers.web.shutdown();
                 let browser_shutdown = enforcers.browser_policy.shutdown();
                 let app_shutdown = enforcers.app.shutdown();
-                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)
+                let session_shutdown = enforcers.session_locker.shutdown();
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)
             }
         }
     })
     .await
     {
-        Ok((web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)) => {
+        Ok((web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown, session_shutdown)) => {
             if let Err(err) = web_shutdown {
                 warn!(error = %err, "web enforcer shutdown failed");
             }
@@ -619,8 +695,84 @@ async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<(
             if let Err(err) = tamper_shutdown {
                 warn!(error = %err, "tamper guard shutdown failed");
             }
+            if let Err(err) = session_shutdown {
+                warn!(error = %err, "session locker shutdown failed");
+            }
         }
         Err(err) => warn!(error = %err, "enforcer shutdown task panicked"),
+    }
+}
+
+async fn apply_initial_session_locker(
+    locker: &Arc<dyn SessionLocker>,
+    initial_frozen: Option<&FrozenSession>,
+) -> Result<()> {
+    let locker_ref = Arc::clone(locker);
+    let frozen = initial_frozen.cloned();
+    tokio::task::spawn_blocking(move || locker_ref.apply(frozen.as_ref()))
+        .await
+        .context("initial session locker apply task panicked")
+        .and_then(|res| res.context("failed to apply initial frozen session"))
+}
+
+async fn shutdown_session_locker(locker: Arc<dyn SessionLocker>) {
+    let _ = tokio::task::spawn_blocking(move || locker.shutdown()).await;
+}
+
+async fn apply_initial_session_locker_or_shutdown(
+    locker: Arc<dyn SessionLocker>,
+    initial_frozen: Option<&FrozenSession>,
+) -> Result<Arc<dyn SessionLocker>> {
+    if let Err(err) = apply_initial_session_locker(&locker, initial_frozen).await {
+        shutdown_session_locker(locker).await;
+        return Err(err);
+    }
+    Ok(locker)
+}
+
+async fn init_session_locker(args: &Args, initial_frozen: Option<&FrozenSession>) -> Result<Arc<dyn SessionLocker>> {
+    match args.session_locker {
+        SessionLockerMode::None => {
+            let locker: Arc<dyn SessionLocker> =
+                Arc::new(NoopSessionLocker::with_detail("disabled via --session-locker none"));
+            apply_initial_session_locker_or_shutdown(locker, initial_frozen).await
+        }
+        SessionLockerMode::Logind => {
+            let logind = tokio::task::spawn_blocking(LogindSessionLocker::start)
+                .await
+                .context("logind session locker start task panicked")?
+                .context("failed to start logind session locker")?;
+            let locker: Arc<dyn SessionLocker> = Arc::new(logind);
+            apply_initial_session_locker_or_shutdown(locker, initial_frozen).await
+        }
+        SessionLockerMode::Auto => {
+            if !rustix::process::geteuid().is_root() {
+                let locker: Arc<dyn SessionLocker> =
+                    Arc::new(NoopSessionLocker::with_detail("running unprivileged; session locking disabled"));
+                return apply_initial_session_locker_or_shutdown(locker, initial_frozen).await;
+            }
+            let started = tokio::task::spawn_blocking(LogindSessionLocker::start)
+                .await
+                .context("logind session locker start task panicked")?;
+            let locker: Arc<dyn SessionLocker> = match started {
+                Ok(logind) => {
+                    let logind_arc: Arc<dyn SessionLocker> = Arc::new(logind);
+                    match apply_initial_session_locker(&logind_arc, initial_frozen).await {
+                        Ok(()) => return Ok(logind_arc),
+                        Err(err) => {
+                            warn!(error = %err, "initial logind session locker apply failed; falling back to noop");
+                            shutdown_session_locker(logind_arc).await;
+                            Arc::new(NoopSessionLocker::with_detail(format!("session locker unavailable: {err}")))
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "logind session locker unavailable; falling back to noop");
+                    Arc::new(NoopSessionLocker::with_detail(format!("session locker unavailable: {err}")))
+                }
+            };
+            apply_initial_session_locker_or_shutdown(locker, initial_frozen).await
+        }
     }
 }
 
@@ -944,5 +1096,20 @@ mod tests {
         let parsed = Args::try_parse_from(["bastiond", "--check-locks", "--nft-check-secs", "3"]).expect("parse flags");
         assert!(parsed.check_locks);
         assert_eq!(parsed.nft_check_secs, 3);
+    }
+
+    #[test]
+    fn parses_session_locker_flag_variants() {
+        let default_args = Args::try_parse_from(["bastiond"]).expect("default args");
+        assert_eq!(default_args.session_locker, SessionLockerMode::Auto);
+
+        for (flag, expected) in [
+            ("auto", SessionLockerMode::Auto),
+            ("logind", SessionLockerMode::Logind),
+            ("none", SessionLockerMode::None),
+        ] {
+            let parsed = Args::try_parse_from(["bastiond", "--session-locker", flag]).expect("parse session-locker");
+            assert_eq!(parsed.session_locker, expected);
+        }
     }
 }

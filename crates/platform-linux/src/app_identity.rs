@@ -186,9 +186,13 @@ impl ProcessKiller for SignalProcessKiller {
     }
 }
 
+/// `PF_KTHREAD` task flag from Linux `<linux/sched.h>`.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
 /// Sweeps running processes in `proc_root` and kills any matching `policy`.
 ///
-/// Skips PID 0, PID 1, and `self_pid`. Returns the PIDs for which `killer.kill_process` succeeded.
+/// Skips PID 0, PID 1, PID 2 (`kthreadd`), kernel threads, and `self_pid`.
+/// Returns the PIDs for which `killer.kill_process` succeeded.
 pub fn sweep_blocked_processes_in(
     proc_root: &Path,
     policy: &CompiledAppPolicy,
@@ -218,13 +222,23 @@ pub fn sweep_blocked_processes_in(
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
-        if pid <= 1 || pid == self_pid {
+        if pid <= 2 || pid == self_pid {
+            continue;
+        }
+
+        let proc_dir = proc_root.join(pid_str);
+        if is_kernel_thread(&proc_dir) {
             continue;
         }
 
         let Some(identity) = inspect_process_in(proc_root, pid, None, None, cache_opt) else {
             continue;
         };
+
+        // Kernel threads and zombies have neither an executable link nor command-line arguments.
+        if identity.exe.is_none() && fs::read(proc_dir.join("cmdline")).is_ok_and(|bytes| bytes.is_empty()) {
+            continue;
+        }
 
         if policy.is_blocked(&identity.as_identity()) {
             match killer.kill_process(pid, true) {
@@ -236,6 +250,24 @@ pub fn sweep_blocked_processes_in(
 
     terminated_pids.sort_unstable();
     terminated_pids
+}
+
+fn is_kernel_thread(proc_dir: &Path) -> bool {
+    let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
+        return false;
+    };
+    let Some((_, after_comm)) = stat.rsplit_once(") ") else {
+        return false;
+    };
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next();
+    let ppid = fields.next().and_then(|s| s.parse::<u32>().ok());
+    if ppid == Some(2) {
+        return true;
+    }
+    // Field index 6 after `) ` (1-based field 9 in `/proc/<pid>/stat`) is `flags`.
+    let flags = fields.nth(4).and_then(|s| s.parse::<u64>().ok());
+    flags.is_some_and(|f| (f & PF_KTHREAD) != 0)
 }
 
 pub(crate) fn strip_deleted_suffix_str(raw: &str) -> &str {
@@ -504,7 +536,8 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::Mutex;
 
-    use bastion_core::{Block, BlockSettings, Mode, PolicySnapshot};
+    use bastion_core::{Block, BlockSettings, FrozenMode, FrozenSession, Mode, PolicySnapshot};
+    use jiff::Timestamp;
     use jiff::civil::date;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -722,5 +755,69 @@ mod tests {
 
         assert_eq!(terminated_pids, vec![100]);
         assert_eq!(*killer.killed.lock().expect("lock"), vec![(100, true)]);
+    }
+
+    #[test]
+    fn sweep_allowlist_skips_kernel_threads_and_essentials() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+
+        // PID 2 (kthreadd): skipped even without stat.
+        let p2 = root.join("2");
+        fs::create_dir_all(&p2).expect("mkdir 2");
+        fs::write(p2.join("comm"), "kthreadd\n").expect("comm");
+
+        // Kernel thread with ppid=2 and PF_KTHREAD in stat.
+        let p15 = root.join("15");
+        fs::create_dir_all(&p15).expect("mkdir 15");
+        fs::write(p15.join("comm"), "kworker/u16:2\n").expect("comm");
+        fs::write(p15.join("stat"), "15 (kworker/u16:2) I 2 0 0 0 -1 69238880 0 0 0 0\n").expect("stat");
+
+        // Zombie / kthread with empty cmdline and no exe.
+        let p25 = root.join("25");
+        fs::create_dir_all(&p25).expect("mkdir 25");
+        fs::write(p25.join("comm"), "defunct-app\n").expect("comm");
+        fs::write(p25.join("cmdline"), b"").expect("cmdline");
+
+        // Essential system daemon.
+        let p300 = root.join("300");
+        fs::create_dir_all(&p300).expect("mkdir 300");
+        fs::write(p300.join("comm"), "dbus-daemon\n").expect("comm");
+        symlink("/usr/bin/dbus-daemon", p300.join("exe")).expect("exe");
+
+        // Allowed user app.
+        let p400 = root.join("400");
+        fs::create_dir_all(&p400).expect("mkdir 400");
+        fs::write(p400.join("comm"), "alacritty\n").expect("comm");
+        symlink("/usr/bin/alacritty", p400.join("exe")).expect("exe");
+        write_proc_cmdline(&p400, &["/usr/bin/alacritty"]);
+
+        // Disallowed user app.
+        let p500 = root.join("500");
+        fs::create_dir_all(&p500).expect("mkdir 500");
+        fs::write(p500.join("comm"), "steam\n").expect("comm");
+        symlink("/usr/bin/steam", p500.join("exe")).expect("exe");
+        write_proc_cmdline(&p500, &["/usr/bin/steam"]);
+
+        let frozen = FrozenSession {
+            mode: FrozenMode::Allowlist,
+            started_at: Timestamp::from_second(100).expect("ts"),
+            end: Timestamp::from_second(1000).expect("ts"),
+            allowed_apps: vec!["alacritty".parse().expect("rule")],
+        };
+        let snap = PolicySnapshot::from_blocks_and_frozen(
+            &[],
+            date(2026, 12, 18).at(12, 0, 0, 0),
+            Some(&frozen),
+            Timestamp::from_second(500).expect("now"),
+        );
+        let policy = CompiledAppPolicy::compile(snap, &DesktopResolver::with_dirs(Vec::new()));
+
+        let cache = Mutex::new(Sha256Cache::new());
+        let killer = MockKiller::default();
+        let terminated_pids = sweep_blocked_processes_in(root, &policy, 999, &cache, &killer);
+
+        assert_eq!(terminated_pids, vec![500]);
+        assert_eq!(*killer.killed.lock().expect("lock"), vec![(500, true)]);
     }
 }
