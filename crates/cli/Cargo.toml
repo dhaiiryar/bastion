@@ -1,19 +1,19 @@
 [package]
-name = "blocker-cli"
-description = "blockerctl: command-line client for blockerd."
+name = "bastion-cli"
+description = "bastionctl: command-line client for bastiond."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "blockerctl"
+name = "bastionctl"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-blocker-core.workspace = true
-blocker-ipc.workspace = true
+bastion-core.workspace = true
+bastion-ipc.workspace = true
 clap.workspace = true
 jiff.workspace = true
 rustix.workspace = true

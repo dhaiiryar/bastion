@@ -1,0 +1,34 @@
+[package]
+name = "bastion-nmh"
+description = "bastion-nmh: Native Messaging Host bridge for bastiond."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bastion-nmh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bastion-ipc.workspace = true
+bastion-platform.workspace = true
+clap.workspace = true
+jiff.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bastion-platform-linux.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

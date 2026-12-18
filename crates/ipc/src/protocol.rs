@@ -1,6 +1,7 @@
-//! Versioned IPC protocol types shared between `blockerd` and its clients.
+//! Versioned IPC protocol types shared between `bastiond` and its clients.
 
-use blocker_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
+use bastion_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
+use bastion_platform::{BrowserEnforcerStatus, BrowserKind, WebEnforcerStatus};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -85,7 +86,7 @@ pub struct BlockInfo {
 }
 
 impl BlockInfo {
-    pub fn from_block(block: &Block, ctx: &blocker_core::Context<'_>) -> Self {
+    pub fn from_block(block: &Block, ctx: &bastion_core::Context<'_>) -> Self {
         let active = block.is_active(ctx.local);
         let locked = block.lock.is_engaged(ctx) || (block.settings.schedule_lock && active);
         Self { id: block.id, settings: block.settings.clone(), lock: LockInfo::from(&block.lock), active, locked }
@@ -117,9 +118,13 @@ pub struct DaemonStatus {
     pub block_count: usize,
     pub active_block_count: usize,
     pub locked_block_count: usize,
+    #[serde(default)]
+    pub web_enforcer: WebEnforcerStatus,
+    #[serde(default)]
+    pub browser_enforcer: BrowserEnforcerStatus,
 }
 
-/// Request sent from a client to `blockerd`.
+/// Request sent from a client to `bastiond`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -160,9 +165,21 @@ pub enum Request {
     RequestRandomTextChallenge {
         id: BlockId,
     },
+    CheckDomain {
+        host: String,
+    },
+    CheckUrl {
+        url: String,
+    },
+    BrowserHeartbeat {
+        browser: BrowserKind,
+        extension_version: String,
+        #[serde(default)]
+        profile_id: Option<String>,
+    },
 }
 
-/// Response sent from `blockerd` to a client.
+/// Response sent from `bastiond` to a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
@@ -171,6 +188,9 @@ pub enum Response {
     Block(BlockInfo),
     Deleted { id: BlockId },
     RandomTextChallenge { challenge_id: Uuid, block_id: BlockId, text: String },
+    DomainCheck { host: String, blocked: bool, matched_blocks: Vec<BlockId> },
+    UrlCheck { url: String, blocked: bool, matched_blocks: Vec<BlockId>, matched_block_names: Vec<String> },
+    HeartbeatAck { server_time: Timestamp, active_web_blocks: bool, next_heartbeat_secs: u64 },
     Error { error: ApiError },
 }
 

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bastion</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="popup.js" defer></script>
+  </head>
+  <body class="popup-page">
+    <main class="popup-container">
+      <header class="popup-header">
+        <div class="brand-row">
+          <img src="icons/icon-48.png" alt="Bastion" class="brand-icon" width="24" height="24" />
+          <h1 class="popup-title">Bastion</h1>
+        </div>
+        <span id="connection-badge" class="status-badge status-disconnected">Checking...</span>
+      </header>
+
+      <section class="metrics-grid" aria-label="Daemon status">
+        <div class="metric-row">
+          <span class="metric-label">Web Blocks</span>
+          <span id="web-blocks-value" class="metric-value muted">—</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-label">Active Blocks</span>
+          <span id="active-blocks-value" class="metric-value">—</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-label">Daemon Version</span>
+          <span id="daemon-version-value" class="metric-value">—</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-label">Last Heartbeat</span>
+          <span id="last-heartbeat-value" class="metric-value">Never</span>
+        </div>
+      </section>
+
+      <div id="error-box" class="error-banner" role="alert" hidden></div>
+
+      <footer class="popup-footer">
+        <button id="ping-btn" type="button" class="btn btn-primary btn-full">Ping Daemon</button>
+      </footer>
+    </main>
+  </body>
+</html>

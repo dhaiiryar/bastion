@@ -1,0 +1,76 @@
+export interface HeartbeatRequest {
+  id: number;
+  type: "heartbeat";
+  browser?: string;
+  extension_version: string;
+  profile_id?: string;
+}
+
+export interface CheckUrlRequest {
+  id: number;
+  type: "check_url";
+  url: string;
+}
+
+export interface StatusRequest {
+  id: number;
+  type: "status";
+}
+
+export type NativeRequest = HeartbeatRequest | CheckUrlRequest | StatusRequest;
+
+export interface HeartbeatAckResponse {
+  id: number;
+  type: "heartbeat_ack";
+  server_time: string;
+  active_web_blocks: boolean;
+  next_heartbeat_secs: number;
+}
+
+export interface UrlCheckResponse {
+  id: number;
+  type: "url_check";
+  url: string;
+  blocked: boolean;
+  matched_blocks: string[];
+  matched_block_names: string[];
+}
+
+export interface StatusResponse {
+  id: number;
+  type: "status";
+  daemon_version: string;
+  active_block_count: number;
+  locked_block_count: number;
+}
+
+export interface ErrorResponse {
+  id: number;
+  type: "error";
+  code: string;
+  message: string;
+}
+
+export type NativeResponse =
+  | HeartbeatAckResponse
+  | UrlCheckResponse
+  | StatusResponse
+  | ErrorResponse;
+
+export interface ExtensionState {
+  profileId: string;
+  connected: boolean;
+  activeWebBlocks: boolean;
+  lastHeartbeatAt: string | null;
+  lastError: string | null;
+  nextHeartbeatSecs: number;
+  daemonVersion: string | null;
+  activeBlockCount: number | null;
+  lockedBlockCount: number | null;
+}
+
+export type PopupMessage = { type: "get_state" } | { type: "ping_daemon" };
+
+export type PopupResponse =
+  | { ok: true; state: ExtensionState }
+  | { ok: false; error: string; state: ExtensionState };

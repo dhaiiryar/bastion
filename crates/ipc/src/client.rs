@@ -28,7 +28,7 @@ where
     Ok(hello)
 }
 
-/// Connected IPC client for `blockerd`.
+/// Connected IPC client for `bastiond`.
 #[derive(Debug)]
 pub struct Client {
     stream: BufReader<UnixStream>,

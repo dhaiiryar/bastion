@@ -1,13 +1,19 @@
 //! In-memory daemon state and IPC request handler.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
-use blocker_core::{Block, BlockId, Context, Lock, LockError, Proof, check_change};
-use blocker_ipc::{ApiError, BlockInfo, ClientProof, DaemonStatus, LockSpec, PROTOCOL_VERSION, Request, Response};
+use bastion_core::{
+    Block, BlockId, Context, Lock, LockError, PolicySnapshot, Proof, check_change, rules::normalize_host,
+};
+use bastion_ipc::{ApiError, BlockInfo, ClientProof, DaemonStatus, LockSpec, PROTOCOL_VERSION, Request, Response};
+use bastion_platform::{BrowserKind, BrowserPolicyStatus, WebEnforcerStatus};
 use jiff::{SignedDuration, ZonedDateTime};
 use uuid::Uuid;
 
+use crate::heartbeat::{HeartbeatConfig, HeartbeatTracker};
 use crate::store::Store;
 
 /// Unambiguous ASCII alphabet (excludes `0`, `O`, `1`, `l`, `I`).
@@ -25,25 +31,64 @@ pub struct DaemonState {
     challenges: HashMap<Uuid, PendingChallenge>,
     store: Store,
     boot_id: String,
+    heartbeat: Arc<Mutex<HeartbeatTracker>>,
+    heartbeat_enforcement_enabled: bool,
 }
 
 impl DaemonState {
+    #[cfg_attr(not(test), expect(dead_code, reason = "convenience constructor with default HeartbeatConfig"))]
     pub fn load(store: Store, boot_id: String) -> Result<Self> {
+        Self::load_with_config(store, boot_id, HeartbeatConfig::default(), false)
+    }
+
+    pub fn load_with_config(
+        store: Store,
+        boot_id: String,
+        heartbeat_config: HeartbeatConfig,
+        heartbeat_enforcement_enabled: bool,
+    ) -> Result<Self> {
         let mut blocks = HashMap::new();
         for block in store.load_all()? {
             blocks.insert(block.id, block);
         }
-        Ok(Self { blocks, challenges: HashMap::new(), store, boot_id })
+        Ok(Self {
+            blocks,
+            challenges: HashMap::new(),
+            store,
+            boot_id,
+            heartbeat: Arc::new(Mutex::new(HeartbeatTracker::new(heartbeat_config))),
+            heartbeat_enforcement_enabled,
+        })
     }
 
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
 
-    pub fn handle(&mut self, request: Request) -> Response {
-        match self.try_handle(request) {
-            Ok(response) => response,
-            Err(error) => Response::Error { error },
+    pub fn heartbeat_tracker(&self) -> Arc<Mutex<HeartbeatTracker>> {
+        Arc::clone(&self.heartbeat)
+    }
+
+    pub fn has_active_web_blocks(&self) -> bool {
+        self.policy_snapshot().has_active_web_blocks()
+    }
+
+    pub fn policy_snapshot(&self) -> PolicySnapshot {
+        let ctx = self.now_context();
+        let blocks: Vec<Block> = self.blocks.values().cloned().collect();
+        PolicySnapshot::from_blocks(&blocks, ctx.local)
+    }
+
+    pub fn handle(
+        &mut self,
+        request: Request,
+        peer_uid: u32,
+        web_enforcer: WebEnforcerStatus,
+        browser_policy: BrowserPolicyStatus,
+    ) -> (Response, bool) {
+        match self.try_handle(request, peer_uid, web_enforcer, browser_policy) {
+            Ok(result) => result,
+            Err(error) => (Response::Error { error }, false),
         }
     }
 
@@ -52,21 +97,34 @@ impl DaemonState {
         Context { now: zoned.timestamp(), local: zoned.datetime(), boot_id: &self.boot_id }
     }
 
-    fn try_handle(&mut self, request: Request) -> Result<Response, ApiError> {
+    fn try_handle(
+        &mut self,
+        request: Request,
+        peer_uid: u32,
+        web_enforcer: WebEnforcerStatus,
+        browser_policy: BrowserPolicyStatus,
+    ) -> Result<(Response, bool), ApiError> {
         match request {
-            Request::Status => Ok(self.handle_status()),
-            Request::ListBlocks => Ok(self.handle_list_blocks()),
-            Request::GetBlock { id } => self.handle_get_block(id),
-            Request::CreateBlock { settings, lock } => self.handle_create_block(settings, lock),
-            Request::UpdateBlock { id, settings, lock, proof } => self.handle_update_block(id, settings, lock, proof),
-            Request::SetLock { id, lock, proof } => self.handle_set_lock(id, lock, proof),
-            Request::DeleteBlock { id, proof } => self.handle_delete_block(id, proof),
-            Request::Unlock { id, proof } => self.handle_set_lock(id, LockSpec::None, proof),
-            Request::RequestRandomTextChallenge { id } => self.handle_random_text_challenge(id),
+            Request::Status => Ok((self.handle_status(web_enforcer, browser_policy), false)),
+            Request::ListBlocks => Ok((self.handle_list_blocks(), false)),
+            Request::GetBlock { id } => self.handle_get_block(id).map(|r| (r, false)),
+            Request::CreateBlock { settings, lock } => self.handle_create_block(settings, lock).map(|r| (r, true)),
+            Request::UpdateBlock { id, settings, lock, proof } => {
+                self.handle_update_block(id, settings, lock, proof).map(|r| (r, true))
+            }
+            Request::SetLock { id, lock, proof } => self.handle_set_lock(id, lock, proof).map(|r| (r, true)),
+            Request::DeleteBlock { id, proof } => self.handle_delete_block(id, proof).map(|r| (r, true)),
+            Request::Unlock { id, proof } => self.handle_set_lock(id, LockSpec::None, proof).map(|r| (r, true)),
+            Request::RequestRandomTextChallenge { id } => self.handle_random_text_challenge(id).map(|r| (r, false)),
+            Request::CheckDomain { host } => self.handle_check_domain(&host).map(|r| (r, false)),
+            Request::CheckUrl { url } => self.handle_check_url(&url).map(|r| (r, false)),
+            Request::BrowserHeartbeat { browser, extension_version, profile_id } => {
+                Ok((self.handle_browser_heartbeat(peer_uid, browser, extension_version, profile_id), false))
+            }
         }
     }
 
-    fn handle_status(&self) -> Response {
+    fn handle_status(&self, web_enforcer: WebEnforcerStatus, browser_policy: BrowserPolicyStatus) -> Response {
         let ctx = self.now_context();
         let mut active_block_count = 0usize;
         let mut locked_block_count = 0usize;
@@ -79,6 +137,12 @@ impl DaemonState {
                 locked_block_count += 1;
             }
         }
+        let heartbeat_enforcement_active = self.heartbeat_enforcement_enabled && self.has_active_web_blocks();
+        let browser_enforcer = self.heartbeat.lock().expect("heartbeat tracker mutex poisoned").status_snapshot(
+            Instant::now(),
+            browser_policy,
+            heartbeat_enforcement_active,
+        );
         Response::Status(DaemonStatus {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: PROTOCOL_VERSION,
@@ -87,7 +151,50 @@ impl DaemonState {
             block_count: self.blocks.len(),
             active_block_count,
             locked_block_count,
+            web_enforcer,
+            browser_enforcer,
         })
+    }
+
+    fn handle_check_domain(&self, host: &str) -> Result<Response, ApiError> {
+        let normalized = normalize_host(host);
+        if normalized.is_empty() {
+            return Err(ApiError::InvalidInput { message: "host must not be empty".to_owned() });
+        }
+        let snapshot = self.policy_snapshot();
+        let matched_blocks = snapshot.blocking_block_ids_for_domain(&normalized);
+        let blocked = !matched_blocks.is_empty();
+        Ok(Response::DomainCheck { host: normalized, blocked, matched_blocks })
+    }
+
+    fn handle_check_url(&self, url: &str) -> Result<Response, ApiError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidInput { message: "url must not be empty".to_owned() });
+        }
+        let snapshot = self.policy_snapshot();
+        let blocks = snapshot.blocking_blocks_for_url(trimmed);
+        let blocked = !blocks.is_empty();
+        let matched_blocks = blocks.iter().map(|b| b.id).collect();
+        let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
+        Ok(Response::UrlCheck { url: trimmed.to_owned(), blocked, matched_blocks, matched_block_names })
+    }
+
+    fn handle_browser_heartbeat(
+        &self,
+        peer_uid: u32,
+        browser: BrowserKind,
+        extension_version: String,
+        profile_id: Option<String>,
+    ) -> Response {
+        let ctx = self.now_context();
+        let next_heartbeat_secs = {
+            let mut tracker = self.heartbeat.lock().expect("heartbeat tracker mutex poisoned");
+            tracker.record_heartbeat(Instant::now(), peer_uid, browser, extension_version, profile_id);
+            tracker.recommended_interval_secs()
+        };
+        let active_web_blocks = self.has_active_web_blocks();
+        Response::HeartbeatAck { server_time: ctx.now, active_web_blocks, next_heartbeat_secs }
     }
 
     fn handle_list_blocks(&self) -> Response {
@@ -105,7 +212,7 @@ impl DaemonState {
 
     fn handle_create_block(
         &mut self,
-        mut settings: blocker_core::BlockSettings,
+        mut settings: bastion_core::BlockSettings,
         lock_spec: Option<LockSpec>,
     ) -> Result<Response, ApiError> {
         let ctx = self.now_context();
@@ -126,7 +233,7 @@ impl DaemonState {
     fn handle_update_block(
         &mut self,
         id: BlockId,
-        mut settings: blocker_core::BlockSettings,
+        mut settings: bastion_core::BlockSettings,
         lock_spec: Option<LockSpec>,
         proof: ClientProof,
     ) -> Result<Response, ApiError> {
@@ -260,4 +367,63 @@ pub fn read_boot_id() -> Result<String> {
     let trimmed = raw.trim().to_owned();
     anyhow::ensure!(!trimmed.is_empty(), "/proc/sys/kernel/random/boot_id was empty");
     Ok(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use bastion_core::BlockSettings;
+    use bastion_ipc::{BrowserKind, Request, Response};
+    use bastion_platform::{BrowserPolicyStatus, WebEnforcerStatus};
+
+    use super::*;
+
+    #[test]
+    fn load_and_handle_url_check_and_heartbeat() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut state = DaemonState::load(store, "boot-unit".to_owned()).expect("load state");
+
+        let mut settings = BlockSettings::new("focus");
+        settings.web_rules = vec!["youtube.com/shorts".parse().expect("rule")];
+        let (resp, mutated) = state.handle(
+            Request::CreateBlock { settings, lock: None },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+        );
+        assert!(mutated);
+        let Response::Block(created) = resp else {
+            panic!("expected created block");
+        };
+
+        let (resp, mutated) = state.handle(
+            Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+        );
+        assert!(!mutated);
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://youtube.com/shorts/abc".to_owned(),
+                blocked: true,
+                matched_blocks: vec![created.id],
+                matched_block_names: vec!["focus".to_owned()],
+            }
+        );
+
+        let (resp, mutated) = state.handle(
+            Request::BrowserHeartbeat {
+                browser: BrowserKind::Chrome,
+                extension_version: "0.1.0".to_owned(),
+                profile_id: None,
+            },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+        );
+        assert!(!mutated);
+        assert!(matches!(resp, Response::HeartbeatAck { active_web_blocks: true, .. }));
+    }
 }

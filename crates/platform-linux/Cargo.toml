@@ -1,0 +1,25 @@
+[package]
+name = "bastion-platform-linux"
+description = "Linux website blocking enforcers (DNS forwarder, nftables, and /etc/hosts fallback)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bastion-core.workspace = true
+bastion-platform.workspace = true
+hickory-proto.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+socket2 = { workspace = true, features = ["all"] }
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+jiff.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

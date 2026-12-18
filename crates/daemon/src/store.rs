@@ -1,9 +1,9 @@
-//! SQLite persistence for `blockerd`.
+//! SQLite persistence for `bastiond`.
 
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use blocker_core::{Block, BlockId};
+use bastion_core::{Block, BlockId};
 use jiff::Timestamp;
 use rusqlite::{Connection, params};
 

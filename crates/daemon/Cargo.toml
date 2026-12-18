@@ -1,19 +1,21 @@
 [package]
-name = "blocker-daemon"
-description = "blockerd: the privileged service that owns all blocker state."
+name = "bastion-daemon"
+description = "bastiond: the privileged service that owns all bastion state."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "blockerd"
+name = "bastiond"
 path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-blocker-core.workspace = true
-blocker-ipc.workspace = true
+bastion-core.workspace = true
+bastion-ipc.workspace = true
+bastion-platform.workspace = true
+bastion-platform-linux.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 jiff.workspace = true

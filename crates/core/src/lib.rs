@@ -11,7 +11,7 @@ pub mod rules;
 pub mod schedule;
 
 pub use block::{Block, BlockId, BlockSettings, Mode, ValidationError};
-pub use engine::{EffectivePolicy, evaluate};
+pub use engine::{EffectivePolicy, PolicySnapshot, evaluate};
 pub use lock::{Context, Lock, LockError, Proof, Protection};
 pub use policy::{PolicyError, Weakening, check_change};
 pub use rules::{AppRule, HostPattern, RuleError, WebRule};
