@@ -14,5 +14,5 @@ pub use block::{Block, BlockId, BlockSettings, Mode, ValidationError};
 pub use engine::{EffectivePolicy, PolicySnapshot, evaluate};
 pub use lock::{Context, Lock, LockError, Proof, Protection};
 pub use policy::{PolicyError, Weakening, check_change};
-pub use rules::{AppRule, HostPattern, RuleError, WebRule};
+pub use rules::{AppIdentity, AppRule, HostPattern, RuleError, WebRule};
 pub use schedule::{Schedule, ScheduleError, TimeSlot, Weekday};

@@ -7,8 +7,8 @@ use anyhow::{Context as _, Result, bail};
 use bastion_core::schedule::parse_slots;
 use bastion_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
 use bastion_ipc::{
-    BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof, DaemonStatus, LockInfo, LockSpec,
-    Request, Response, WebEnforcerKind, WebEnforcerStatus,
+    AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof,
+    DaemonStatus, LockInfo, LockSpec, Request, Response, WebEnforcerKind, WebEnforcerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -47,6 +47,32 @@ enum Command {
     Check { domain: String },
     /// Check whether a URL is currently blocked.
     CheckUrl { url: String },
+    /// Check whether an application is currently blocked.
+    CheckApp {
+        /// Optional process name or executable path (starting with `/`).
+        target: Option<String>,
+        /// Executable path to match against path, name, and `AppImage` rules.
+        #[arg(long)]
+        exe: Option<String>,
+        /// Process name (`comm`) to match against process-name rules.
+        #[arg(long)]
+        name: Option<String>,
+        /// Executable SHA-256 hex digest.
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Flatpak application ID (e.g. com.valvesoftware.Steam).
+        #[arg(long)]
+        flatpak: Option<String>,
+        /// Snap package name.
+        #[arg(long)]
+        snap: Option<String>,
+        /// `AppImage` path or filename.
+        #[arg(long)]
+        appimage: Option<String>,
+        /// Freedesktop `.desktop` ID (e.g. steam.desktop).
+        #[arg(long)]
+        desktop: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -107,7 +133,7 @@ enum BlockAction {
         /// Website rule (repeatable, e.g. reddit.com, *.x.com, youtube.com/shorts, keyword:casino).
         #[arg(long = "web")]
         web_rules: Vec<String>,
-        /// Application rule (repeatable, e.g. steam or /usr/bin/steam).
+        /// Application rule (repeatable, e.g. steam, /usr/bin/steam, sha256:..., flatpak:..., snap:..., appimage:..., desktop:...).
         #[arg(long = "app")]
         app_rules: Vec<String>,
         /// Weekly schedule slot (repeatable, e.g. "mon-fri 09:00-17:00").
@@ -212,10 +238,51 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Lock { action } => dispatch_lock(&mut client, action).await?,
         Command::Check { domain } => client.call(&Request::CheckDomain { host: domain }).await?,
         Command::CheckUrl { url } => client.call(&Request::CheckUrl { url }).await?,
+        Command::CheckApp { target, exe, name, sha256, flatpak, snap, appimage, desktop } => {
+            let req = build_check_app_request(target, exe, name, sha256, flatpak, snap, appimage, desktop)?;
+            client.call(&req).await?
+        }
     };
 
     print_response(&response, cli.json);
     Ok(!matches!(response, Response::Error { .. }))
+}
+
+#[expect(clippy::too_many_arguments, reason = "maps CLI check-app target and flags into Request::CheckApp")]
+fn build_check_app_request(
+    target: Option<String>,
+    mut exe: Option<String>,
+    mut name: Option<String>,
+    sha256: Option<String>,
+    flatpak_id: Option<String>,
+    snap_name: Option<String>,
+    appimage: Option<String>,
+    desktop_id: Option<String>,
+) -> Result<Request> {
+    if let Some(target) = target {
+        if target.starts_with('/') {
+            if exe.is_some() {
+                bail!("cannot specify both a path target `{target}` and `--exe`");
+            }
+            exe = Some(target);
+        } else {
+            if name.is_some() {
+                bail!("cannot specify both a name target `{target}` and `--name`");
+            }
+            name = Some(target);
+        }
+    }
+
+    if [&exe, &name, &sha256, &flatpak_id, &snap_name, &appimage, &desktop_id]
+        .into_iter()
+        .all(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+    {
+        bail!(
+            "at least one application identifier must be provided (pass a target or one of --exe, --name, --sha256, --flatpak, --snap, --appimage, --desktop)"
+        );
+    }
+
+    Ok(Request::CheckApp { exe, name, sha256, flatpak_id, snap_name, appimage, desktop_id })
 }
 
 async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Response> {
@@ -426,8 +493,9 @@ fn print_response(response: &Response, json: bool) {
                 println!("{host}: allowed");
             }
         }
-        Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } => {
-            println!("{}", format_url_check(*blocked, matched_blocks, matched_block_names));
+        Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. }
+        | Response::AppCheck { blocked, matched_blocks, matched_block_names } => {
+            println!("{}", format_block_check(*blocked, matched_blocks, matched_block_names));
         }
         Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs } => {
             println!(
@@ -451,9 +519,10 @@ fn print_status(status: &DaemonStatus) {
     for hb in &status.browser_enforcer.active_heartbeats {
         println!("  heartbeat: {}", format_browser_heartbeat(hb));
     }
+    println!("app:     {}", format_app_enforcer(&status.app_enforcer));
 }
 
-fn format_url_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names: &[String]) -> String {
+fn format_block_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names: &[String]) -> String {
     if !blocked {
         return "ALLOWED".to_owned();
     }
@@ -465,6 +534,23 @@ fn format_url_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names:
         return format!("BLOCKED ({})", ids.join(", "));
     }
     "BLOCKED".to_owned()
+}
+
+fn format_app_enforcer(app: &AppEnforcerStatus) -> String {
+    let kind = match app.kind {
+        AppEnforcerKind::None => "none",
+        AppEnforcerKind::Fanotify => "fanotify",
+        AppEnforcerKind::ProcConnector => "proc_connector",
+    };
+    let state = if app.active { "active" } else { "inactive" };
+    let mut parts = vec![format!("{kind} ({state})")];
+    if app.blocked_exec_count > 0 {
+        parts.push(format!("blocked_execs={}", app.blocked_exec_count));
+    }
+    if let Some(detail) = &app.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
 }
 
 fn format_browser_enforcer(browser: &BrowserEnforcerStatus) -> String {
@@ -582,15 +668,97 @@ mod tests {
     }
 
     #[test]
-    fn formats_url_check_output() {
-        assert_eq!(format_url_check(false, &[], &[]), "ALLOWED");
+    fn formats_block_check_output() {
+        assert_eq!(format_block_check(false, &[], &[]), "ALLOWED");
         assert_eq!(
-            format_url_check(true, &[Uuid::from_u128(1)], &["Focus".to_owned(), "Social".to_owned()]),
+            format_block_check(true, &[Uuid::from_u128(1)], &["Focus".to_owned(), "Social".to_owned()]),
             "BLOCKED (Focus, Social)"
         );
         let id = Uuid::from_u128(7);
-        assert_eq!(format_url_check(true, &[id], &[]), format!("BLOCKED ({id})"));
-        assert_eq!(format_url_check(true, &[], &[]), "BLOCKED");
+        assert_eq!(format_block_check(true, &[id], &[]), format!("BLOCKED ({id})"));
+        assert_eq!(format_block_check(true, &[], &[]), "BLOCKED");
+    }
+
+    #[test]
+    fn formats_app_enforcer_status() {
+        assert_eq!(format_app_enforcer(&AppEnforcerStatus::default()), "none (inactive)");
+
+        let fanotify = AppEnforcerStatus {
+            kind: AppEnforcerKind::Fanotify,
+            active: true,
+            blocked_exec_count: 5,
+            detail: Some("fanotify FAN_OPEN_EXEC_PERM".to_owned()),
+        };
+        assert_eq!(format_app_enforcer(&fanotify), "fanotify (active), blocked_execs=5, fanotify FAN_OPEN_EXEC_PERM");
+
+        let proc_cn = AppEnforcerStatus {
+            kind: AppEnforcerKind::ProcConnector,
+            active: false,
+            blocked_exec_count: 0,
+            detail: None,
+        };
+        assert_eq!(format_app_enforcer(&proc_cn), "proc_connector (inactive)");
+    }
+
+    #[test]
+    fn builds_check_app_request_and_validates_conflicts() {
+        let req = build_check_app_request(Some("/usr/bin/steam".to_owned()), None, None, None, None, None, None, None)
+            .expect("path target routes to exe");
+        assert_eq!(
+            req,
+            Request::CheckApp {
+                exe: Some("/usr/bin/steam".to_owned()),
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            }
+        );
+
+        let req = build_check_app_request(Some("steam".to_owned()), None, None, None, None, None, None, None)
+            .expect("bare target routes to name");
+        assert_eq!(
+            req,
+            Request::CheckApp {
+                exe: None,
+                name: Some("steam".to_owned()),
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            }
+        );
+
+        assert!(
+            build_check_app_request(
+                Some("/usr/bin/steam".to_owned()),
+                Some("/usr/bin/other".to_owned()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_check_app_request(
+                Some("steam".to_owned()),
+                None,
+                Some("other".to_owned()),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(build_check_app_request(None, None, None, None, None, None, None, None).is_err());
     }
 
     #[test]

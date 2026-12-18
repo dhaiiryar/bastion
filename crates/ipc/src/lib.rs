@@ -5,7 +5,8 @@ pub mod codec;
 pub mod protocol;
 
 pub use bastion_platform::{
-    BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus, WebEnforcerKind, WebEnforcerStatus,
+    AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus,
+    WebEnforcerKind, WebEnforcerStatus,
 };
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
@@ -139,12 +140,18 @@ mod tests {
                 }],
                 detail: Some("browser enforcement active".to_owned()),
             },
+            app_enforcer: AppEnforcerStatus {
+                kind: AppEnforcerKind::Fanotify,
+                active: true,
+                blocked_exec_count: 5,
+                detail: Some("app enforcement active".to_owned()),
+            },
         };
         let status_json = serde_json::to_string(&status).unwrap();
         let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
         assert_eq!(status_round, status);
 
-        // Older daemons/payloads without `web_enforcer` or `browser_enforcer` must deserialize using `Default`.
+        // Older daemons/payloads without `web_enforcer`, `browser_enforcer`, or `app_enforcer` must deserialize using `Default`.
         let legacy_json = serde_json::json!({
             "daemon_version": "0.1.0",
             "protocol_version": PROTOCOL_VERSION,
@@ -157,6 +164,7 @@ mod tests {
         let legacy_status: DaemonStatus = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_status.web_enforcer, WebEnforcerStatus::default());
         assert_eq!(legacy_status.browser_enforcer, BrowserEnforcerStatus::default());
+        assert_eq!(legacy_status.app_enforcer, AppEnforcerStatus::default());
         assert_eq!(legacy_status.block_count, 1);
     }
 
@@ -223,5 +231,54 @@ mod tests {
         assert_eq!(ack_json["next_heartbeat_secs"], 15);
         let ack_round: Response = serde_json::from_value(ack_json).unwrap();
         assert_eq!(ack_round, ack);
+    }
+
+    #[test]
+    fn check_app_serde_round_trip() {
+        let full_req = Request::CheckApp {
+            exe: Some("/usr/bin/steam".to_owned()),
+            name: Some("steam".to_owned()),
+            sha256: Some("0123456789abcdef".to_owned()),
+            flatpak_id: Some("com.valvesoftware.Steam".to_owned()),
+            snap_name: Some("steam".to_owned()),
+            appimage: Some("/home/user/Steam.AppImage".to_owned()),
+            desktop_id: Some("steam.desktop".to_owned()),
+        };
+        let full_req_json = serde_json::to_value(&full_req).unwrap();
+        assert_eq!(full_req_json["op"], "check_app");
+        assert_eq!(full_req_json["exe"], "/usr/bin/steam");
+        assert_eq!(full_req_json["flatpak_id"], "com.valvesoftware.Steam");
+        let full_req_round: Request = serde_json::from_value(full_req_json).unwrap();
+        assert_eq!(full_req_round, full_req);
+
+        // All fields default to `None` when omitted.
+        let minimal_req_json = serde_json::json!({ "op": "check_app" });
+        let minimal_req: Request = serde_json::from_value(minimal_req_json).unwrap();
+        assert_eq!(
+            minimal_req,
+            Request::CheckApp {
+                exe: None,
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            }
+        );
+
+        let block_id = Uuid::from_u128(11);
+        let resp = Response::AppCheck {
+            blocked: true,
+            matched_blocks: vec![block_id],
+            matched_block_names: vec!["Gaming".to_owned()],
+        };
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_json["kind"], "app_check");
+        assert_eq!(resp_json["blocked"], true);
+        assert_eq!(resp_json["matched_blocks"], serde_json::json!([block_id]));
+        assert_eq!(resp_json["matched_block_names"], serde_json::json!(["Gaming"]));
+        let resp_round: Response = serde_json::from_value(resp_json).unwrap();
+        assert_eq!(resp_round, resp);
     }
 }

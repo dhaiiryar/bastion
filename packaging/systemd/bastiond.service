@@ -14,9 +14,10 @@ RuntimeDirectoryMode=0755
 StateDirectory=bastiond
 StateDirectoryMode=0700
 
-# Retain capabilities required by upcoming enforcers (DNS/nftables, fanotify, process kill,
-# immutable file attributes, and privileged port binding) while restricting unrelated ones.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_KILL CAP_LINUX_IMMUTABLE CAP_DAC_OVERRIDE
+# Retain capabilities required by enforcers (DNS/nftables, fanotify, process kill,
+# procfs inspection across user/sandbox boundaries, immutable file attributes, and privileged port binding)
+# while restricting unrelated ones.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_KILL CAP_LINUX_IMMUTABLE CAP_DAC_OVERRIDE
 PrivateTmp=yes
 ProtectHome=yes
 ProtectKernelModules=yes

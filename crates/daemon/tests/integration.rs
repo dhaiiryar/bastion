@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use bastion_core::schedule::MINUTES_PER_DAY;
 use bastion_core::{BlockSettings, Mode, PolicyError, Schedule, TimeSlot, Weakening, Weekday};
-use bastion_ipc::{ApiError, BrowserKind, Client, ClientProof, LockInfo, LockSpec, Request, Response, WebEnforcerKind};
+use bastion_ipc::{
+    ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, LockInfo, LockSpec, Request, Response, WebEnforcerKind,
+};
 use bastion_platform_linux::BEGIN_MARKER;
 use jiff::{SignedDuration, ZonedDateTime};
 use rustix::process::{Pid, Signal, kill_process};
@@ -710,4 +712,161 @@ async fn browser_enforcer_writes_and_cleans_up_policy_files() {
     daemon.stop_gracefully().await;
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
+}
+
+fn check_app_req(
+    exe: Option<&str>,
+    name: Option<&str>,
+    sha256: Option<&str>,
+    flatpak_id: Option<&str>,
+    snap_name: Option<&str>,
+    appimage: Option<&str>,
+    desktop_id: Option<&str>,
+) -> Request {
+    Request::CheckApp {
+        exe: exe.map(str::to_owned),
+        name: name.map(str::to_owned),
+        sha256: sha256.map(str::to_owned),
+        flatpak_id: flatpak_id.map(str::to_owned),
+        snap_name: snap_name.map(str::to_owned),
+        appimage: appimage.map(str::to_owned),
+        desktop_id: desktop_id.map(str::to_owned),
+    }
+}
+
+async fn assert_app_blocked(
+    client: &mut Client,
+    req: Request,
+    expected_id: bastion_core::BlockId,
+    expected_name: &str,
+) {
+    let Response::AppCheck { blocked, matched_blocks, matched_block_names } = client.call(&req).await.unwrap() else {
+        panic!("expected AppCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![expected_id]);
+    assert_eq!(matched_block_names, vec![expected_name]);
+}
+
+async fn assert_app_allowed(client: &mut Client, req: Request) {
+    let Response::AppCheck { blocked, matched_blocks, matched_block_names } = client.call(&req).await.unwrap() else {
+        panic!("expected AppCheck");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+    assert_eq!(matched_block_names, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn check_app_evaluates_exe_name_hash_flatpak_snap_appimage_and_desktop_rules() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(&socket, &db, Some("boot-app-1"), ["--app-enforcer", "none"]).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // 1. `--app-enforcer none` reports AppEnforcerKind::None and active == false.
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected daemon status");
+    };
+    assert_eq!(status.app_enforcer.kind, AppEnforcerKind::None);
+    assert!(!status.app_enforcer.active);
+
+    // 2. Empty / whitespace CheckApp returns ApiError::InvalidInput.
+    for empty_req in [
+        check_app_req(None, None, None, None, None, None, None),
+        check_app_req(Some("   "), None, None, None, None, None, None),
+    ] {
+        let resp = client.call(&empty_req).await.unwrap();
+        assert!(matches!(resp, Response::Error { error: ApiError::InvalidInput { .. } }));
+    }
+
+    // 3. Create block covering all 7 AppRule forms and verify each evaluates accurately.
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut settings = BlockSettings::new("apps-all");
+    settings.app_rules = vec![
+        "/usr/bin/steam".parse().unwrap(),
+        "discord".parse().unwrap(),
+        format!("sha256:{digest}").parse().unwrap(),
+        "flatpak:org.telegram.desktop".parse().unwrap(),
+        "snap:spotify".parse().unwrap(),
+        "appimage:Obsidian.AppImage".parse().unwrap(),
+        "desktop:lutris.desktop".parse().unwrap(),
+    ];
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let upper_digest = digest.to_ascii_uppercase();
+    for req in [
+        check_app_req(Some("/usr/bin/steam"), None, None, None, None, None, None),
+        check_app_req(None, Some("discord"), None, None, None, None, None),
+        check_app_req(Some("/opt/discord/discord"), None, None, None, None, None, None),
+        check_app_req(None, None, Some(&upper_digest), None, None, None, None),
+        check_app_req(None, None, None, Some("org.telegram.desktop"), None, None, None),
+        check_app_req(None, None, None, None, Some("spotify"), None, None),
+        check_app_req(None, None, None, None, None, Some("/tmp/Obsidian.AppImage"), None),
+        check_app_req(Some("/home/user/Applications/Obsidian.AppImage"), None, None, None, None, None, None),
+        check_app_req(None, None, None, None, None, None, Some("lutris.desktop")),
+    ] {
+        assert_app_blocked(&mut client, req, created.id, "apps-all").await;
+    }
+    assert_app_allowed(&mut client, check_app_req(Some("/usr/bin/vim"), None, None, None, None, None, None)).await;
+
+    // 4. Disabling/enabling the block toggles AppCheck.blocked.
+    let mut disabled = created.settings.clone();
+    disabled.enabled = false;
+    let updated = expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: disabled, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    assert!(!updated.active);
+    assert_app_allowed(&mut client, check_app_req(Some("/usr/bin/steam"), None, None, None, None, None, None)).await;
+
+    let mut reenabled = updated.settings;
+    reenabled.enabled = true;
+    expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: reenabled, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    assert_app_blocked(
+        &mut client,
+        check_app_req(Some("/usr/bin/steam"), None, None, None, None, None, None),
+        created.id,
+        "apps-all",
+    )
+    .await;
+
+    // 5. Active vs inactive schedule windows toggle AppCheck.blocked.
+    let today = Weekday::from(ZonedDateTime::now().datetime().weekday());
+    let tomorrow = Weekday::ALL[(today.index() + 1) % Weekday::ALL.len()];
+
+    let mut active_sched = BlockSettings::new("apps-active-window");
+    active_sched.app_rules = vec!["vlc".parse().unwrap()];
+    active_sched.schedule = Schedule::Weekly(vec![TimeSlot::new(today, 0, MINUTES_PER_DAY).unwrap()]);
+    let active_block =
+        expect_block(client.call(&Request::CreateBlock { settings: active_sched, lock: None }).await.unwrap());
+    assert!(active_block.active);
+
+    let mut inactive_sched = BlockSettings::new("apps-inactive-window");
+    inactive_sched.app_rules = vec!["mpv".parse().unwrap()];
+    inactive_sched.schedule = Schedule::Weekly(vec![TimeSlot::new(tomorrow, 0, MINUTES_PER_DAY).unwrap()]);
+    let inactive_block =
+        expect_block(client.call(&Request::CreateBlock { settings: inactive_sched, lock: None }).await.unwrap());
+    assert!(!inactive_block.active);
+
+    assert_app_blocked(
+        &mut client,
+        check_app_req(None, Some("vlc"), None, None, None, None, None),
+        active_block.id,
+        "apps-active-window",
+    )
+    .await;
+    assert_app_allowed(&mut client, check_app_req(None, Some("mpv"), None, None, None, None, None)).await;
+
+    drop(client);
+    daemon.stop_gracefully().await;
 }

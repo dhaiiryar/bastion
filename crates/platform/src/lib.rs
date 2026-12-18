@@ -256,6 +256,76 @@ impl BrowserProcessController for NoopBrowserProcessController {
     }
 }
 
+/// Active application-blocking enforcement mechanism reported by a platform backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppEnforcerKind {
+    #[default]
+    None,
+    Fanotify,
+    ProcConnector,
+}
+
+/// Snapshot of the application enforcer's current runtime state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppEnforcerStatus {
+    pub kind: AppEnforcerKind,
+    pub active: bool,
+    #[serde(default)]
+    pub blocked_exec_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Platform backend responsible for enforcing application/binary blocks.
+pub trait AppBlocker: Send + Sync + fmt::Debug {
+    /// Applies the given active policy snapshot, replacing any prior enforcement state.
+    fn apply(&self, policy: &PolicySnapshot) -> Result<(), PlatformError>;
+
+    /// Tears down all enforcement state created by this backend.
+    fn shutdown(&self) -> Result<(), PlatformError>;
+
+    /// Returns the current runtime status of the application enforcer.
+    fn status(&self) -> AppEnforcerStatus;
+}
+
+/// No-op [`AppBlocker`] implementation used when application enforcement is disabled or unsupported.
+#[derive(Debug, Default)]
+pub struct NoopAppBlocker {
+    detail: Option<String>,
+}
+
+impl NoopAppBlocker {
+    /// Creates a [`NoopAppBlocker`] with no detail message.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopAppBlocker`] reporting the given detail message in [`AppBlocker::status`].
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { detail: Some(detail.into()) }
+    }
+}
+
+impl AppBlocker for NoopAppBlocker {
+    fn apply(&self, _policy: &PolicySnapshot) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn status(&self) -> AppEnforcerStatus {
+        AppEnforcerStatus {
+            kind: AppEnforcerKind::None,
+            active: false,
+            blocked_exec_count: 0,
+            detail: self.detail.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +518,85 @@ mod tests {
         assert_eq!(controller.list_running_browsers().expect("list noop browsers"), Vec::new());
         assert!(controller.terminate_process(1234, false).is_ok());
         assert!(controller.terminate_process(1234, true).is_ok());
+    }
+
+    #[test]
+    fn app_enforcer_kind_defaults_and_round_trips() {
+        assert_eq!(AppEnforcerKind::default(), AppEnforcerKind::None);
+
+        let cases = [
+            (AppEnforcerKind::None, "\"none\""),
+            (AppEnforcerKind::Fanotify, "\"fanotify\""),
+            (AppEnforcerKind::ProcConnector, "\"proc_connector\""),
+        ];
+
+        for (kind, expected_json) in cases {
+            let json = serde_json::to_string(&kind).expect("serialize AppEnforcerKind");
+            assert_eq!(json, expected_json);
+            let decoded: AppEnforcerKind = serde_json::from_str(&json).expect("deserialize AppEnforcerKind");
+            assert_eq!(decoded, kind);
+        }
+    }
+
+    #[test]
+    fn app_enforcer_status_defaults_skips_none_and_round_trips() {
+        let default_status = AppEnforcerStatus::default();
+        assert_eq!(default_status.kind, AppEnforcerKind::None);
+        assert!(!default_status.active);
+        assert_eq!(default_status.blocked_exec_count, 0);
+        assert_eq!(default_status.detail, None);
+
+        let json = serde_json::to_value(&default_status).expect("serialize default AppEnforcerStatus");
+        assert_eq!(json, serde_json::json!({ "kind": "none", "active": false, "blocked_exec_count": 0 }));
+        assert!(json.get("detail").is_none());
+
+        let decoded: AppEnforcerStatus = serde_json::from_value(json).expect("deserialize default AppEnforcerStatus");
+        assert_eq!(decoded, default_status);
+
+        // Legacy payload missing `blocked_exec_count` and `detail` deserializes with defaults.
+        let legacy_json = serde_json::json!({ "kind": "fanotify", "active": true });
+        let legacy_decoded: AppEnforcerStatus =
+            serde_json::from_value(legacy_json).expect("deserialize legacy AppEnforcerStatus");
+        assert_eq!(
+            legacy_decoded,
+            AppEnforcerStatus { kind: AppEnforcerKind::Fanotify, active: true, blocked_exec_count: 0, detail: None }
+        );
+
+        let full_status = AppEnforcerStatus {
+            kind: AppEnforcerKind::ProcConnector,
+            active: true,
+            blocked_exec_count: 42,
+            detail: Some("proc connector active".to_owned()),
+        };
+        let full_json = serde_json::to_string(&full_status).expect("serialize full AppEnforcerStatus");
+        let full_decoded: AppEnforcerStatus =
+            serde_json::from_str(&full_json).expect("deserialize full AppEnforcerStatus");
+        assert_eq!(full_decoded, full_status);
+    }
+
+    #[test]
+    fn noop_app_blocker_behavior() {
+        let policy = PolicySnapshot::default();
+
+        let blocker = NoopAppBlocker::new();
+        assert!(blocker.apply(&policy).is_ok());
+        assert!(blocker.shutdown().is_ok());
+        assert_eq!(
+            blocker.status(),
+            AppEnforcerStatus { kind: AppEnforcerKind::None, active: false, blocked_exec_count: 0, detail: None }
+        );
+
+        let detailed = NoopAppBlocker::with_detail("app blocking disabled in tests");
+        assert!(detailed.apply(&policy).is_ok());
+        assert!(detailed.shutdown().is_ok());
+        assert_eq!(
+            detailed.status(),
+            AppEnforcerStatus {
+                kind: AppEnforcerKind::None,
+                active: false,
+                blocked_exec_count: 0,
+                detail: Some("app blocking disabled in tests".to_owned()),
+            }
+        );
     }
 }

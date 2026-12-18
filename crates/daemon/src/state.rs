@@ -1,15 +1,16 @@
 //! In-memory daemon state and IPC request handler.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Result;
 use bastion_core::{
-    Block, BlockId, Context, Lock, LockError, PolicySnapshot, Proof, check_change, rules::normalize_host,
+    AppIdentity, Block, BlockId, Context, Lock, LockError, PolicySnapshot, Proof, check_change, rules::normalize_host,
 };
 use bastion_ipc::{ApiError, BlockInfo, ClientProof, DaemonStatus, LockSpec, PROTOCOL_VERSION, Request, Response};
-use bastion_platform::{BrowserKind, BrowserPolicyStatus, WebEnforcerStatus};
+use bastion_platform::{AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, WebEnforcerStatus};
 use jiff::{SignedDuration, ZonedDateTime};
 use uuid::Uuid;
 
@@ -85,8 +86,9 @@ impl DaemonState {
         peer_uid: u32,
         web_enforcer: WebEnforcerStatus,
         browser_policy: BrowserPolicyStatus,
+        app_enforcer: AppEnforcerStatus,
     ) -> (Response, bool) {
-        match self.try_handle(request, peer_uid, web_enforcer, browser_policy) {
+        match self.try_handle(request, peer_uid, web_enforcer, browser_policy, app_enforcer) {
             Ok(result) => result,
             Err(error) => (Response::Error { error }, false),
         }
@@ -103,9 +105,10 @@ impl DaemonState {
         peer_uid: u32,
         web_enforcer: WebEnforcerStatus,
         browser_policy: BrowserPolicyStatus,
+        app_enforcer: AppEnforcerStatus,
     ) -> Result<(Response, bool), ApiError> {
         match request {
-            Request::Status => Ok((self.handle_status(web_enforcer, browser_policy), false)),
+            Request::Status => Ok((self.handle_status(web_enforcer, browser_policy, app_enforcer), false)),
             Request::ListBlocks => Ok((self.handle_list_blocks(), false)),
             Request::GetBlock { id } => self.handle_get_block(id).map(|r| (r, false)),
             Request::CreateBlock { settings, lock } => self.handle_create_block(settings, lock).map(|r| (r, true)),
@@ -121,10 +124,26 @@ impl DaemonState {
             Request::BrowserHeartbeat { browser, extension_version, profile_id } => {
                 Ok((self.handle_browser_heartbeat(peer_uid, browser, extension_version, profile_id), false))
             }
+            Request::CheckApp { exe, name, sha256, flatpak_id, snap_name, appimage, desktop_id } => self
+                .handle_check_app(
+                    exe.as_deref(),
+                    name.as_deref(),
+                    sha256.as_deref(),
+                    flatpak_id.as_deref(),
+                    snap_name.as_deref(),
+                    appimage.as_deref(),
+                    desktop_id.as_deref(),
+                )
+                .map(|r| (r, false)),
         }
     }
 
-    fn handle_status(&self, web_enforcer: WebEnforcerStatus, browser_policy: BrowserPolicyStatus) -> Response {
+    fn handle_status(
+        &self,
+        web_enforcer: WebEnforcerStatus,
+        browser_policy: BrowserPolicyStatus,
+        app_enforcer: AppEnforcerStatus,
+    ) -> Response {
         let ctx = self.now_context();
         let mut active_block_count = 0usize;
         let mut locked_block_count = 0usize;
@@ -153,6 +172,7 @@ impl DaemonState {
             locked_block_count,
             web_enforcer,
             browser_enforcer,
+            app_enforcer,
         })
     }
 
@@ -178,6 +198,48 @@ impl DaemonState {
         let matched_blocks = blocks.iter().map(|b| b.id).collect();
         let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
         Ok(Response::UrlCheck { url: trimmed.to_owned(), blocked, matched_blocks, matched_block_names })
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "mirrors Request::CheckApp identifier fields directly")]
+    fn handle_check_app(
+        &self,
+        exe: Option<&str>,
+        name: Option<&str>,
+        sha256: Option<&str>,
+        flatpak_id: Option<&str>,
+        snap_name: Option<&str>,
+        appimage: Option<&str>,
+        desktop_id: Option<&str>,
+    ) -> Result<Response, ApiError> {
+        let exe = non_empty_trimmed(exe);
+        let name = non_empty_trimmed(name);
+        let sha256 = non_empty_trimmed(sha256);
+        let flatpak_id = non_empty_trimmed(flatpak_id);
+        let snap_name = non_empty_trimmed(snap_name);
+        let appimage = non_empty_trimmed(appimage);
+        let desktop_id = non_empty_trimmed(desktop_id);
+
+        if [exe, name, sha256, flatpak_id, snap_name, appimage, desktop_id].into_iter().all(|v| v.is_none()) {
+            return Err(ApiError::InvalidInput {
+                message: "at least one application identifier must be provided".to_owned(),
+            });
+        }
+
+        let exe_path = exe.map(Path::new);
+        let comm = name.unwrap_or_else(|| exe_path.and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or(""));
+        let appimage_path = appimage.map(Path::new).or_else(|| {
+            exe_path.filter(|p| {
+                p.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+            })
+        });
+
+        let identity = AppIdentity { exe: exe_path, comm, sha256, flatpak_id, snap_name, appimage_path, desktop_id };
+        let snapshot = self.policy_snapshot();
+        let blocks = snapshot.blocking_blocks_for_app(&identity);
+        let blocked = !blocks.is_empty();
+        let matched_blocks = blocks.iter().map(|b| b.id).collect();
+        let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
+        Ok(Response::AppCheck { blocked, matched_blocks, matched_block_names })
     }
 
     fn handle_browser_heartbeat(
@@ -318,6 +380,10 @@ impl DaemonState {
     }
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn resolve_lock(spec: LockSpec, ctx: &Context<'_>) -> Result<Lock, ApiError> {
     match spec {
         LockSpec::None => Ok(Lock::None),
@@ -372,16 +438,21 @@ pub fn read_boot_id() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use bastion_core::BlockSettings;
-    use bastion_ipc::{BrowserKind, Request, Response};
-    use bastion_platform::{BrowserPolicyStatus, WebEnforcerStatus};
+    use bastion_ipc::{AppEnforcerKind, BrowserKind, Request, Response};
+    use bastion_platform::{AppEnforcerStatus, BrowserPolicyStatus, WebEnforcerStatus};
 
     use super::*;
 
-    #[test]
-    fn load_and_handle_url_check_and_heartbeat() {
+    fn test_state() -> (tempfile::TempDir, DaemonState) {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let store = Store::open(&dir.path().join("state.db")).expect("open store");
-        let mut state = DaemonState::load(store, "boot-unit".to_owned()).expect("load state");
+        let state = DaemonState::load(store, "boot-unit".to_owned()).expect("load state");
+        (dir, state)
+    }
+
+    #[test]
+    fn load_and_handle_url_check_and_heartbeat() {
+        let (_dir, mut state) = test_state();
 
         let mut settings = BlockSettings::new("focus");
         settings.web_rules = vec!["youtube.com/shorts".parse().expect("rule")];
@@ -390,6 +461,7 @@ mod tests {
             1000,
             WebEnforcerStatus::default(),
             BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
         );
         assert!(mutated);
         let Response::Block(created) = resp else {
@@ -401,6 +473,7 @@ mod tests {
             1000,
             WebEnforcerStatus::default(),
             BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
         );
         assert!(!mutated);
         assert_eq!(
@@ -422,8 +495,115 @@ mod tests {
             1000,
             WebEnforcerStatus::default(),
             BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
         );
         assert!(!mutated);
         assert!(matches!(resp, Response::HeartbeatAck { active_web_blocks: true, .. }));
+    }
+
+    #[test]
+    fn check_app_and_status_report_app_enforcer() {
+        let (_dir, mut state) = test_state();
+
+        let (empty_resp, mutated) = state.handle(
+            Request::CheckApp {
+                exe: Some("   ".to_owned()),
+                name: None,
+                sha256: Some(String::new()),
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+        );
+        assert!(!mutated);
+        assert!(matches!(empty_resp, Response::Error { error: ApiError::InvalidInput { .. } }));
+
+        let mut settings = BlockSettings::new("apps");
+        settings.app_rules =
+            vec!["steam".parse().expect("name rule"), "appimage:Obsidian.AppImage".parse().expect("appimage rule")];
+        let (resp, _) = state.handle(
+            Request::CreateBlock { settings, lock: None },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+        );
+        let Response::Block(created) = resp else {
+            panic!("expected created block");
+        };
+
+        // `exe` derives both `comm` and `appimage_path`.
+        let (resp, mutated) = state.handle(
+            Request::CheckApp {
+                exe: Some(" /opt/Obsidian.AppImage ".to_owned()),
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+        );
+        assert!(!mutated);
+        assert_eq!(
+            resp,
+            Response::AppCheck {
+                blocked: true,
+                matched_blocks: vec![created.id],
+                matched_block_names: vec!["apps".to_owned()],
+            }
+        );
+
+        let (resp, _) = state.handle(
+            Request::CheckApp {
+                exe: Some("/usr/games/steam".to_owned()),
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+        );
+        assert_eq!(
+            resp,
+            Response::AppCheck {
+                blocked: true,
+                matched_blocks: vec![created.id],
+                matched_block_names: vec!["apps".to_owned()],
+            }
+        );
+
+        let expected_app_status = AppEnforcerStatus {
+            kind: AppEnforcerKind::Fanotify,
+            active: true,
+            blocked_exec_count: 3,
+            detail: Some("fanotify active".to_owned()),
+        };
+        let (status_resp, mutated) = state.handle(
+            Request::Status,
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            expected_app_status.clone(),
+        );
+        assert!(!mutated);
+        let Response::Status(status) = status_resp else {
+            panic!("expected status response");
+        };
+        assert_eq!(status.app_enforcer, expected_app_status);
     }
 }
