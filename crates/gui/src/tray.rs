@@ -1,13 +1,22 @@
-//! System tray (`StatusNotifierItem`) integration via `ksni` and programmatic shield icon rendering.
+//! System tray integration (`StatusNotifierItem` via `ksni` on Linux, no-op stub elsewhere).
 
+#[cfg(target_os = "linux")]
 use std::fmt;
 
 use bastion_core::FrozenMode;
+#[cfg(target_os = "linux")]
 use iced::futures::SinkExt as _;
+#[cfg(target_os = "linux")]
 use ksni::TrayMethods as _;
+#[cfg(target_os = "linux")]
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+/// Whether a native system tray backend is supported on the current OS.
+pub const IS_SUPPORTED: bool = cfg!(target_os = "linux");
+
+#[cfg(target_os = "linux")]
 const ICON_SIZE: i32 = 32;
+#[cfg(target_os = "linux")]
 const ICON_BYTES: usize = 32 * 32 * 4;
 
 /// Visual state represented by the tray shield icon.
@@ -44,6 +53,7 @@ impl TraySummary {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn status_title(&self) -> String {
         if !self.connected {
             return "Bastion — Disconnected".to_owned();
@@ -61,6 +71,7 @@ impl TraySummary {
 }
 
 /// Renders a crisp 32x32 ARGB32 shield icon for `state` with an inner white shield outline.
+#[cfg(target_os = "linux")]
 pub fn render_shield_icon(state: TrayVisualState) -> ksni::Icon {
     let (r, g, b) = match state {
         TrayVisualState::Disconnected => (0x64, 0x74, 0x8B),
@@ -91,18 +102,22 @@ pub fn render_shield_icon(state: TrayVisualState) -> ksni::Icon {
     ksni::Icon { width: ICON_SIZE, height: ICON_SIZE, data }
 }
 
+#[cfg(target_os = "linux")]
 fn outer_shield_half_width(y: i32) -> Option<i32> {
     shield_half_width(y, 3, 29, 20, 23)
 }
 
+#[cfg(target_os = "linux")]
 fn inner_shield_half_width(y: i32) -> Option<i32> {
     shield_half_width(y, 6, 26, 14, 17)
 }
 
+#[cfg(target_os = "linux")]
 fn core_shield_half_width(y: i32) -> Option<i32> {
     shield_half_width(y, 8, 24, 10, 13)
 }
 
+#[cfg(target_os = "linux")]
 fn shield_half_width(y: i32, top: i32, bottom: i32, top_w: i32, body_w: i32) -> Option<i32> {
     if y < top || y > bottom {
         return None;
@@ -119,17 +134,20 @@ fn shield_half_width(y: i32, top: i32, bottom: i32, top_w: i32, body_w: i32) -> 
 }
 
 /// Handle for updating or shutting down the active `ksni` tray service.
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct TrayHandle {
     inner: ksni::Handle<BastionTray>,
 }
 
+#[cfg(target_os = "linux")]
 impl fmt::Debug for TrayHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrayHandle").field("is_closed", &self.inner.is_closed()).finish()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl TrayHandle {
     /// Replaces the tray summary and signals the desktop host to refresh icon/menu/title.
     pub async fn update_summary(&self, summary: TraySummary) {
@@ -146,6 +164,22 @@ impl TrayHandle {
     }
 }
 
+/// No-op tray handle on platforms without `StatusNotifierItem` support.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone)]
+pub struct TrayHandle;
+
+#[cfg(not(target_os = "linux"))]
+impl TrayHandle {
+    /// No-op tray summary update on platforms without a tray backend.
+    #[allow(clippy::unused_async, reason = "no-op stub matches async Linux TrayHandle signature")]
+    pub async fn update_summary(&self, _summary: TraySummary) {}
+
+    /// No-op tray shutdown on platforms without a tray backend.
+    #[allow(clippy::unused_async, reason = "no-op stub matches async Linux TrayHandle signature")]
+    pub async fn shutdown(&self) {}
+}
+
 /// Events emitted by the tray subscription into the iced application loop.
 #[derive(Debug, Clone)]
 pub enum TrayEvent {
@@ -157,12 +191,14 @@ pub enum TrayEvent {
 }
 
 /// `StatusNotifierItem` tray state for `bastion-gui`.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct BastionTray {
     pub summary: TraySummary,
     sender: UnboundedSender<TrayEvent>,
 }
 
+#[cfg(target_os = "linux")]
 impl BastionTray {
     /// Creates a new tray model forwarding user interactions to `sender`.
     pub fn new(summary: TraySummary, sender: UnboundedSender<TrayEvent>) -> Self {
@@ -170,6 +206,7 @@ impl BastionTray {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl ksni::Tray for BastionTray {
     fn id(&self) -> String {
         "bastion-gui".to_owned()
@@ -227,10 +264,18 @@ impl ksni::Tray for BastionTray {
 ///
 /// If no D-Bus session or `StatusNotifierWatcher` is available, emits
 /// [`TrayEvent::Unavailable`] and terminates cleanly without panicking.
+#[cfg(target_os = "linux")]
 pub fn tray_subscription() -> iced::Subscription<TrayEvent> {
     iced::Subscription::run(tray_stream)
 }
 
+/// No-op tray subscription on platforms without `StatusNotifierItem` support.
+#[cfg(not(target_os = "linux"))]
+pub fn tray_subscription() -> iced::Subscription<TrayEvent> {
+    iced::Subscription::none()
+}
+
+#[cfg(target_os = "linux")]
 fn tray_stream() -> impl iced::futures::Stream<Item = TrayEvent> {
     iced::stream::channel(32, async move |mut output| {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -255,10 +300,9 @@ fn tray_stream() -> impl iced::futures::Stream<Item = TrayEvent> {
 
 #[cfg(test)]
 mod tests {
-    use ksni::{MenuItem, Tray as _};
-
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn shield_icon_dimensions_and_distinct_states() {
         let states =
@@ -341,8 +385,10 @@ mod tests {
         assert_eq!(frozen.status_title(), "Bastion — Frozen (logout)");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn tray_menu_and_callbacks_emit_expected_events() {
+        use ksni::{MenuItem, Tray as _};
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tray = BastionTray::new(
             TraySummary {

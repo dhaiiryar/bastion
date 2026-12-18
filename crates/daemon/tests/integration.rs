@@ -1,5 +1,7 @@
 //! End-to-end integration tests driving a real `bastiond` process over Unix IPC.
 
+#![cfg(target_os = "linux")]
+
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

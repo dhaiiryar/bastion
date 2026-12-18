@@ -28,6 +28,8 @@ pub enum WebEnforcerKind {
     #[default]
     None,
     DnsNftables,
+    DnsPf,
+    DnsWfp,
     HostsFallback,
 }
 
@@ -298,6 +300,8 @@ pub enum AppEnforcerKind {
     None,
     Fanotify,
     ProcConnector,
+    MacosProcessMonitor,
+    WindowsProcessMonitor,
 }
 
 /// Snapshot of the application enforcer's current runtime state.
@@ -514,6 +518,8 @@ pub enum SessionLockerKind {
     #[default]
     None,
     Logind,
+    MacosSession,
+    WindowsSession,
 }
 
 /// Snapshot of the session locker's current runtime state.
@@ -586,6 +592,8 @@ pub enum WindowTrackerKind {
     Sway,
     Gnome,
     Kde,
+    Macos,
+    Windows,
 }
 
 impl WindowTrackerKind {
@@ -597,6 +605,8 @@ impl WindowTrackerKind {
             Self::Sway => "sway",
             Self::Gnome => "gnome",
             Self::Kde => "kde",
+            Self::Macos => "macos",
+            Self::Windows => "windows",
         }
     }
 }
@@ -681,6 +691,8 @@ mod tests {
         let cases = [
             (WebEnforcerKind::None, "\"none\""),
             (WebEnforcerKind::DnsNftables, "\"dns_nftables\""),
+            (WebEnforcerKind::DnsPf, "\"dns_pf\""),
+            (WebEnforcerKind::DnsWfp, "\"dns_wfp\""),
             (WebEnforcerKind::HostsFallback, "\"hosts_fallback\""),
         ];
 
@@ -884,6 +896,8 @@ mod tests {
             (AppEnforcerKind::None, "\"none\""),
             (AppEnforcerKind::Fanotify, "\"fanotify\""),
             (AppEnforcerKind::ProcConnector, "\"proc_connector\""),
+            (AppEnforcerKind::MacosProcessMonitor, "\"macos_process_monitor\""),
+            (AppEnforcerKind::WindowsProcessMonitor, "\"windows_process_monitor\""),
         ];
 
         for (kind, expected_json) in cases {
@@ -1097,7 +1111,12 @@ mod tests {
     fn session_locker_kind_defaults_and_round_trips() {
         assert_eq!(SessionLockerKind::default(), SessionLockerKind::None);
 
-        let cases = [(SessionLockerKind::None, "\"none\""), (SessionLockerKind::Logind, "\"logind\"")];
+        let cases = [
+            (SessionLockerKind::None, "\"none\""),
+            (SessionLockerKind::Logind, "\"logind\""),
+            (SessionLockerKind::MacosSession, "\"macos_session\""),
+            (SessionLockerKind::WindowsSession, "\"windows_session\""),
+        ];
 
         for (kind, expected_json) in cases {
             let json = serde_json::to_string(&kind).expect("serialize SessionLockerKind");
@@ -1201,6 +1220,8 @@ mod tests {
             (WindowTrackerKind::Sway, "sway", "\"sway\""),
             (WindowTrackerKind::Gnome, "gnome", "\"gnome\""),
             (WindowTrackerKind::Kde, "kde", "\"kde\""),
+            (WindowTrackerKind::Macos, "macos", "\"macos\""),
+            (WindowTrackerKind::Windows, "windows", "\"windows\""),
         ];
         for (kind, name, expected_json) in kinds {
             assert_eq!(kind.to_string(), name);

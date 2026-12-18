@@ -1,25 +1,18 @@
 //! Process identity inspection, SHA-256 caching, and blocked-process sweeping via `/proc`.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use bastion_core::AppIdentity;
 use bastion_platform::PlatformError;
-use ring::digest::{Context, SHA256};
+pub use bastion_platform_common::sha256::Sha256Cache;
 use rustix::process::{Pid, Signal, kill_process};
 use tracing::warn;
 
 use crate::app_policy::CompiledAppPolicy;
 use crate::desktop::extract_flatpak_run_app_id;
-
-const MAX_SHA256_CACHE_ENTRIES: usize = 4096;
-const HASH_READ_CHUNK_SIZE: usize = 64 * 1024;
-
-type CacheKey = (u64, u64, i64, i64, u64);
 
 /// Owned process identity attributes extracted from `/proc` or `fanotify` metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,70 +39,6 @@ impl OwnedAppIdentity {
             desktop_id: self.desktop_id.as_deref(),
         }
     }
-}
-
-/// Bounded in-memory SHA-256 cache keyed by `(dev, ino, mtime_sec, mtime_nsec, size)`.
-#[derive(Debug, Default)]
-pub struct Sha256Cache {
-    entries: HashMap<CacheKey, String>,
-}
-
-impl Sha256Cache {
-    /// Creates an empty [`Sha256Cache`].
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the number of cached digests.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if the cache contains no digests.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Returns the lowercase hex SHA-256 digest for `path`, reading and caching on miss.
-    pub fn get_or_hash(&mut self, path: &Path) -> Option<String> {
-        let mut file = File::open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-
-        let key: CacheKey = (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size());
-        if let Some(cached) = self.entries.get(&key) {
-            return Some(cached.clone());
-        }
-
-        let digest = compute_sha256_hex(&mut file)?;
-        if self.entries.len() >= MAX_SHA256_CACHE_ENTRIES {
-            self.entries.clear();
-        }
-        self.entries.insert(key, digest.clone());
-        Some(digest)
-    }
-}
-
-fn compute_sha256_hex(file: &mut File) -> Option<String> {
-    let mut ctx = Context::new(&SHA256);
-    let mut buf = vec![0u8; HASH_READ_CHUNK_SIZE];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => ctx.update(&buf[..n]),
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    let digest = ctx.finish();
-    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
-    for byte in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Some(hex)
 }
 
 /// Inspects process `pid` under `proc_root` to construct an [`OwnedAppIdentity`].
@@ -684,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_cache_computes_caches_and_bounds_entries() {
+    fn sha256_cache_integrates_with_process_inspection() {
         let dir = TempDir::new().expect("tempdir");
         let bin = dir.path().join("tool");
         fs::write(&bin, b"hello bastion").expect("write bin");
@@ -696,38 +625,13 @@ mod tests {
         symlink(&bin, p300.join("exe")).expect("exe");
 
         let id = inspect_process_in(dir.path(), 300, None, None, Some(&cache)).expect("inspect 300");
-        // SHA-256 of "hello bastion":
-        // echo -n "hello bastion" | sha256sum ->
-        let expected_digest = {
-            use std::fmt::Write as _;
-            let mut ctx = Context::new(&SHA256);
-            ctx.update(b"hello bastion");
-            let mut hex = String::with_capacity(64);
-            for b in ctx.finish().as_ref() {
-                let _ = write!(hex, "{b:02x}");
-            }
-            hex
-        };
+        let expected_digest = bastion_platform_common::sha256::hash_file_sha256(&bin).expect("hash file");
         assert_eq!(id.sha256.as_deref(), Some(expected_digest.as_str()));
         assert_eq!(cache.lock().expect("lock").len(), 1);
 
         // Second lookup hits cache even if called with explicit hash_file.
         let id2 = inspect_process_in(dir.path(), 300, None, Some(&bin), Some(&cache)).expect("inspect 300 again");
         assert_eq!(id2.sha256, id.sha256);
-        assert_eq!(cache.lock().expect("lock").len(), 1);
-
-        // Verify bound eviction when reaching MAX_SHA256_CACHE_ENTRIES.
-        {
-            let mut guard = cache.lock().expect("lock");
-            for i in 1..MAX_SHA256_CACHE_ENTRIES {
-                guard.entries.insert((0, i as u64, 0, 0, 0), "00".repeat(32));
-            }
-            assert_eq!(guard.len(), MAX_SHA256_CACHE_ENTRIES);
-        }
-        let bin2 = dir.path().join("tool2");
-        fs::write(&bin2, b"other").expect("write bin2");
-        let digest2 = cache.lock().expect("lock").get_or_hash(&bin2);
-        assert!(digest2.is_some());
         assert_eq!(cache.lock().expect("lock").len(), 1);
     }
 

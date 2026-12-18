@@ -18,12 +18,15 @@ use uuid::Uuid;
 
 use crate::framing::{read_native_message, write_native_message};
 
+#[cfg(target_os = "macos")]
+const SYSTEM_SOCKET_PATH: &str = "/var/run/bastiond/bastiond.sock";
+#[cfg(all(unix, not(target_os = "macos")))]
 const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
 
 #[derive(Debug, Parser)]
 #[command(name = "bastion-nmh", version, about = "Native Messaging Host bridge for bastiond")]
 struct Args {
-    /// Path to the bastiond Unix socket.
+    /// Path to the bastiond IPC socket.
     #[arg(long, env = "BASTIOND_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -249,6 +252,7 @@ const fn api_error_code(err: &ApiError) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn default_socket_path() -> PathBuf {
     let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
     if rustix::process::geteuid().is_root() {
@@ -270,6 +274,11 @@ fn default_socket_path() -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+fn default_socket_path() -> PathBuf {
+    PathBuf::from(r"\\.\pipe\bastiond")
+}
+
 fn detect_startup_browser(cli_browser: Option<BrowserKind>) -> Option<BrowserKind> {
     if cli_browser.is_some() {
         return cli_browser;
@@ -278,7 +287,15 @@ fn detect_startup_browser(cli_browser: Option<BrowserKind>) -> Option<BrowserKin
     {
         bastion_platform_linux::detect_parent_browser(std::process::id())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        bastion_platform_macos::detect_parent_browser(std::process::id())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        bastion_platform_windows::detect_parent_browser(std::process::id())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -324,20 +341,6 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bastion_core::StatsError;
-    use bastion_ipc::{
-        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus, PROTOCOL_VERSION,
-        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus, read_frame, server_handshake,
-        write_frame,
-    };
-    use jiff::Timestamp;
-    use tempfile::TempDir;
-    use tokio::io::BufReader;
-    use tokio::net::UnixListener;
-
     use super::*;
 
     #[test]
@@ -445,6 +448,25 @@ mod tests {
         assert_eq!(err_val, serde_json::json!({ "type": "error", "code": "invalid_message", "message": "bad json" }));
         assert_eq!(serde_json::from_value::<NmhResponse>(err_val).expect("round-trip err"), err_no_id);
     }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bastion_core::StatsError;
+    use bastion_ipc::{
+        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus, PROTOCOL_VERSION,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus, read_frame, server_handshake,
+        write_frame,
+    };
+    use jiff::Timestamp;
+    use tempfile::TempDir;
+    use tokio::io::BufReader;
+    use tokio::net::UnixListener;
+
+    use super::*;
 
     fn spawn_mock_daemon(socket_path: &std::path::Path) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = UnixListener::bind(socket_path).expect("bind mock daemon");

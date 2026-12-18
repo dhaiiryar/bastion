@@ -1,6 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ipc", "crates/platform", "crates/platform-linux", "crates/daemon", "crates/cli", "crates/nmh", "crates/gui", "crates/pam"]
+members = [
+    "crates/core",
+    "crates/ipc",
+    "crates/platform",
+    "crates/platform-common",
+    "crates/platform-linux",
+    "crates/platform-macos",
+    "crates/platform-windows",
+    "crates/daemon",
+    "crates/cli",
+    "crates/nmh",
+    "crates/gui",
+    "crates/pam",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,7 +25,10 @@ publish = false
 bastion-core = { path = "crates/core" }
 bastion-ipc = { path = "crates/ipc" }
 bastion-platform = { path = "crates/platform" }
+bastion-platform-common = { path = "crates/platform-common" }
 bastion-platform-linux = { path = "crates/platform-linux" }
+bastion-platform-macos = { path = "crates/platform-macos" }
+bastion-platform-windows = { path = "crates/platform-windows" }
 
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }

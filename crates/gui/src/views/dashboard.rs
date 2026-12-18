@@ -4,7 +4,6 @@ use bastion_ipc::{
     AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus,
     SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerStatus,
 };
-use bastion_platform::ActiveWindowTracker as _;
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -178,6 +177,8 @@ fn view_web_enforcer(web: &WebEnforcerStatus) -> Element<'_, Message> {
     let kind = match web.kind {
         WebEnforcerKind::None => "none",
         WebEnforcerKind::DnsNftables => "dns_nftables",
+        WebEnforcerKind::DnsPf => "dns_pf",
+        WebEnforcerKind::DnsWfp => "dns_wfp",
         WebEnforcerKind::HostsFallback => "hosts_fallback",
     };
     let badge = active_badge(web.active);
@@ -261,6 +262,8 @@ fn view_app_enforcer(app: &AppEnforcerStatus) -> Element<'_, Message> {
         AppEnforcerKind::None => "none",
         AppEnforcerKind::Fanotify => "fanotify",
         AppEnforcerKind::ProcConnector => "proc_connector",
+        AppEnforcerKind::MacosProcessMonitor => "macos_process_monitor",
+        AppEnforcerKind::WindowsProcessMonitor => "windows_process_monitor",
     };
 
     let mut body = column![

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Apple entitlements template for signed and notarized macOS distribution.
+  Both Endpoint Security and Network Extension entitlements require explicit
+  approval and provisioning profiles from Apple Developer before signing.
+-->
+<plist version="1.0">
+<dict>
+  <!-- Endpoint Security client entitlement for tamper-resistant process enforcement -->
+  <key>com.apple.developer.endpoint-security.client</key>
+  <true/>
+  <!-- Network Extension entitlements for system-level DNS proxy and content filtering -->
+  <key>com.apple.developer.networking.networkextension</key>
+  <array>
+    <string>dns-proxy</string>
+    <string>content-filter-provider</string>
+  </array>
+</dict>
+</plist>

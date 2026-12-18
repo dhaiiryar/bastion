@@ -1007,12 +1007,9 @@ pub(crate) fn count_locked_blocks<'a>(blocks: impl IntoIterator<Item = &'a Block
     blocks.into_iter().filter(|block| is_block_locked(block, ctx)).count()
 }
 
-/// Reads the kernel's per-boot UUID from `/proc/sys/kernel/random/boot_id`.
+/// Reads the platform's per-boot identifier.
 pub fn read_boot_id() -> Result<String> {
-    let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    let trimmed = raw.trim().to_owned();
-    anyhow::ensure!(!trimmed.is_empty(), "/proc/sys/kernel/random/boot_id was empty");
-    Ok(trimmed)
+    crate::platform::read_boot_id()
 }
 
 #[cfg(test)]

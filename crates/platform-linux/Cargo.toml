@@ -9,18 +9,17 @@ publish.workspace = true
 [dependencies]
 bastion-core.workspace = true
 bastion-platform.workspace = true
-hickory-proto.workspace = true
+bastion-platform-common.workspace = true
 libc.workspace = true
-ring.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2 = { workspace = true, features = ["all"] }
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+hickory-proto.workspace = true
 jiff.workspace = true
 uuid.workspace = true
 

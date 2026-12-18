@@ -186,7 +186,7 @@ impl<R: WindowCommandRunner> LinuxWindowTracker<R> {
 impl<R: WindowCommandRunner> ActiveWindowTracker for LinuxWindowTracker<R> {
     fn active_window(&self) -> Result<Option<ActiveWindow>, PlatformError> {
         match self.kind {
-            WindowTrackerKind::None => Ok(None),
+            WindowTrackerKind::None | WindowTrackerKind::Macos | WindowTrackerKind::Windows => Ok(None),
             WindowTrackerKind::Hyprland => self.active_window_hyprland(),
             WindowTrackerKind::Sway => self.active_window_sway(),
             WindowTrackerKind::X11 => self.active_window_x11(),
@@ -197,7 +197,9 @@ impl<R: WindowCommandRunner> ActiveWindowTracker for LinuxWindowTracker<R> {
 
     fn status(&self) -> WindowTrackerStatus {
         let detail = match self.kind {
-            WindowTrackerKind::None => "no supported Linux desktop window tracker detected",
+            WindowTrackerKind::None | WindowTrackerKind::Macos | WindowTrackerKind::Windows => {
+                "no supported Linux desktop window tracker detected"
+            }
             WindowTrackerKind::Hyprland => "hyprland (hyprctl activewindow)",
             WindowTrackerKind::Sway => "sway (swaymsg get_tree)",
             WindowTrackerKind::X11 => "x11 (xprop)",

@@ -22,7 +22,7 @@ use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(name = "bastionctl", version, about = "Command-line client for bastiond")]
 struct Cli {
-    /// Path to the bastiond Unix socket.
+    /// Path to the bastiond IPC socket.
     #[arg(long, env = "BASTIOND_SOCKET", global = true)]
     socket: Option<PathBuf>,
 
@@ -326,8 +326,12 @@ enum LockAction {
     },
 }
 
+#[cfg(target_os = "macos")]
+const SYSTEM_SOCKET_PATH: &str = "/var/run/bastiond/bastiond.sock";
+#[cfg(all(unix, not(target_os = "macos")))]
 const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
 
+#[cfg(unix)]
 fn default_socket_path() -> PathBuf {
     let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
     if rustix::process::geteuid().is_root() {
@@ -347,6 +351,11 @@ fn default_socket_path() -> PathBuf {
     } else {
         dev_path
     }
+}
+
+#[cfg(windows)]
+fn default_socket_path() -> PathBuf {
+    PathBuf::from(r"\\.\pipe\bastiond")
 }
 
 #[tokio::main]
@@ -849,6 +858,8 @@ fn format_session_locker(locker: &SessionLockerStatus) -> String {
     let kind = match locker.kind {
         SessionLockerKind::None => "none",
         SessionLockerKind::Logind => "logind",
+        SessionLockerKind::MacosSession => "macos_session",
+        SessionLockerKind::WindowsSession => "windows_session",
     };
     let state = if locker.active { "active" } else { "inactive" };
     let mut parts = vec![format!("{kind} ({state})")];
@@ -918,6 +929,8 @@ fn format_app_enforcer(app: &AppEnforcerStatus) -> String {
         AppEnforcerKind::None => "none",
         AppEnforcerKind::Fanotify => "fanotify",
         AppEnforcerKind::ProcConnector => "proc_connector",
+        AppEnforcerKind::MacosProcessMonitor => "macos_process_monitor",
+        AppEnforcerKind::WindowsProcessMonitor => "windows_process_monitor",
     };
     let state = if app.active { "active" } else { "inactive" };
     let mut parts = vec![format!("{kind} ({state})")];
@@ -985,6 +998,8 @@ fn format_web_enforcer(web: &WebEnforcerStatus) -> String {
     let kind = match web.kind {
         WebEnforcerKind::None => "none",
         WebEnforcerKind::DnsNftables => "dns_nftables",
+        WebEnforcerKind::DnsPf => "dns_pf",
+        WebEnforcerKind::DnsWfp => "dns_wfp",
         WebEnforcerKind::HostsFallback => "hosts_fallback",
     };
     let state = if web.active { "active" } else { "inactive" };
@@ -1773,5 +1788,79 @@ mod tests {
         let status_out = format_status(&status);
         assert!(status_out.contains("window:  hyprland (active), hyprctl activewindow"));
         assert!(status_out.contains("limits:  2 active allowances, 1 active breaks"));
+    }
+
+    #[test]
+    fn formats_macos_and_windows_enforcer_variants() {
+        use bastion_ipc::WindowTrackerKind;
+
+        let pf = WebEnforcerStatus {
+            kind: WebEnforcerKind::DnsPf,
+            active: true,
+            dns_listen_addr: Some("127.0.0.1:53535".to_owned()),
+            detail: Some("pf anchor active".to_owned()),
+        };
+        assert_eq!(format_web_enforcer(&pf), "dns_pf (active), dns=127.0.0.1:53535, pf anchor active");
+
+        let wfp = WebEnforcerStatus {
+            kind: WebEnforcerKind::DnsWfp,
+            active: true,
+            dns_listen_addr: Some("127.0.0.1:53535".to_owned()),
+            detail: Some("WFP rules active".to_owned()),
+        };
+        assert_eq!(format_web_enforcer(&wfp), "dns_wfp (active), dns=127.0.0.1:53535, WFP rules active");
+
+        let mac_app = AppEnforcerStatus {
+            kind: AppEnforcerKind::MacosProcessMonitor,
+            active: true,
+            blocked_exec_count: 2,
+            detail: Some("ps monitor".to_owned()),
+        };
+        assert_eq!(format_app_enforcer(&mac_app), "macos_process_monitor (active), blocked_execs=2, ps monitor");
+
+        let win_app = AppEnforcerStatus {
+            kind: AppEnforcerKind::WindowsProcessMonitor,
+            active: true,
+            blocked_exec_count: 4,
+            detail: Some("Win32 monitor".to_owned()),
+        };
+        assert_eq!(format_app_enforcer(&win_app), "windows_process_monitor (active), blocked_execs=4, Win32 monitor");
+
+        let mac_session = SessionLockerStatus {
+            kind: SessionLockerKind::MacosSession,
+            active: true,
+            mode: Some(FrozenMode::Lock),
+            relock_count: 1,
+            terminated_session_count: 0,
+            detail: Some("CGSession".to_owned()),
+        };
+        assert_eq!(
+            format_session_locker(&mac_session),
+            "macos_session (active), mode=lock, relocks=1, terminated=0, CGSession"
+        );
+
+        let win_session = SessionLockerStatus {
+            kind: SessionLockerKind::WindowsSession,
+            active: true,
+            mode: Some(FrozenMode::Logout),
+            relock_count: 0,
+            terminated_session_count: 2,
+            detail: Some("logoff".to_owned()),
+        };
+        assert_eq!(
+            format_session_locker(&win_session),
+            "windows_session (active), mode=logout, relocks=0, terminated=2, logoff"
+        );
+
+        let mac_wt =
+            WindowTrackerStatus { kind: WindowTrackerKind::Macos, active: true, detail: Some("osascript".to_owned()) };
+        assert_eq!(format_window_tracker(&mac_wt), "macos (active), osascript");
+
+        let win_wt = WindowTrackerStatus {
+            kind: WindowTrackerKind::Windows,
+            active: true,
+            detail: Some("GetForegroundWindow".to_owned()),
+        };
+        assert_eq!(format_window_tracker(&win_wt), "windows (active), GetForegroundWindow");
     }
 }
