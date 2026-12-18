@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, Result};
 use bastion_ipc::{IpcError, Request, read_frame, server_handshake, write_frame};
 use bastion_platform::{
-    AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError, TamperGuard,
-    TamperGuardStatus, WebBlocker, WebEnforcerStatus,
+    AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError, SessionLocker,
+    SessionLockerStatus, TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
 };
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::state::DaemonState;
@@ -23,6 +23,7 @@ pub(crate) struct Enforcers {
     pub(crate) browser_policy: Arc<dyn BrowserPolicyEnforcer>,
     pub(crate) app: Arc<dyn AppBlocker>,
     pub(crate) tamper: Arc<dyn TamperGuard>,
+    pub(crate) session_locker: Arc<dyn SessionLocker>,
 }
 
 struct SuppressGuard<'a>(&'a dyn TamperGuard);
@@ -54,24 +55,27 @@ pub(crate) async fn sync_policy(
 ) -> Result<(), PlatformError> {
     let _apply_guard = apply_lock.lock().await;
     let _suppress = SuppressGuard::new(enforcers.tamper.as_ref());
-    let (snapshot, has_locked_blocks) = {
+    let (snapshot, active_frozen, has_protections) = {
         let guard = state.lock().expect("daemon state mutex poisoned");
         let snapshot = guard.policy_snapshot();
-        let has_locked_blocks = guard.has_locked_blocks();
+        let active_frozen = guard.active_frozen().cloned();
+        let has_protections = guard.has_active_protections();
         if let Err(err) = guard.persist_clock_anchor() {
             warn!(error = %err, "failed to persist clock anchor");
         }
-        (snapshot, has_locked_blocks)
+        (snapshot, active_frozen, has_protections)
     };
     let has_active_web_blocks = snapshot.has_active_web_blocks();
     let web_ref = Arc::clone(&enforcers.web);
     let browser_ref = Arc::clone(&enforcers.browser_policy);
     let app_ref = Arc::clone(&enforcers.app);
     let tamper_ref = Arc::clone(&enforcers.tamper);
+    let session_locker_ref = Arc::clone(&enforcers.session_locker);
     tokio::task::spawn_blocking(move || {
         let web_apply = web_ref.apply(&snapshot);
         let browser_apply = browser_ref.apply(has_active_web_blocks);
         let app_apply = app_ref.apply(&snapshot);
+        let session_apply = session_locker_ref.apply(active_frozen.as_ref());
         if web_apply.is_err()
             && let Err(err) = &browser_apply
         {
@@ -82,12 +86,18 @@ pub(crate) async fn sync_policy(
         {
             warn!(error = %err, "app enforcer apply also failed");
         }
+        if (web_apply.is_err() || browser_apply.is_err() || app_apply.is_err())
+            && let Err(err) = &session_apply
+        {
+            warn!(error = %err, "session locker apply also failed");
+        }
         web_apply?;
         browser_apply?;
         app_apply?;
+        session_apply?;
 
         let managed_paths = collect_managed_paths(web_ref.as_ref(), browser_ref.as_ref());
-        if let Err(err) = tamper_ref.update_targets(&managed_paths, has_locked_blocks) {
+        if let Err(err) = tamper_ref.update_targets(&managed_paths, has_protections) {
             warn!(error = %err, "failed to update tamper guard targets");
         }
         Ok(())
@@ -104,14 +114,14 @@ pub(crate) async fn repair_policy(
 ) -> Result<bool, PlatformError> {
     let _apply_guard = apply_lock.lock().await;
     let _suppress = SuppressGuard::new(enforcers.tamper.as_ref());
-    let (snapshot, has_locked_blocks) = {
+    let (snapshot, has_protections) = {
         let guard = state.lock().expect("daemon state mutex poisoned");
         let snapshot = guard.policy_snapshot();
-        let has_locked_blocks = guard.has_locked_blocks();
+        let has_protections = guard.has_active_protections();
         if let Err(err) = guard.persist_clock_anchor() {
             warn!(error = %err, "failed to persist clock anchor");
         }
-        (snapshot, has_locked_blocks)
+        (snapshot, has_protections)
     };
     let has_active_web_blocks = snapshot.has_active_web_blocks();
     let web_ref = Arc::clone(&enforcers.web);
@@ -128,13 +138,13 @@ pub(crate) async fn repair_policy(
         let web_repaired = web_repair?;
         let browser_repaired = browser_repair?;
         let repaired = web_repaired || browser_repaired;
-        if repaired || has_locked_blocks {
+        if repaired || has_protections {
             if repaired {
                 tamper_ref.record_repair();
                 warn!(web_repaired, browser_repaired, "repaired tampered enforcement state");
             }
             let managed_paths = collect_managed_paths(web_ref.as_ref(), browser_ref.as_ref());
-            if let Err(err) = tamper_ref.update_targets(&managed_paths, has_locked_blocks) {
+            if let Err(err) = tamper_ref.update_targets(&managed_paths, has_protections) {
                 warn!(error = %err, "failed to refresh tamper guard targets");
             }
         }
@@ -149,6 +159,7 @@ pub async fn serve(
     state: Arc<Mutex<DaemonState>>,
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
+    schedule_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     if let Some(parent) = socket_path.parent()
@@ -178,8 +189,9 @@ pub async fn serve(
                         let state = Arc::clone(&state);
                         let enforcers = enforcers.clone();
                         let apply_lock = Arc::clone(&apply_lock);
+                        let schedule_notify = Arc::clone(&schedule_notify);
                         tokio::spawn(async move {
-                            handle_connection(stream, state, enforcers, apply_lock).await;
+                            handle_connection(stream, state, enforcers, apply_lock, schedule_notify).await;
                         });
                     }
                     Err(err) => {
@@ -210,6 +222,7 @@ async fn handle_connection(
     state: Arc<Mutex<DaemonState>>,
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
+    schedule_notify: Arc<Notify>,
 ) {
     let peer_uid = match stream.peer_cred() {
         Ok(cred) => {
@@ -247,26 +260,37 @@ async fn handle_connection(
             }
         };
 
-        let (web_status, browser_status, app_status, tamper_status) = if matches!(request, Request::Status) {
-            (
-                enforcers.web.status(),
-                enforcers.browser_policy.status(),
-                enforcers.app.status(),
-                enforcers.tamper.status(),
-            )
-        } else {
-            (
-                WebEnforcerStatus::default(),
-                BrowserPolicyStatus::default(),
-                AppEnforcerStatus::default(),
-                TamperGuardStatus::default(),
-            )
-        };
+        let (web_status, browser_status, app_status, tamper_status, session_locker_status) =
+            if matches!(request, Request::Status) {
+                (
+                    enforcers.web.status(),
+                    enforcers.browser_policy.status(),
+                    enforcers.app.status(),
+                    enforcers.tamper.status(),
+                    enforcers.session_locker.status(),
+                )
+            } else {
+                (
+                    WebEnforcerStatus::default(),
+                    BrowserPolicyStatus::default(),
+                    AppEnforcerStatus::default(),
+                    TamperGuardStatus::default(),
+                    SessionLockerStatus::default(),
+                )
+            };
 
         let state_ref = Arc::clone(&state);
         let (response, mutated) = match tokio::task::spawn_blocking(move || {
             let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
-            guard.handle(request, peer_uid, web_status, browser_status, app_status, tamper_status)
+            guard.handle(
+                request,
+                peer_uid,
+                web_status,
+                browser_status,
+                app_status,
+                tamper_status,
+                session_locker_status,
+            )
         })
         .await
         {
@@ -277,8 +301,11 @@ async fn handle_connection(
             }
         };
 
-        if mutated && let Err(err) = sync_policy(&state, &enforcers, &apply_lock).await {
-            error!(error = %err, "failed to apply policy after mutation");
+        if mutated {
+            if let Err(err) = sync_policy(&state, &enforcers, &apply_lock).await {
+                error!(error = %err, "failed to apply policy after mutation");
+            }
+            schedule_notify.notify_one();
         }
 
         if let Err(err) = write_frame(&mut write_half, &response).await {
@@ -292,10 +319,10 @@ async fn handle_connection(
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use bastion_core::{Block, BlockSettings, Lock, PolicySnapshot};
+    use bastion_core::{Block, BlockSettings, FrozenMode, FrozenSession, Lock, PolicySnapshot};
     use bastion_platform::{
-        ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer, TamperGuard, TamperGuardStatus, WebBlocker,
-        WebEnforcerStatus,
+        ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer, NoopSessionLocker, SessionLockerKind, TamperGuard,
+        TamperGuardStatus, WebBlocker, WebEnforcerStatus,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -402,6 +429,7 @@ mod tests {
             browser_policy: Arc::new(NoopBrowserPolicyEnforcer::new()),
             app: Arc::new(NoopAppBlocker::new()),
             tamper: Arc::clone(&tamper) as Arc<dyn TamperGuard>,
+            session_locker: Arc::new(NoopSessionLocker::new()),
         };
         let apply_lock = Arc::new(AsyncMutex::new(()));
 
@@ -435,6 +463,7 @@ mod tests {
             browser_policy: Arc::new(NoopBrowserPolicyEnforcer::new()),
             app: Arc::new(NoopAppBlocker::new()),
             tamper: Arc::new(MockTamperGuard::default()),
+            session_locker: Arc::new(NoopSessionLocker::new()),
         };
         let apply_lock = Arc::new(AsyncMutex::new(()));
 
@@ -443,5 +472,72 @@ mod tests {
         let ro = Store::open_read_only(&db).unwrap().unwrap();
         let anchor = ro.load_clock_anchor().unwrap().unwrap();
         assert_eq!(anchor.high_water_wall_secs, 1_800_000_120);
+    }
+
+    #[derive(Debug, Default)]
+    struct MockSessionLocker {
+        applied: Mutex<Vec<Option<FrozenSession>>>,
+    }
+
+    impl SessionLocker for MockSessionLocker {
+        fn apply(&self, frozen: Option<&FrozenSession>) -> Result<(), PlatformError> {
+            self.applied.lock().expect("mock lock").push(frozen.cloned());
+            Ok(())
+        }
+
+        fn shutdown(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn status(&self) -> SessionLockerStatus {
+            SessionLockerStatus { kind: SessionLockerKind::Logind, ..SessionLockerStatus::default() }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_policy_applies_frozen_session_and_protects_tamper_targets() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.db");
+        let managed_path = tmp.path().join("hosts");
+        let store = Store::open(&db).unwrap();
+        let frozen = FrozenSession {
+            mode: FrozenMode::Lock,
+            started_at: Timestamp::from_second(1_800_000_000).unwrap(),
+            end: Timestamp::from_second(1_800_003_600).unwrap(),
+            allowed_apps: Vec::new(),
+        };
+        store.save_frozen_session(&frozen).unwrap();
+
+        let clock_guard = Arc::new(MockClockGuard::new(1_800_000_100, 100));
+        let clock = Arc::new(ClockTracker::new(clock_guard, "boot-frozen-sync".to_owned(), None));
+        let state = Arc::new(Mutex::new(
+            DaemonState::load_with_config(
+                store,
+                "boot-frozen-sync".to_owned(),
+                clock,
+                HeartbeatConfig::default(),
+                false,
+            )
+            .unwrap(),
+        ));
+
+        let tamper = Arc::new(MockTamperGuard::default());
+        let session_locker = Arc::new(MockSessionLocker::default());
+        let enforcers = Enforcers {
+            web: Arc::new(MockWebBlocker {
+                managed: vec![managed_path.clone()],
+                repaired_next: AtomicBool::new(false),
+            }),
+            browser_policy: Arc::new(NoopBrowserPolicyEnforcer::new()),
+            app: Arc::new(NoopAppBlocker::new()),
+            tamper: Arc::clone(&tamper) as Arc<dyn TamperGuard>,
+            session_locker: Arc::clone(&session_locker) as Arc<dyn SessionLocker>,
+        };
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+
+        sync_policy(&state, &enforcers, &apply_lock).await.unwrap();
+
+        assert_eq!(session_locker.applied.lock().unwrap().as_slice(), &[Some(frozen)]);
+        assert_eq!(tamper.update_calls.lock().unwrap().as_slice(), &[(vec![managed_path], true, true)]);
     }
 }

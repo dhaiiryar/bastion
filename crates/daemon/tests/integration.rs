@@ -7,9 +7,13 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bastion_core::schedule::MINUTES_PER_DAY;
-use bastion_core::{Block, BlockSettings, Lock, Mode, PolicyError, Schedule, TimeSlot, Weakening, Weekday};
+use bastion_core::{
+    Block, BlockSettings, FrozenError, FrozenMode, FrozenSession, Lock, Mode, PolicyError, Schedule, TimeSlot,
+    Weakening, Weekday,
+};
 use bastion_ipc::{
-    ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, LockInfo, LockSpec, Request, Response, WebEnforcerKind,
+    ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response,
+    SessionLockerKind, WebEnforcerKind,
 };
 use bastion_platform::ClockGuard as _;
 use bastion_platform_linux::{BEGIN_MARKER, BoottimeClockGuard};
@@ -1187,4 +1191,429 @@ async fn locked_shutdown_preserves_managed_files_on_disk() {
     assert!(hosts_after.contains("0.0.0.0 reddit.com"));
     assert!(hosts_after.contains(BEGIN_MARKER));
     assert!(chrome_policy.exists());
+}
+
+#[tokio::test]
+async fn frozen_lock_extends_and_rejects_weakening() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-frozen-1"),
+        ["--session-locker", "none", "--app-enforcer", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // Initially inactive.
+    let Response::Frozen(initial) = client.call(&Request::GetFrozen).await.unwrap() else {
+        panic!("expected Frozen response");
+    };
+    assert_eq!(initial, FrozenStatus::default());
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected Status response");
+    };
+    assert!(!status.frozen.active);
+    assert_eq!(status.session_locker.kind, SessionLockerKind::None);
+
+    // Start Lock mode for 1h.
+    let Response::Frozen(started) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Lock,
+            duration_secs: Some(3600),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    assert!(started.active);
+    assert_eq!(started.mode, Some(FrozenMode::Lock));
+    let first_end = started.end.expect("end timestamp");
+    assert!(started.remaining_secs > 0);
+
+    // Cancel while active is rejected.
+    let cancel_resp = client.call(&Request::CancelFrozen).await.unwrap();
+    assert!(matches!(
+        cancel_resp,
+        Response::Error { error: ApiError::Frozen { source: FrozenError::ActiveUntil { .. } } }
+    ));
+
+    // Mode change while active is rejected.
+    let mode_resp = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Logout,
+            duration_secs: Some(7200),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        mode_resp,
+        Response::Error {
+            error: ApiError::Frozen {
+                source: FrozenError::CannotChangeModeWhileActive {
+                    current: FrozenMode::Lock,
+                    proposed: FrozenMode::Logout,
+                }
+            }
+        }
+    ));
+
+    // Shortening duration while active is rejected.
+    let shorten_resp = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Lock,
+            duration_secs: Some(60),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        shorten_resp,
+        Response::Error { error: ApiError::Frozen { source: FrozenError::CannotShorten { .. } } }
+    ));
+
+    // Extending duration succeeds.
+    let Response::Frozen(extended) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Lock,
+            duration_secs: Some(7200),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    assert!(extended.end.expect("extended end") > first_end);
+
+    // Lock mode allows CheckLogin for normal users (only Logout mode denies logins).
+    let login_resp = client
+        .call(&Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: Some("login".to_owned()) })
+        .await
+        .unwrap();
+    assert_eq!(login_resp, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn frozen_session_persists_across_restart_and_blocks_check_locks() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-frozen-persist"),
+        ["--session-locker", "none", "--app-enforcer", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::Frozen(started) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Lock,
+            duration_secs: Some(3600),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    let end = started.end.expect("end timestamp");
+
+    // Online --check-locks returns exit code 1 during active Frozen session.
+    assert_eq!(run_check_locks(&socket, &db, "boot-frozen-persist").await.code(), Some(1));
+
+    // Stop daemon -> offline --check-locks returns exit code 1.
+    drop(client);
+    daemon.stop_gracefully().await;
+    assert_eq!(run_check_locks(&socket, &db, "boot-frozen-persist").await.code(), Some(1));
+
+    // Restart daemon and verify Frozen session persists and still rejects CancelFrozen.
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-frozen-persist"),
+        ["--session-locker", "none", "--app-enforcer", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::Frozen(reloaded) = client.call(&Request::GetFrozen).await.unwrap() else {
+        panic!("expected Frozen response");
+    };
+    assert!(reloaded.active);
+    assert_eq!(reloaded.mode, Some(FrozenMode::Lock));
+    assert_eq!(reloaded.end, Some(end));
+
+    let cancel_after_restart = client.call(&Request::CancelFrozen).await.unwrap();
+    assert!(matches!(
+        cancel_after_restart,
+        Response::Error { error: ApiError::Frozen { source: FrozenError::ActiveUntil { .. } } }
+    ));
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn frozen_logout_denies_normal_login_allows_root_and_clears_after_expiry() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-frozen-logout"),
+        ["--session-locker", "none", "--app-enforcer", "none", "--schedule-tick-secs", "1"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::Frozen(started) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Logout,
+            duration_secs: Some(300),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    let end = started.end.expect("end timestamp");
+
+    let denied = client
+        .call(&Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: Some("sshd".to_owned()) })
+        .await
+        .unwrap();
+    assert!(matches!(
+        denied,
+        Response::LoginCheck { allowed: false, reason: Some(_), frozen_until: Some(ts) } if ts == end
+    ));
+
+    for root_req in [
+        Request::CheckLogin { username: "root".to_owned(), uid: None, service: Some("sshd".to_owned()) },
+        Request::CheckLogin { username: "rescue".to_owned(), uid: Some(0), service: Some("tty1".to_owned()) },
+    ] {
+        let allowed = client.call(&root_req).await.unwrap();
+        assert_eq!(allowed, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+    }
+
+    drop(client);
+    daemon.stop_gracefully().await;
+
+    // Test natural expiry of a short-lived Frozen session in a separate DB.
+    let tmp2 = TempDir::new().unwrap();
+    let socket2 = tmp2.path().join("bastiond-exp.sock");
+    let db2 = tmp2.path().join("state-exp.db");
+    let daemon2 = DaemonProcess::spawn_with_args(
+        &socket2,
+        &db2,
+        Some("boot-frozen-exp"),
+        ["--session-locker", "none", "--app-enforcer", "none", "--schedule-tick-secs", "1"],
+    )
+    .await;
+    let mut client2 = Client::connect(&socket2).await.unwrap();
+
+    let Response::Frozen(short) = client2
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Logout,
+            duration_secs: Some(1),
+            until: None,
+            allowed_apps: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    assert!(short.active);
+
+    // Wait for expiry (effective_now advances in whole seconds, so 2.5s guarantees expiration).
+    let mut expired = false;
+    for _ in 0..30 {
+        let Response::Frozen(status) = client2.call(&Request::GetFrozen).await.unwrap() else {
+            panic!("expected Frozen response");
+        };
+        if !status.active {
+            expired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(expired, "short frozen session did not expire in time");
+
+    let after_expiry = client2
+        .call(&Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: None })
+        .await
+        .unwrap();
+    assert_eq!(after_expiry, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+    assert_eq!(run_check_locks(&socket2, &db2, "boot-frozen-exp").await.code(), Some(0));
+
+    let Response::Frozen(cleared) = client2.call(&Request::CancelFrozen).await.unwrap() else {
+        panic!("expected Frozen response");
+    };
+    assert_eq!(cleared, FrozenStatus::default());
+
+    drop(client2);
+    daemon2.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn frozen_allowlist_filters_check_app_and_rejects_weakening() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-frozen-allow"),
+        ["--session-locker", "none", "--app-enforcer", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::Frozen(started) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Allowlist,
+            duration_secs: Some(3600),
+            until: None,
+            allowed_apps: vec!["firefox".parse().unwrap(), "alacritty".parse().unwrap()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    assert!(started.active);
+    assert_eq!(started.mode, Some(FrozenMode::Allowlist));
+
+    // Allowlist mode still permits normal user logins.
+    let login_resp = client
+        .call(&Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: None })
+        .await
+        .unwrap();
+    assert_eq!(login_resp, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+
+    assert_app_allowed(&mut client, check_app_req(Some("/usr/bin/firefox"), None, None, None, None, None, None)).await;
+    assert_app_allowed(&mut client, check_app_req(None, Some("alacritty"), None, None, None, None, None)).await;
+
+    let Response::AppCheck { blocked, matched_blocks, matched_block_names } =
+        client.call(&check_app_req(Some("/usr/games/steam"), None, None, None, None, None, None)).await.unwrap()
+    else {
+        panic!("expected AppCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+    assert_eq!(matched_block_names, vec!["Frozen Turkey (allowlist)"]);
+
+    // Adding an allowed app weakens the allowlist and must be rejected.
+    let weaken_resp = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Allowlist,
+            duration_secs: Some(7200),
+            until: None,
+            allowed_apps: vec!["firefox".parse().unwrap(), "alacritty".parse().unwrap(), "steam".parse().unwrap()],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        weaken_resp,
+        Response::Error { error: ApiError::Frozen { source: FrozenError::CannotWeakenAllowlist } }
+    ));
+
+    // Tightening the allowlist and extending duration succeeds.
+    let Response::Frozen(tightened) = client
+        .call(&Request::StartFrozen {
+            mode: FrozenMode::Allowlist,
+            duration_secs: Some(7200),
+            until: None,
+            allowed_apps: vec!["firefox".parse().unwrap()],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Frozen response");
+    };
+    assert_eq!(tightened.allowed_apps, vec!["firefox".parse().unwrap()]);
+
+    let Response::AppCheck { blocked, matched_block_names, .. } =
+        client.call(&check_app_req(None, Some("alacritty"), None, None, None, None, None)).await.unwrap()
+    else {
+        panic!("expected AppCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_block_names, vec!["Frozen Turkey (allowlist)"]);
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn check_locks_handles_offline_frozen_session_expiry() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("missing.sock");
+    let db = tmp.path().join("state.db");
+    let boot_id = "boot-frozen-offline";
+
+    let now = Timestamp::now().as_second();
+    let boottime_anchor_secs =
+        i64::try_from(BoottimeClockGuard::new().boottime().expect("read CLOCK_BOOTTIME").as_secs())
+            .expect("boottime fits i64");
+
+    {
+        let store = Store::open(&db).unwrap();
+        store
+            .save_clock_anchor(&PersistedClockAnchor {
+                boot_id: boot_id.to_owned(),
+                wall_anchor_secs: now - 30,
+                boottime_anchor_secs,
+                high_water_wall_secs: now - 30,
+            })
+            .unwrap();
+        store
+            .save_frozen_session(&FrozenSession {
+                mode: FrozenMode::Lock,
+                started_at: Timestamp::from_second(now - 60).unwrap(),
+                end: Timestamp::from_second(now - 5).unwrap(),
+                allowed_apps: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    assert_eq!(run_check_locks(&socket, &db, boot_id).await.code(), Some(0));
+
+    {
+        let store = Store::open(&db).unwrap();
+        store
+            .save_frozen_session(&FrozenSession {
+                mode: FrozenMode::Logout,
+                started_at: Timestamp::from_second(now - 10).unwrap(),
+                end: Timestamp::from_second(now + 3600).unwrap(),
+                allowed_apps: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    assert_eq!(run_check_locks(&socket, &db, boot_id).await.code(), Some(1));
 }

@@ -1,8 +1,11 @@
 //! Versioned IPC protocol types shared between `bastiond` and its clients.
 
-use bastion_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
+use bastion_core::{
+    AppRule, Block, BlockId, BlockSettings, FrozenError, FrozenMode, Lock, LockError, PolicyError, ValidationError,
+};
 use bastion_platform::{
-    AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, TamperGuardStatus, WebEnforcerStatus,
+    AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, SessionLockerStatus, TamperGuardStatus,
+    WebEnforcerStatus,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -110,6 +113,22 @@ pub enum ClientProof {
     },
 }
 
+/// Runtime status of the daemon's Frozen Turkey session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenStatus {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FrozenMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<Timestamp>,
+    #[serde(default)]
+    pub remaining_secs: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<AppRule>,
+}
+
 /// Summary returned by [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -130,6 +149,10 @@ pub struct DaemonStatus {
     pub clock_guard: ClockGuardStatus,
     #[serde(default)]
     pub tamper_guard: TamperGuardStatus,
+    #[serde(default)]
+    pub frozen: FrozenStatus,
+    #[serde(default)]
+    pub session_locker: SessionLockerStatus,
 }
 
 /// Request sent from a client to `bastiond`.
@@ -201,6 +224,24 @@ pub enum Request {
         #[serde(default)]
         desktop_id: Option<String>,
     },
+    StartFrozen {
+        mode: FrozenMode,
+        #[serde(default)]
+        duration_secs: Option<i64>,
+        #[serde(default)]
+        until: Option<Timestamp>,
+        #[serde(default)]
+        allowed_apps: Vec<AppRule>,
+    },
+    GetFrozen,
+    CancelFrozen,
+    CheckLogin {
+        username: String,
+        #[serde(default)]
+        uid: Option<u32>,
+        #[serde(default)]
+        service: Option<String>,
+    },
 }
 
 /// Response sent from `bastiond` to a client.
@@ -209,15 +250,50 @@ pub enum Request {
 #[expect(clippy::large_enum_variant, reason = "keep Status(DaemonStatus) unboxed for ergonomics and IPC API stability")]
 pub enum Response {
     Status(DaemonStatus),
-    Blocks { blocks: Vec<BlockInfo> },
+    Blocks {
+        blocks: Vec<BlockInfo>,
+    },
     Block(BlockInfo),
-    Deleted { id: BlockId },
-    RandomTextChallenge { challenge_id: Uuid, block_id: BlockId, text: String },
-    DomainCheck { host: String, blocked: bool, matched_blocks: Vec<BlockId> },
-    UrlCheck { url: String, blocked: bool, matched_blocks: Vec<BlockId>, matched_block_names: Vec<String> },
-    HeartbeatAck { server_time: Timestamp, active_web_blocks: bool, next_heartbeat_secs: u64 },
-    AppCheck { blocked: bool, matched_blocks: Vec<BlockId>, matched_block_names: Vec<String> },
-    Error { error: ApiError },
+    Deleted {
+        id: BlockId,
+    },
+    RandomTextChallenge {
+        challenge_id: Uuid,
+        block_id: BlockId,
+        text: String,
+    },
+    DomainCheck {
+        host: String,
+        blocked: bool,
+        matched_blocks: Vec<BlockId>,
+    },
+    UrlCheck {
+        url: String,
+        blocked: bool,
+        matched_blocks: Vec<BlockId>,
+        matched_block_names: Vec<String>,
+    },
+    HeartbeatAck {
+        server_time: Timestamp,
+        active_web_blocks: bool,
+        next_heartbeat_secs: u64,
+    },
+    AppCheck {
+        blocked: bool,
+        matched_blocks: Vec<BlockId>,
+        matched_block_names: Vec<String>,
+    },
+    Frozen(FrozenStatus),
+    LoginCheck {
+        allowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frozen_until: Option<Timestamp>,
+    },
+    Error {
+        error: ApiError,
+    },
 }
 
 /// Structured error returned by the daemon over IPC.
@@ -242,6 +318,11 @@ pub enum ApiError {
     Policy {
         #[from]
         source: PolicyError,
+    },
+    #[error("frozen error: {source}")]
+    Frozen {
+        #[from]
+        source: FrozenError,
     },
     #[error("random-text challenge not found or already used")]
     ChallengeNotFound,

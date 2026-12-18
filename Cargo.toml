@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ipc", "crates/platform", "crates/platform-linux", "crates/daemon", "crates/cli", "crates/nmh", "crates/gui"]
+members = ["crates/core", "crates/ipc", "crates/platform", "crates/platform-linux", "crates/daemon", "crates/cli", "crates/nmh", "crates/gui", "crates/pam"]
 
 [workspace.package]
 version = "0.1.0"

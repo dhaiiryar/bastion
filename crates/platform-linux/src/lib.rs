@@ -12,6 +12,7 @@ pub mod hosts;
 pub mod immutable;
 pub mod nftables;
 pub mod proc_connector;
+pub mod session_locker;
 mod sys_poll;
 pub mod tamper;
 
@@ -26,7 +27,7 @@ use tokio::runtime::{Handle, RuntimeFlavor};
 pub use app_identity::{
     OwnedAppIdentity, ProcessKiller, Sha256Cache, SignalProcessKiller, inspect_process_in, sweep_blocked_processes_in,
 };
-pub use app_policy::CompiledAppPolicy;
+pub use app_policy::{CompiledAppPolicy, is_essential_system_binary};
 pub use browser_policy::{
     BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID, DEFAULT_FIREFOX_EXTENSION_ID, DEFAULT_NMH_BINARY_PATH,
     DEFAULT_NMH_HOST_NAME, LinuxBrowserPolicyEnforcer,
@@ -45,6 +46,7 @@ pub use nftables::{
     render_teardown,
 };
 pub use proc_connector::{ProcConnectorAppBlocker, build_mcast_op_packet, parse_proc_exec_pids};
+pub use session_locker::{LogindRunner, LogindSession, LogindSessionLocker, SystemLogindRunner};
 pub use tamper::LinuxTamperGuard;
 
 /// Linux [`WebBlocker`] combining a local [`DnsForwarder`] sinkhole with an [`NftablesFirewall`].

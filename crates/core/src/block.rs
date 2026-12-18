@@ -126,7 +126,7 @@ impl BlockSettings {
     }
 }
 
-fn dedup_in_order<T: PartialEq + Clone>(items: &mut Vec<T>) {
+pub(crate) fn dedup_in_order<T: PartialEq + Clone>(items: &mut Vec<T>) {
     let mut seen: Vec<T> = Vec::with_capacity(items.len());
     items.retain(|item| {
         if seen.contains(item) {

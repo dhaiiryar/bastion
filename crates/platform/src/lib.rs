@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bastion_core::PolicySnapshot;
+use bastion_core::{FrozenMode, FrozenSession, PolicySnapshot};
 use serde::{Deserialize, Serialize};
 
 /// Errors returned by platform enforcement backends.
@@ -507,6 +507,74 @@ impl TamperGuard for NoopTamperGuard {
     }
 }
 
+/// Active session-locking enforcement mechanism reported by a platform backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLockerKind {
+    #[default]
+    None,
+    Logind,
+}
+
+/// Snapshot of the session locker's current runtime state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLockerStatus {
+    pub kind: SessionLockerKind,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FrozenMode>,
+    #[serde(default)]
+    pub relock_count: u64,
+    #[serde(default)]
+    pub terminated_session_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Platform backend responsible for enforcing session lock or logout during frozen sessions.
+pub trait SessionLocker: Send + Sync + fmt::Debug {
+    /// Applies the given active frozen session, or clears session enforcement when `None`.
+    fn apply(&self, frozen: Option<&FrozenSession>) -> Result<(), PlatformError>;
+
+    /// Tears down all session enforcement state created by this backend.
+    fn shutdown(&self) -> Result<(), PlatformError>;
+
+    /// Returns the current runtime status of the session locker.
+    fn status(&self) -> SessionLockerStatus;
+}
+
+/// No-op [`SessionLocker`] implementation used when session locking is disabled or unsupported.
+#[derive(Debug, Default)]
+pub struct NoopSessionLocker {
+    detail: Option<String>,
+}
+
+impl NoopSessionLocker {
+    /// Creates a [`NoopSessionLocker`] with no detail message.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopSessionLocker`] reporting the given detail message in [`SessionLocker::status`].
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { detail: Some(detail.into()) }
+    }
+}
+
+impl SessionLocker for NoopSessionLocker {
+    fn apply(&self, _frozen: Option<&FrozenSession>) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn status(&self) -> SessionLockerStatus {
+        SessionLockerStatus { detail: self.detail.clone(), ..SessionLockerStatus::default() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +995,104 @@ mod tests {
         assert_eq!(
             detailed.status(),
             TamperGuardStatus { detail: Some("tamper guard disabled".to_owned()), ..TamperGuardStatus::default() }
+        );
+    }
+
+    #[test]
+    fn session_locker_kind_defaults_and_round_trips() {
+        assert_eq!(SessionLockerKind::default(), SessionLockerKind::None);
+
+        let cases = [(SessionLockerKind::None, "\"none\""), (SessionLockerKind::Logind, "\"logind\"")];
+
+        for (kind, expected_json) in cases {
+            let json = serde_json::to_string(&kind).expect("serialize SessionLockerKind");
+            assert_eq!(json, expected_json);
+            let decoded: SessionLockerKind = serde_json::from_str(&json).expect("deserialize SessionLockerKind");
+            assert_eq!(decoded, kind);
+        }
+    }
+
+    #[test]
+    fn session_locker_status_defaults_skips_none_and_round_trips() {
+        let default_status = SessionLockerStatus::default();
+        assert_eq!(default_status.kind, SessionLockerKind::None);
+        assert!(!default_status.active);
+        assert_eq!(default_status.mode, None);
+        assert_eq!(default_status.relock_count, 0);
+        assert_eq!(default_status.terminated_session_count, 0);
+        assert_eq!(default_status.detail, None);
+
+        let json = serde_json::to_value(&default_status).expect("serialize default SessionLockerStatus");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "none",
+                "active": false,
+                "relock_count": 0,
+                "terminated_session_count": 0
+            })
+        );
+        assert!(json.get("mode").is_none());
+        assert!(json.get("detail").is_none());
+
+        let decoded: SessionLockerStatus =
+            serde_json::from_value(json).expect("deserialize default SessionLockerStatus");
+        assert_eq!(decoded, default_status);
+
+        // Legacy / minimal payload missing defaulted fields deserializes cleanly.
+        let legacy_json = serde_json::json!({ "kind": "logind", "active": true });
+        let legacy_decoded: SessionLockerStatus =
+            serde_json::from_value(legacy_json).expect("deserialize legacy SessionLockerStatus");
+        assert_eq!(
+            legacy_decoded,
+            SessionLockerStatus {
+                kind: SessionLockerKind::Logind,
+                active: true,
+                mode: None,
+                relock_count: 0,
+                terminated_session_count: 0,
+                detail: None,
+            }
+        );
+
+        let full_status = SessionLockerStatus {
+            kind: SessionLockerKind::Logind,
+            active: true,
+            mode: Some(FrozenMode::Lock),
+            relock_count: 3,
+            terminated_session_count: 1,
+            detail: Some("logind session locker active".to_owned()),
+        };
+        let full_json = serde_json::to_string(&full_status).expect("serialize full SessionLockerStatus");
+        let full_decoded: SessionLockerStatus =
+            serde_json::from_str(&full_json).expect("deserialize full SessionLockerStatus");
+        assert_eq!(full_decoded, full_status);
+    }
+
+    #[test]
+    fn noop_session_locker_behavior() {
+        let session: FrozenSession = serde_json::from_value(serde_json::json!({
+            "mode": "lock",
+            "started_at": "1970-01-01T00:01:40Z",
+            "end": "1970-01-01T00:03:20Z"
+        }))
+        .expect("deserialize FrozenSession");
+
+        let locker = NoopSessionLocker::new();
+        assert!(locker.apply(Some(&session)).is_ok());
+        assert!(locker.apply(None).is_ok());
+        assert!(locker.shutdown().is_ok());
+        assert_eq!(locker.status(), SessionLockerStatus::default());
+
+        let detailed = NoopSessionLocker::with_detail("session locker disabled");
+        assert!(detailed.apply(Some(&session)).is_ok());
+        assert!(detailed.shutdown().is_ok());
+        assert_eq!(
+            detailed.status(),
+            SessionLockerStatus {
+                detail: Some("session locker disabled".to_owned()),
+                ..SessionLockerStatus::default()
+            }
         );
     }
 }

@@ -222,6 +222,7 @@ const fn api_error_code(err: &ApiError) -> &'static str {
         ApiError::Lock { .. } => "lock_error",
         ApiError::Policy { .. } => "policy_error",
         ApiError::ChallengeNotFound => "challenge_not_found",
+        ApiError::Frozen { .. } => "frozen_error",
         ApiError::UnsupportedVersion { .. } => "unsupported_version",
         ApiError::Internal { .. } => "internal_error",
     }
@@ -306,8 +307,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bastion_ipc::{
-        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION, TamperGuardStatus,
-        WebEnforcerStatus, read_frame, server_handshake, write_frame,
+        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus, PROTOCOL_VERSION,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, read_frame, server_handshake, write_frame,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -427,6 +428,8 @@ mod tests {
                             app_enforcer: AppEnforcerStatus::default(),
                             clock_guard: ClockGuardStatus::default(),
                             tamper_guard: TamperGuardStatus::default(),
+                            frozen: FrozenStatus::default(),
+                            session_locker: SessionLockerStatus::default(),
                         }),
                         other => panic!("unexpected IPC request: {other:?}"),
                     };

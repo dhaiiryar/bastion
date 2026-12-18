@@ -7,13 +7,18 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bastion_core::{
-    AppIdentity, Block, BlockId, Context, Lock, LockError, PolicySnapshot, Proof, check_change, rules::normalize_host,
+    AppIdentity, Block, BlockId, Context, FrozenError, FrozenMode, FrozenSession, Lock, LockError, PolicySnapshot,
+    Proof, check_change, rules::normalize_host,
 };
-use bastion_ipc::{ApiError, BlockInfo, ClientProof, DaemonStatus, LockSpec, PROTOCOL_VERSION, Request, Response};
+use bastion_ipc::{
+    ApiError, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION, Request, Response,
+};
 use bastion_platform::{
-    AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, TamperGuardStatus, WebEnforcerStatus,
+    AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, SessionLockerStatus, TamperGuardStatus,
+    WebEnforcerStatus,
 };
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
+use tracing::info;
 use uuid::Uuid;
 
 use crate::clock::ClockTracker;
@@ -32,6 +37,7 @@ struct PendingChallenge {
 #[derive(Debug)]
 pub struct DaemonState {
     blocks: HashMap<BlockId, Block>,
+    frozen: Option<FrozenSession>,
     challenges: HashMap<Uuid, PendingChallenge>,
     store: Store,
     boot_id: String,
@@ -62,11 +68,13 @@ impl DaemonState {
         for block in store.load_all()? {
             blocks.insert(block.id, block);
         }
+        let frozen = store.load_frozen_session()?;
         if store.load_clock_anchor()?.is_none() {
             store.save_clock_anchor(&clock.persisted_anchor())?;
         }
         Ok(Self {
             blocks,
+            frozen,
             challenges: HashMap::new(),
             store,
             boot_id,
@@ -89,6 +97,37 @@ impl DaemonState {
         self.locked_block_count() > 0
     }
 
+    pub fn effective_now(&self) -> Timestamp {
+        self.clock.effective_now()
+    }
+
+    pub fn active_frozen(&self) -> Option<&FrozenSession> {
+        self.frozen.as_ref().filter(|s| s.is_active(self.clock.effective_now()))
+    }
+
+    pub fn has_active_frozen(&self) -> bool {
+        self.active_frozen().is_some()
+    }
+
+    pub fn frozen_status(&self) -> FrozenStatus {
+        let now = self.clock.effective_now();
+        match self.frozen.as_ref().filter(|s| s.is_active(now)) {
+            Some(s) => FrozenStatus {
+                active: true,
+                mode: Some(s.mode),
+                started_at: Some(s.started_at),
+                end: Some(s.end),
+                remaining_secs: s.remaining_secs(now),
+                allowed_apps: s.allowed_apps.clone(),
+            },
+            None => FrozenStatus::default(),
+        }
+    }
+
+    pub fn has_active_protections(&self) -> bool {
+        self.has_locked_blocks() || self.has_active_frozen()
+    }
+
     pub fn persist_clock_anchor(&self) -> Result<()> {
         self.store.save_clock_anchor(&self.clock.persisted_anchor())
     }
@@ -104,9 +143,10 @@ impl DaemonState {
     pub fn policy_snapshot(&self) -> PolicySnapshot {
         let ctx = self.now_context();
         let blocks: Vec<Block> = self.blocks.values().cloned().collect();
-        PolicySnapshot::from_blocks(&blocks, ctx.local)
+        PolicySnapshot::from_blocks_and_frozen(&blocks, ctx.local, self.active_frozen(), ctx.now)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "collects per-enforcer status snapshots alongside the request")]
     pub fn handle(
         &mut self,
         request: Request,
@@ -115,8 +155,17 @@ impl DaemonState {
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
+        session_locker: SessionLockerStatus,
     ) -> (Response, bool) {
-        match self.try_handle(request, peer_uid, web_enforcer, browser_policy, app_enforcer, tamper_guard) {
+        match self.try_handle(
+            request,
+            peer_uid,
+            web_enforcer,
+            browser_policy,
+            app_enforcer,
+            tamper_guard,
+            session_locker,
+        ) {
             Ok(result) => result,
             Err(error) => (Response::Error { error }, false),
         }
@@ -126,6 +175,7 @@ impl DaemonState {
         Context { now: self.clock.effective_now(), local: self.clock.effective_local(), boot_id: &self.boot_id }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "collects per-enforcer status snapshots alongside the request")]
     fn try_handle(
         &mut self,
         request: Request,
@@ -134,11 +184,13 @@ impl DaemonState {
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
+        session_locker: SessionLockerStatus,
     ) -> Result<(Response, bool), ApiError> {
         match request {
-            Request::Status => {
-                Ok((self.handle_status(web_enforcer, browser_policy, app_enforcer, tamper_guard), false))
-            }
+            Request::Status => Ok((
+                self.handle_status(web_enforcer, browser_policy, app_enforcer, tamper_guard, session_locker),
+                false,
+            )),
             Request::ListBlocks => Ok((self.handle_list_blocks(), false)),
             Request::GetBlock { id } => self.handle_get_block(id).map(|r| (r, false)),
             Request::CreateBlock { settings, lock } => self.handle_create_block(settings, lock).map(|r| (r, true)),
@@ -165,6 +217,14 @@ impl DaemonState {
                     desktop_id.as_deref(),
                 )
                 .map(|r| (r, false)),
+            Request::StartFrozen { mode, duration_secs, until, allowed_apps } => {
+                self.handle_start_frozen(mode, duration_secs, until, allowed_apps)
+            }
+            Request::GetFrozen => Ok((Response::Frozen(self.frozen_status()), false)),
+            Request::CancelFrozen => self.handle_cancel_frozen(),
+            Request::CheckLogin { username, uid, service } => {
+                Ok((self.handle_check_login(&username, uid, service.as_deref()), false))
+            }
         }
     }
 
@@ -174,6 +234,7 @@ impl DaemonState {
         browser_policy: BrowserPolicyStatus,
         app_enforcer: AppEnforcerStatus,
         tamper_guard: TamperGuardStatus,
+        session_locker: SessionLockerStatus,
     ) -> Response {
         let ctx = self.now_context();
         let mut active_block_count = 0usize;
@@ -206,6 +267,8 @@ impl DaemonState {
             app_enforcer,
             clock_guard: self.clock.status(),
             tamper_guard,
+            frozen: self.frozen_status(),
+            session_locker,
         })
     }
 
@@ -269,10 +332,94 @@ impl DaemonState {
         let identity = AppIdentity { exe: exe_path, comm, sha256, flatpak_id, snap_name, appimage_path, desktop_id };
         let snapshot = self.policy_snapshot();
         let blocks = snapshot.blocking_blocks_for_app(&identity);
-        let blocked = !blocks.is_empty();
+        let blocked_by_frozen = snapshot.is_blocked_by_frozen_allowlist(&identity);
+        let blocked = !blocks.is_empty() || blocked_by_frozen;
         let matched_blocks = blocks.iter().map(|b| b.id).collect();
-        let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
+        let mut matched_block_names: Vec<String> = blocks.iter().map(|b| b.settings.name.clone()).collect();
+        if blocked_by_frozen {
+            matched_block_names.push("Frozen Turkey (allowlist)".to_owned());
+        }
         Ok(Response::AppCheck { blocked, matched_blocks, matched_block_names })
+    }
+
+    fn handle_start_frozen(
+        &mut self,
+        mode: FrozenMode,
+        duration_secs: Option<i64>,
+        until: Option<Timestamp>,
+        allowed_apps: Vec<bastion_core::AppRule>,
+    ) -> Result<(Response, bool), ApiError> {
+        let now = self.clock.effective_now();
+        let end = match (duration_secs, until) {
+            (Some(d), None) => {
+                if d <= 0 {
+                    return Err(FrozenError::InvalidDuration.into());
+                }
+                now.checked_add(SignedDuration::from_secs(d))
+                    .map_err(|e| ApiError::InvalidInput { message: format!("frozen duration overflow: {e}") })?
+            }
+            (None, Some(end)) => {
+                if end <= now {
+                    return Err(FrozenError::EndInPast.into());
+                }
+                end
+            }
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(ApiError::InvalidInput {
+                    message: "exactly one of duration_secs or until must be provided".to_owned(),
+                });
+            }
+        };
+
+        let mut proposed = FrozenSession { mode, started_at: now, end, allowed_apps };
+        proposed.normalize();
+        proposed.validate()?;
+        if let Some(existing) = &self.frozen {
+            existing.check_replace(&proposed, now)?;
+        }
+
+        self.store.save_frozen_session(&proposed).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        self.frozen = Some(proposed);
+        Ok((Response::Frozen(self.frozen_status()), true))
+    }
+
+    fn handle_cancel_frozen(&mut self) -> Result<(Response, bool), ApiError> {
+        let now = self.clock.effective_now();
+        if let Some(existing) = &self.frozen {
+            existing.check_cancel(now)?;
+        }
+        self.store.clear_frozen_session().map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        self.frozen = None;
+        Ok((Response::Frozen(FrozenStatus::default()), true))
+    }
+
+    fn handle_check_login(&self, username: &str, uid: Option<u32>, service: Option<&str>) -> Response {
+        if username == "root" || uid == Some(0) {
+            return Response::LoginCheck { allowed: true, reason: None, frozen_until: None };
+        }
+        let now = self.clock.effective_now();
+        if let Some(active) = self.frozen.as_ref().filter(|s| s.is_active(now))
+            && active.mode == FrozenMode::Logout
+        {
+            let remaining = active.remaining_secs(now);
+            info!(
+                username = %username,
+                uid = ?uid,
+                service = ?service,
+                frozen_until = %active.end,
+                remaining_secs = remaining,
+                "denying login during active frozen logout session"
+            );
+            return Response::LoginCheck {
+                allowed: false,
+                reason: Some(format!(
+                    "Frozen Turkey (logout mode) active until {} ({remaining}s remaining)",
+                    active.end
+                )),
+                frozen_until: Some(active.end),
+            };
+        }
+        Response::LoginCheck { allowed: true, reason: None, frozen_until: None }
     }
 
     fn handle_browser_heartbeat(
@@ -484,7 +631,9 @@ mod tests {
 
     use bastion_core::BlockSettings;
     use bastion_ipc::{AppEnforcerKind, BrowserKind, Request, Response};
-    use bastion_platform::{AppEnforcerStatus, BrowserPolicyStatus, ClockGuard, WebEnforcerStatus};
+    use bastion_platform::{
+        AppEnforcerStatus, BrowserPolicyStatus, ClockGuard, SessionLockerKind, SessionLockerStatus, WebEnforcerStatus,
+    };
 
     use super::*;
     use crate::clock::test_support::MockClockGuard;
@@ -504,6 +653,7 @@ mod tests {
             BrowserPolicyStatus::default(),
             AppEnforcerStatus::default(),
             TamperGuardStatus::default(),
+            SessionLockerStatus::default(),
         )
     }
 
@@ -628,6 +778,14 @@ mod tests {
             repair_count: 4,
             detail: Some("inotify active".to_owned()),
         };
+        let expected_session_locker = SessionLockerStatus {
+            kind: SessionLockerKind::Logind,
+            active: false,
+            mode: None,
+            relock_count: 0,
+            terminated_session_count: 0,
+            detail: Some("systemd-logind idle".to_owned()),
+        };
         let (status_resp, mutated) = state.handle(
             Request::Status,
             1000,
@@ -635,6 +793,7 @@ mod tests {
             BrowserPolicyStatus::default(),
             expected_app_status.clone(),
             expected_tamper_status.clone(),
+            expected_session_locker.clone(),
         );
         assert!(!mutated);
         let Response::Status(status) = status_resp else {
@@ -642,6 +801,7 @@ mod tests {
         };
         assert_eq!(status.app_enforcer, expected_app_status);
         assert_eq!(status.tamper_guard, expected_tamper_status);
+        assert_eq!(status.session_locker, expected_session_locker);
     }
 
     #[test]
@@ -695,5 +855,202 @@ mod tests {
             handle_req(&mut state, Request::Unlock { id: created.id, proof: ClientProof::None });
         assert!(mutated);
         assert!(matches!(unlock_resp, Response::Block(b) if !b.locked));
+    }
+
+    #[test]
+    fn frozen_validation_logout_and_expiry() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state.db");
+        let store = Store::open(&db_path).expect("open store");
+        let base_wall = 1_800_000_000i64;
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-frozen".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-frozen".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        // Invalid StartFrozen inputs.
+        for bad_req in [
+            Request::StartFrozen { mode: FrozenMode::Lock, duration_secs: None, until: None, allowed_apps: vec![] },
+            Request::StartFrozen {
+                mode: FrozenMode::Lock,
+                duration_secs: Some(60),
+                until: Some(Timestamp::from_second(base_wall + 60).unwrap()),
+                allowed_apps: vec![],
+            },
+        ] {
+            let (resp, mutated) = handle_req(&mut state, bad_req);
+            assert!(!mutated);
+            assert!(matches!(resp, Response::Error { error: ApiError::InvalidInput { .. } }));
+        }
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::StartFrozen { mode: FrozenMode::Lock, duration_secs: Some(0), until: None, allowed_apps: vec![] },
+        );
+        assert!(matches!(resp, Response::Error { error: ApiError::Frozen { source: FrozenError::InvalidDuration } }));
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::StartFrozen {
+                mode: FrozenMode::Lock,
+                duration_secs: None,
+                until: Some(Timestamp::from_second(base_wall).unwrap()),
+                allowed_apps: vec![],
+            },
+        );
+        assert!(matches!(resp, Response::Error { error: ApiError::Frozen { source: FrozenError::EndInPast } }));
+
+        // Start Logout mode and verify CheckLogin.
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::StartFrozen {
+                mode: FrozenMode::Logout,
+                duration_secs: Some(120),
+                until: None,
+                allowed_apps: vec![],
+            },
+        );
+        assert!(mutated);
+        let Response::Frozen(status) = resp else {
+            panic!("expected frozen status");
+        };
+        assert!(status.active);
+        assert_eq!(status.mode, Some(FrozenMode::Logout));
+        assert_eq!(status.remaining_secs, 120);
+        assert!(state.has_active_protections());
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: Some("sshd".to_owned()) },
+        );
+        assert!(matches!(
+            resp,
+            Response::LoginCheck { allowed: false, reason: Some(_), frozen_until: Some(end) }
+                if end == Timestamp::from_second(base_wall + 120).unwrap()
+        ));
+
+        for root_req in [
+            Request::CheckLogin { username: "root".to_owned(), uid: None, service: None },
+            Request::CheckLogin { username: "admin".to_owned(), uid: Some(0), service: None },
+        ] {
+            let (resp, _) = handle_req(&mut state, root_req);
+            assert_eq!(resp, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+        }
+
+        // Cancel while active is rejected.
+        let (resp, mutated) = handle_req(&mut state, Request::CancelFrozen);
+        assert!(!mutated);
+        assert!(matches!(
+            resp,
+            Response::Error { error: ApiError::Frozen { source: FrozenError::ActiveUntil { .. } } }
+        ));
+
+        // Advance time past expiry -> login allowed and cancel succeeds.
+        guard.wall_secs.store(base_wall + 120, Ordering::Release);
+        guard.boottime_secs.store(220, Ordering::Release);
+        assert!(!state.has_active_frozen());
+        assert!(!state.has_active_protections());
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CheckLogin { username: "alice".to_owned(), uid: Some(1000), service: None },
+        );
+        assert_eq!(resp, Response::LoginCheck { allowed: true, reason: None, frozen_until: None });
+
+        let (resp, mutated) = handle_req(&mut state, Request::CancelFrozen);
+        assert!(mutated);
+        assert_eq!(resp, Response::Frozen(FrozenStatus::default()));
+    }
+
+    #[test]
+    fn frozen_allowlist_check_app_and_replacement() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-allow.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-frozen".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-frozen".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::StartFrozen {
+                mode: FrozenMode::Allowlist,
+                duration_secs: Some(300),
+                until: None,
+                allowed_apps: vec!["firefox".parse().unwrap(), "alacritty".parse().unwrap()],
+            },
+        );
+        assert!(mutated);
+        assert!(matches!(resp, Response::Frozen(FrozenStatus { active: true, mode: Some(FrozenMode::Allowlist), .. })));
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CheckApp {
+                exe: Some("/usr/bin/firefox".to_owned()),
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            },
+        );
+        assert_eq!(resp, Response::AppCheck { blocked: false, matched_blocks: vec![], matched_block_names: vec![] });
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CheckApp {
+                exe: Some("/usr/games/steam".to_owned()),
+                name: None,
+                sha256: None,
+                flatpak_id: None,
+                snap_name: None,
+                appimage: None,
+                desktop_id: None,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::AppCheck {
+                blocked: true,
+                matched_blocks: vec![],
+                matched_block_names: vec!["Frozen Turkey (allowlist)".to_owned()],
+            }
+        );
+
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::StartFrozen {
+                mode: FrozenMode::Allowlist,
+                duration_secs: Some(600),
+                until: None,
+                allowed_apps: vec!["firefox".parse().unwrap(), "steam".parse().unwrap()],
+            },
+        );
+        assert!(matches!(
+            resp,
+            Response::Error { error: ApiError::Frozen { source: FrozenError::CannotWeakenAllowlist } }
+        ));
+
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::StartFrozen {
+                mode: FrozenMode::Allowlist,
+                duration_secs: Some(600),
+                until: None,
+                allowed_apps: vec!["firefox".parse().unwrap()],
+            },
+        );
+        assert!(mutated);
+        let Response::Frozen(extended) = resp else {
+            panic!("expected frozen status");
+        };
+        assert_eq!(extended.remaining_secs, 600);
+        assert_eq!(extended.allowed_apps, vec!["firefox".parse().unwrap()]);
     }
 }

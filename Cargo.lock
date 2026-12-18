@@ -434,6 +434,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bastion-pam"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "bastion-platform"
 version = "0.1.0"
 dependencies = [

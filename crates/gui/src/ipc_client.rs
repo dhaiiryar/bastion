@@ -3,8 +3,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use bastion_core::{BlockId, BlockSettings, PolicyError, Protection};
-use bastion_ipc::{ApiError, BlockInfo, Client, ClientProof, DaemonStatus, LockSpec, Request, Response};
+use bastion_core::{AppRule, BlockId, BlockSettings, FrozenMode, PolicyError, Protection};
+use bastion_ipc::{ApiError, BlockInfo, Client, ClientProof, DaemonStatus, FrozenStatus, LockSpec, Request, Response};
 use uuid::Uuid;
 
 const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
@@ -242,12 +242,36 @@ pub async fn check_app(socket: &Path, req: Request) -> Result<Response, String> 
     }
 }
 
+/// Starts or extends a Frozen Turkey session on `bastiond`.
+pub async fn start_frozen(
+    socket: impl AsRef<Path>,
+    mode: FrozenMode,
+    duration_secs: i64,
+    allowed_apps: Vec<AppRule>,
+) -> Result<FrozenStatus, String> {
+    let mut client = connect(socket.as_ref()).await?;
+    let req = Request::StartFrozen { mode, duration_secs: Some(duration_secs), until: None, allowed_apps };
+    match call(&mut client, &req).await? {
+        Response::Frozen(status) => Ok(status),
+        other => Err(unexpected_response(&other)),
+    }
+}
+
+/// Clears an expired Frozen Turkey session record on `bastiond`.
+pub async fn cancel_frozen(socket: impl AsRef<Path>) -> Result<FrozenStatus, String> {
+    let mut client = connect(socket.as_ref()).await?;
+    match call(&mut client, &Request::CancelFrozen).await? {
+        Response::Frozen(status) => Ok(status),
+        other => Err(unexpected_response(&other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bastion_core::Mode;
     use bastion_ipc::{
         ApiError, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, LockInfo, PROTOCOL_VERSION,
-        TamperGuardStatus, WebEnforcerStatus, read_frame, server_handshake, write_frame,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, read_frame, server_handshake, write_frame,
     };
     use jiff::Timestamp;
     use tokio::io::BufReader;
@@ -269,6 +293,8 @@ mod tests {
             app_enforcer: AppEnforcerStatus::default(),
             clock_guard: ClockGuardStatus::default(),
             tamper_guard: TamperGuardStatus::default(),
+            frozen: FrozenStatus::default(),
+            session_locker: SessionLockerStatus::default(),
         }
     }
 
@@ -586,5 +612,60 @@ mod tests {
         let missing = dir.path().join("missing-update.sock");
         let conn_err = update_block(&missing, id, settings, ClientProof::None).await.unwrap_err();
         assert!(matches!(conn_err, UpdateBlockError::Other(msg) if msg.contains("failed to connect to bastiond at")));
+    }
+
+    #[tokio::test]
+    async fn frozen_operations_round_trip_and_handle_errors() {
+        use bastion_core::FrozenError;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // start_frozen round-trip
+        let sock = dir.path().join("start-frozen.sock");
+        let allowed = vec!["firefox".parse().unwrap()];
+        let expected_status = FrozenStatus {
+            active: true,
+            mode: Some(FrozenMode::Allowlist),
+            started_at: Some(Timestamp::from_second(100).unwrap()),
+            end: Some(Timestamp::from_second(1900).unwrap()),
+            remaining_secs: 1800,
+            allowed_apps: allowed.clone(),
+        };
+        let resp_status = expected_status.clone();
+        let expected_allowed = allowed.clone();
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(
+                req,
+                Request::StartFrozen {
+                    mode: FrozenMode::Allowlist,
+                    duration_secs: Some(1800),
+                    until: None,
+                    allowed_apps: expected_allowed,
+                }
+            );
+            vec![Response::Frozen(resp_status)]
+        });
+        assert_eq!(start_frozen(&sock, FrozenMode::Allowlist, 1800, allowed).await.unwrap(), expected_status);
+        srv.await.unwrap();
+
+        // cancel_frozen round-trip (success when expired/inactive)
+        let sock = dir.path().join("cancel-frozen.sock");
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::CancelFrozen);
+            vec![Response::Frozen(FrozenStatus::default())]
+        });
+        assert_eq!(cancel_frozen(&sock).await.unwrap(), FrozenStatus::default());
+        srv.await.unwrap();
+
+        // cancel_frozen error propagation when still active
+        let sock = dir.path().join("cancel-frozen-err.sock");
+        let srv = spawn_mock_server(&sock, move |_| async move {
+            vec![Response::Error {
+                error: ApiError::Frozen { source: FrozenError::ActiveUntil { end: Timestamp::UNIX_EPOCH } },
+            }]
+        });
+        let err = cancel_frozen(&sock).await.unwrap_err();
+        assert!(err.contains("frozen session is active until"));
+        srv.await.unwrap();
     }
 }
