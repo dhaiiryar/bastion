@@ -36,6 +36,8 @@ pub enum Weakening {
     ScheduleReduced,
     ScheduleLockRemoved,
     LockWeakened,
+    AllowanceWeakened,
+    BreaksWeakened,
 }
 
 impl fmt::Display for Weakening {
@@ -50,6 +52,8 @@ impl fmt::Display for Weakening {
             Self::ScheduleReduced => f.write_str("reducing the schedule"),
             Self::ScheduleLockRemoved => f.write_str("removing the schedule lock"),
             Self::LockWeakened => f.write_str("weakening or removing the lock"),
+            Self::AllowanceWeakened => f.write_str("adding or increasing the daily allowance"),
+            Self::BreaksWeakened => f.write_str("adding or loosening scheduled breaks"),
         }
     }
 }
@@ -130,6 +134,20 @@ pub fn find_weakening(old: &Block, new: Option<&Block>, ctx: &Context<'_>) -> Op
     }
     if o.schedule_lock && !n.schedule_lock {
         return Some(Weakening::ScheduleLockRemoved);
+    }
+    match (o.allowance, n.allowance) {
+        (None, Some(_)) => return Some(Weakening::AllowanceWeakened),
+        (Some(old_a), Some(new_a)) if new_a.daily_limit_secs > old_a.daily_limit_secs => {
+            return Some(Weakening::AllowanceWeakened);
+        }
+        _ => {}
+    }
+    match (o.breaks, n.breaks) {
+        (None, Some(_)) => return Some(Weakening::BreaksWeakened),
+        (Some(old_b), Some(new_b)) if new_b.work_secs < old_b.work_secs || new_b.break_secs > old_b.break_secs => {
+            return Some(Weakening::BreaksWeakened);
+        }
+        _ => {}
     }
     if !new.lock.is_at_least(&old.lock, ctx) {
         return Some(Weakening::LockWeakened);
@@ -380,5 +398,58 @@ mod tests {
         let json = serde_json::to_value(&err).unwrap();
         assert_eq!(json["kind"], "rejected");
         assert_eq!(json["weakening"]["kind"], "delete");
+    }
+
+    #[test]
+    fn allowance_and_break_weakening_rules() {
+        use crate::stats::{BreakConfig, DailyAllowance};
+
+        let base = timer_locked(&["a.com"]);
+
+        // Adding an allowance to an always-blocking block is weakening.
+        let mut add_allowance = base.clone();
+        add_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        assert_eq!(rejected_with(check(&base, &add_allowance)), Weakening::AllowanceWeakened);
+
+        // Raising an existing allowance is weakening; lowering or removing is strengthening.
+        let mut with_allowance = base.clone();
+        with_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+
+        let mut raised = with_allowance.clone();
+        raised.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1801 });
+        assert_eq!(rejected_with(check(&with_allowance, &raised)), Weakening::AllowanceWeakened);
+
+        let mut lowered = with_allowance.clone();
+        lowered.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900 });
+        assert_eq!(check(&with_allowance, &lowered), Ok(()));
+
+        let mut removed_allowance = with_allowance.clone();
+        removed_allowance.settings.allowance = None;
+        assert_eq!(check(&with_allowance, &removed_allowance), Ok(()));
+
+        // Adding breaks is weakening.
+        let mut add_breaks = base.clone();
+        add_breaks.settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+        assert_eq!(rejected_with(check(&base, &add_breaks)), Weakening::BreaksWeakened);
+
+        // Shorter work or longer break is weakening; longer work + shorter/equal break or removing is strengthening.
+        let mut with_breaks = base;
+        with_breaks.settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+
+        let mut shorter_work = with_breaks.clone();
+        shorter_work.settings.breaks = Some(BreakConfig { work_secs: 1499, break_secs: 300 });
+        assert_eq!(rejected_with(check(&with_breaks, &shorter_work)), Weakening::BreaksWeakened);
+
+        let mut longer_break = with_breaks.clone();
+        longer_break.settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 301 });
+        assert_eq!(rejected_with(check(&with_breaks, &longer_break)), Weakening::BreaksWeakened);
+
+        let mut stricter_breaks = with_breaks.clone();
+        stricter_breaks.settings.breaks = Some(BreakConfig { work_secs: 1800, break_secs: 180 });
+        assert_eq!(check(&with_breaks, &stricter_breaks), Ok(()));
+
+        let mut removed_breaks = with_breaks.clone();
+        removed_breaks.settings.breaks = None;
+        assert_eq!(check(&with_breaks, &removed_breaks), Ok(()));
     }
 }

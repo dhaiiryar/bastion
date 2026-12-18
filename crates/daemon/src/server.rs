@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context as _, Result};
 use bastion_ipc::{IpcError, Request, read_frame, server_handshake, write_frame};
 use bastion_platform::{
-    AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError, SessionLocker,
-    SessionLockerStatus, TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
+    ActiveWindowTracker, AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError,
+    SessionLocker, SessionLockerStatus, TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
+    WindowTrackerStatus,
 };
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -24,6 +25,7 @@ pub(crate) struct Enforcers {
     pub(crate) app: Arc<dyn AppBlocker>,
     pub(crate) tamper: Arc<dyn TamperGuard>,
     pub(crate) session_locker: Arc<dyn SessionLocker>,
+    pub(crate) window_tracker: Arc<dyn ActiveWindowTracker>,
 }
 
 struct SuppressGuard<'a>(&'a dyn TamperGuard);
@@ -260,7 +262,7 @@ async fn handle_connection(
             }
         };
 
-        let (web_status, browser_status, app_status, tamper_status, session_locker_status) =
+        let (web_status, browser_status, app_status, tamper_status, session_locker_status, window_tracker_status) =
             if matches!(request, Request::Status) {
                 (
                     enforcers.web.status(),
@@ -268,6 +270,7 @@ async fn handle_connection(
                     enforcers.app.status(),
                     enforcers.tamper.status(),
                     enforcers.session_locker.status(),
+                    enforcers.window_tracker.status(),
                 )
             } else {
                 (
@@ -276,6 +279,7 @@ async fn handle_connection(
                     AppEnforcerStatus::default(),
                     TamperGuardStatus::default(),
                     SessionLockerStatus::default(),
+                    WindowTrackerStatus::default(),
                 )
             };
 
@@ -290,6 +294,7 @@ async fn handle_connection(
                 app_status,
                 tamper_status,
                 session_locker_status,
+                window_tracker_status,
             )
         })
         .await
@@ -321,8 +326,8 @@ mod tests {
 
     use bastion_core::{Block, BlockSettings, FrozenMode, FrozenSession, Lock, PolicySnapshot};
     use bastion_platform::{
-        ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer, NoopSessionLocker, SessionLockerKind, TamperGuard,
-        TamperGuardStatus, WebBlocker, WebEnforcerStatus,
+        ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer, NoopSessionLocker, NoopWindowTracker, SessionLockerKind,
+        TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -430,6 +435,7 @@ mod tests {
             app: Arc::new(NoopAppBlocker::new()),
             tamper: Arc::clone(&tamper) as Arc<dyn TamperGuard>,
             session_locker: Arc::new(NoopSessionLocker::new()),
+            window_tracker: Arc::new(NoopWindowTracker::new()),
         };
         let apply_lock = Arc::new(AsyncMutex::new(()));
 
@@ -464,6 +470,7 @@ mod tests {
             app: Arc::new(NoopAppBlocker::new()),
             tamper: Arc::new(MockTamperGuard::default()),
             session_locker: Arc::new(NoopSessionLocker::new()),
+            window_tracker: Arc::new(NoopWindowTracker::new()),
         };
         let apply_lock = Arc::new(AsyncMutex::new(()));
 
@@ -532,6 +539,7 @@ mod tests {
             app: Arc::new(NoopAppBlocker::new()),
             tamper: Arc::clone(&tamper) as Arc<dyn TamperGuard>,
             session_locker: Arc::clone(&session_locker) as Arc<dyn SessionLocker>,
+            window_tracker: Arc::new(NoopWindowTracker::new()),
         };
         let apply_lock = Arc::new(AsyncMutex::new(()));
 

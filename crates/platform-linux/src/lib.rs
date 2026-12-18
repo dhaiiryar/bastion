@@ -15,6 +15,7 @@ pub mod proc_connector;
 pub mod session_locker;
 mod sys_poll;
 pub mod tamper;
+pub mod window_tracker;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +49,7 @@ pub use nftables::{
 pub use proc_connector::{ProcConnectorAppBlocker, build_mcast_op_packet, parse_proc_exec_pids};
 pub use session_locker::{LogindRunner, LogindSession, LogindSessionLocker, SystemLogindRunner};
 pub use tamper::LinuxTamperGuard;
+pub use window_tracker::{LinuxWindowTracker, SystemWindowCommandRunner, WindowCommandRunner};
 
 /// Linux [`WebBlocker`] combining a local [`DnsForwarder`] sinkhole with an [`NftablesFirewall`].
 #[derive(Debug)]

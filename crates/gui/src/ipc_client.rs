@@ -3,8 +3,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use bastion_core::{AppRule, BlockId, BlockSettings, FrozenMode, PolicyError, Protection};
-use bastion_ipc::{ApiError, BlockInfo, Client, ClientProof, DaemonStatus, FrozenStatus, LockSpec, Request, Response};
+use bastion_core::{
+    AllowanceStatus, AppRule, BlockId, BlockSettings, BreakStatus, DailyReport, FrozenMode, PolicyError, Protection,
+    UsageKind,
+};
+use bastion_ipc::{
+    ActiveWindow, ApiError, BlockInfo, Client, ClientProof, DaemonStatus, FrozenStatus, LockSpec, Request, Response,
+};
 use uuid::Uuid;
 
 const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
@@ -31,6 +36,14 @@ impl fmt::Display for UpdateBlockError {
 pub struct DaemonSnapshot {
     pub status: DaemonStatus,
     pub blocks: Vec<BlockInfo>,
+}
+
+/// Combined daily usage report, active allowances, and break cycles fetched in one IPC session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsSnapshot {
+    pub report: DailyReport,
+    pub allowances: Vec<AllowanceStatus>,
+    pub breaks: Vec<BreakStatus>,
 }
 
 /// Discovers the `bastiond` Unix socket path using the same order as `bastionctl`.
@@ -127,12 +140,26 @@ fn unexpected_response(response: &Response) -> String {
     format!("unexpected daemon response: {response:?}")
 }
 
-async fn call_block(socket: &Path, request: &Request) -> Result<BlockInfo, String> {
+async fn call_once<T>(
+    socket: &Path,
+    request: &Request,
+    extract: impl FnOnce(Response) -> Result<T, Box<Response>>,
+) -> Result<T, String> {
     let mut client = connect(socket).await?;
-    match call(&mut client, request).await? {
+    let response = call(&mut client, request).await?;
+    extract(response).map_err(|other| unexpected_response(&other))
+}
+
+fn unexpected<T>(resp: Response) -> Result<T, Box<Response>> {
+    Err(Box::new(resp))
+}
+
+async fn call_block(socket: &Path, request: &Request) -> Result<BlockInfo, String> {
+    call_once(socket, request, |resp| match resp {
         Response::Block(info) => Ok(info),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Fetches daemon status and all blocks over a single IPC connection.
@@ -147,6 +174,24 @@ pub async fn fetch_snapshot(socket: &Path) -> Result<DaemonSnapshot, String> {
         other => return Err(unexpected_response(&other)),
     };
     Ok(DaemonSnapshot { status, blocks })
+}
+
+/// Fetches daily usage report, allowance statuses, and break statuses over a single IPC connection.
+pub async fn fetch_stats(socket: &Path, date: Option<String>) -> Result<StatsSnapshot, String> {
+    let mut client = connect(socket).await?;
+    let report = match call(&mut client, &Request::GetDailyReport { date }).await? {
+        Response::DailyReport(report) => report,
+        other => return Err(unexpected_response(&other)),
+    };
+    let allowances = match call(&mut client, &Request::GetAllowances).await? {
+        Response::Allowances { allowances } => allowances,
+        other => return Err(unexpected_response(&other)),
+    };
+    let breaks = match call(&mut client, &Request::GetBreaks).await? {
+        Response::Breaks { breaks } => breaks,
+        other => return Err(unexpected_response(&other)),
+    };
+    Ok(StatsSnapshot { report, allowances, breaks })
 }
 
 /// Creates a new block with no initial lock.
@@ -186,11 +231,11 @@ fn classify_update_error(err: IpcCallError) -> UpdateBlockError {
 
 /// Deletes a block, supplying proof if it is currently locked.
 pub async fn delete_block(socket: &Path, id: BlockId, proof: ClientProof) -> Result<BlockId, String> {
-    let mut client = connect(socket).await?;
-    match call(&mut client, &Request::DeleteBlock { id, proof }).await? {
+    call_once(socket, &Request::DeleteBlock { id, proof }, |resp| match resp {
         Response::Deleted { id } => Ok(id),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Sets or strengthens a block's lock.
@@ -200,11 +245,11 @@ pub async fn set_lock(socket: &Path, id: BlockId, lock: LockSpec, proof: ClientP
 
 /// Requests a random-text unlock challenge for a block, returning `(challenge_id, text)`.
 pub async fn request_random_text_challenge(socket: &Path, id: BlockId) -> Result<(Uuid, String), String> {
-    let mut client = connect(socket).await?;
-    match call(&mut client, &Request::RequestRandomTextChallenge { id }).await? {
+    call_once(socket, &Request::RequestRandomTextChallenge { id }, |resp| match resp {
         Response::RandomTextChallenge { challenge_id, text, .. } => Ok((challenge_id, text)),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Unlocks a block using the supplied proof.
@@ -214,20 +259,20 @@ pub async fn unlock_block(socket: &Path, id: BlockId, proof: ClientProof) -> Res
 
 /// Checks whether a domain is currently blocked.
 pub async fn check_domain(socket: &Path, host: String) -> Result<Response, String> {
-    let mut client = connect(socket).await?;
-    match call(&mut client, &Request::CheckDomain { host }).await? {
+    call_once(socket, &Request::CheckDomain { host }, |resp| match resp {
         resp @ Response::DomainCheck { .. } => Ok(resp),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Checks whether a URL is currently blocked.
 pub async fn check_url(socket: &Path, url: String) -> Result<Response, String> {
-    let mut client = connect(socket).await?;
-    match call(&mut client, &Request::CheckUrl { url }).await? {
+    call_once(socket, &Request::CheckUrl { url }, |resp| match resp {
         resp @ Response::UrlCheck { .. } => Ok(resp),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Checks whether an application is currently blocked.
@@ -235,11 +280,11 @@ pub async fn check_app(socket: &Path, req: Request) -> Result<Response, String> 
     if !matches!(req, Request::CheckApp { .. }) {
         return Err("expected CheckApp request".to_owned());
     }
-    let mut client = connect(socket).await?;
-    match call(&mut client, &req).await? {
+    call_once(socket, &req, |resp| match resp {
         resp @ Response::AppCheck { .. } => Ok(resp),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Starts or extends a Frozen Turkey session on `bastiond`.
@@ -249,29 +294,106 @@ pub async fn start_frozen(
     duration_secs: i64,
     allowed_apps: Vec<AppRule>,
 ) -> Result<FrozenStatus, String> {
-    let mut client = connect(socket.as_ref()).await?;
     let req = Request::StartFrozen { mode, duration_secs: Some(duration_secs), until: None, allowed_apps };
-    match call(&mut client, &req).await? {
+    call_once(socket.as_ref(), &req, |resp| match resp {
         Response::Frozen(status) => Ok(status),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
 }
 
 /// Clears an expired Frozen Turkey session record on `bastiond`.
 pub async fn cancel_frozen(socket: impl AsRef<Path>) -> Result<FrozenStatus, String> {
-    let mut client = connect(socket.as_ref()).await?;
-    match call(&mut client, &Request::CancelFrozen).await? {
+    call_once(socket.as_ref(), &Request::CancelFrozen, |resp| match resp {
         Response::Frozen(status) => Ok(status),
-        other => Err(unexpected_response(&other)),
-    }
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches a daily usage report for `date` (`YYYY-MM-DD`), or today when `None`.
+pub async fn get_daily_report(socket_path: &Path, date: Option<String>) -> Result<DailyReport, String> {
+    call_once(socket_path, &Request::GetDailyReport { date }, |resp| match resp {
+        Response::DailyReport(report) => Ok(report),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches daily usage reports across an inclusive `YYYY-MM-DD` date range.
+pub async fn get_usage_range(
+    socket_path: &Path,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<DailyReport>, String> {
+    call_once(socket_path, &Request::GetUsageRange { start_date, end_date }, |resp| match resp {
+        Response::UsageRange { reports } => Ok(reports),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches current daily allowance statuses across all blocks with allowances configured.
+pub async fn get_allowances(socket_path: &Path) -> Result<Vec<AllowanceStatus>, String> {
+    call_once(socket_path, &Request::GetAllowances, |resp| match resp {
+        Response::Allowances { allowances } => Ok(allowances),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches current Pomodoro work/break statuses across all blocks with breaks configured.
+pub async fn get_breaks(socket_path: &Path) -> Result<Vec<BreakStatus>, String> {
+    call_once(socket_path, &Request::GetBreaks, |resp| match resp {
+        Response::Breaks { breaks } => Ok(breaks),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Resets a block's break cycle anchor to now, ending any active break immediately.
+pub async fn skip_break(socket_path: &Path, id: BlockId) -> Result<BreakStatus, String> {
+    call_once(socket_path, &Request::SkipBreak { id }, |resp| match resp {
+        Response::BreakStatus(status) => Ok(status),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Reports a foreground site or application usage slice to `bastiond`.
+pub async fn report_usage(
+    socket_path: &Path,
+    kind: UsageKind,
+    target: String,
+    duration_secs: u32,
+) -> Result<(u32, Vec<BlockId>), String> {
+    call_once(socket_path, &Request::ReportUsage { kind, target, duration_secs }, |resp| match resp {
+        Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Reports an active desktop window usage slice with full window metadata to `bastiond`.
+pub async fn report_window_usage(
+    socket_path: &Path,
+    window: ActiveWindow,
+    duration_secs: u32,
+) -> Result<(u32, Vec<BlockId>), String> {
+    call_once(socket_path, &Request::ReportWindowUsage { window, duration_secs }, |resp| match resp {
+        Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
+        other => unexpected(other),
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
-    use bastion_core::Mode;
+    use bastion_core::{BreakPhase, Mode, UsageEntry};
     use bastion_ipc::{
         ApiError, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, LockInfo, PROTOCOL_VERSION,
-        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, read_frame, server_handshake, write_frame,
+        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus, read_frame, server_handshake,
+        write_frame,
     };
     use jiff::Timestamp;
     use tokio::io::BufReader;
@@ -295,6 +417,9 @@ mod tests {
             tamper_guard: TamperGuardStatus::default(),
             frozen: FrozenStatus::default(),
             session_locker: SessionLockerStatus::default(),
+            window_tracker: WindowTrackerStatus::default(),
+            active_allowance_count: 0,
+            active_break_count: 0,
         }
     }
 
@@ -305,6 +430,8 @@ mod tests {
             lock: LockInfo::None,
             active: true,
             locked: false,
+            allowance_status: None,
+            break_status: None,
         }
     }
 
@@ -666,6 +793,144 @@ mod tests {
         });
         let err = cancel_frozen(&sock).await.unwrap_err();
         assert!(err.contains("frozen session is active until"));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stats_allowances_breaks_and_usage_reporting_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let block_id = Uuid::from_u128(55);
+
+        let report = DailyReport {
+            date: "2026-12-18".to_owned(),
+            total_site_secs: 120,
+            total_app_secs: 300,
+            sites: vec![UsageEntry { kind: UsageKind::Site, target: "reddit.com".to_owned(), total_secs: 120 }],
+            apps: vec![UsageEntry { kind: UsageKind::App, target: "steam".to_owned(), total_secs: 300 }],
+        };
+        let allowance = AllowanceStatus {
+            block_id,
+            block_name: "Social".to_owned(),
+            date: "2026-12-18".to_owned(),
+            daily_limit_secs: 1800,
+            used_secs: 600,
+            remaining_secs: 1200,
+            exhausted: false,
+        };
+        let brk = BreakStatus {
+            block_id,
+            block_name: "Pomodoro".to_owned(),
+            work_secs: 1500,
+            break_secs: 300,
+            phase: BreakPhase::Break,
+            remaining_secs: 180,
+            anchor: Timestamp::UNIX_EPOCH,
+        };
+
+        // get_daily_report
+        let sock = dir.path().join("daily-report.sock");
+        let expected_report = report.clone();
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::GetDailyReport { date: Some("2026-12-18".to_owned()) });
+            vec![Response::DailyReport(expected_report)]
+        });
+        assert_eq!(get_daily_report(&sock, Some("2026-12-18".to_owned())).await.unwrap(), report);
+        srv.await.unwrap();
+
+        // get_usage_range
+        let sock = dir.path().join("usage-range.sock");
+        let expected_reports = vec![report.clone()];
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(
+                req,
+                Request::GetUsageRange { start_date: "2026-12-17".to_owned(), end_date: "2026-12-18".to_owned() }
+            );
+            vec![Response::UsageRange { reports: expected_reports }]
+        });
+        assert_eq!(
+            get_usage_range(&sock, "2026-12-17".to_owned(), "2026-12-18".to_owned()).await.unwrap(),
+            vec![report.clone()]
+        );
+        srv.await.unwrap();
+
+        // get_allowances
+        let sock = dir.path().join("allowances.sock");
+        let expected_allowances = vec![allowance.clone()];
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::GetAllowances);
+            vec![Response::Allowances { allowances: expected_allowances }]
+        });
+        assert_eq!(get_allowances(&sock).await.unwrap(), vec![allowance.clone()]);
+        srv.await.unwrap();
+
+        // get_breaks
+        let sock = dir.path().join("breaks.sock");
+        let expected_breaks = vec![brk.clone()];
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::GetBreaks);
+            vec![Response::Breaks { breaks: expected_breaks }]
+        });
+        assert_eq!(get_breaks(&sock).await.unwrap(), vec![brk.clone()]);
+        srv.await.unwrap();
+
+        // skip_break
+        let sock = dir.path().join("skip-break.sock");
+        let skipped = BreakStatus { phase: BreakPhase::Work, remaining_secs: 1500, ..brk.clone() };
+        let expected_skipped = skipped.clone();
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::SkipBreak { id: block_id });
+            vec![Response::BreakStatus(expected_skipped)]
+        });
+        assert_eq!(skip_break(&sock, block_id).await.unwrap(), skipped);
+        srv.await.unwrap();
+
+        // report_usage
+        let sock = dir.path().join("report-usage.sock");
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(
+                req,
+                Request::ReportUsage { kind: UsageKind::App, target: "firefox".to_owned(), duration_secs: 5 }
+            );
+            vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]
+        });
+        assert_eq!(report_usage(&sock, UsageKind::App, "firefox".to_owned(), 5).await.unwrap(), (5, vec![block_id]));
+        srv.await.unwrap();
+
+        // fetch_stats
+        let sock = dir.path().join("fetch-stats.sock");
+        let expected_r = report.clone();
+        let expected_a = vec![allowance.clone()];
+        let expected_b = vec![brk.clone()];
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::GetDailyReport { date: None });
+            vec![
+                Response::DailyReport(expected_r),
+                Response::Allowances { allowances: expected_a },
+                Response::Breaks { breaks: expected_b },
+            ]
+        });
+        let stats = fetch_stats(&sock, None).await.unwrap();
+        assert_eq!(stats, StatsSnapshot { report, allowances: vec![allowance], breaks: vec![brk] });
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn report_window_usage_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let block_id = Uuid::from_u128(55);
+        let sock = dir.path().join("report-window-usage.sock");
+        let sample_win = ActiveWindow {
+            app_id: "com.valvesoftware.Steam".to_owned(),
+            process_name: Some("steamwebhelper".to_owned()),
+            exe_path: Some("/app/bin/steam".into()),
+            title: Some("Steam".to_owned()),
+        };
+        let expected_win = sample_win.clone();
+        let srv = spawn_mock_server(&sock, move |req| async move {
+            assert_eq!(req, Request::ReportWindowUsage { window: expected_win, duration_secs: 5 });
+            vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]
+        });
+        assert_eq!(report_window_usage(&sock, sample_win, 5).await.unwrap(), (5, vec![block_id]));
         srv.await.unwrap();
     }
 }

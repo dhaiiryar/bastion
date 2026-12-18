@@ -281,12 +281,12 @@ fn strip_deleted_suffix_path(path: PathBuf) -> PathBuf {
     }
 }
 
-fn read_exe_link(path: &Path) -> Option<PathBuf> {
+pub(crate) fn read_exe_link(path: &Path) -> Option<PathBuf> {
     let target = fs::read_link(path).ok()?;
     Some(strip_deleted_suffix_path(target))
 }
 
-fn read_trimmed_file(path: &Path) -> Option<String> {
+pub(crate) fn read_trimmed_file(path: &Path) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
     if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }

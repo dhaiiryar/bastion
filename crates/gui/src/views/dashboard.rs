@@ -2,8 +2,9 @@
 
 use bastion_ipc::{
     AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus,
-    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
+    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerStatus,
 };
+use bastion_platform::ActiveWindowTracker as _;
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 
@@ -31,9 +32,10 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     };
 
     let status = &snapshot.status;
+    let session_tracker = app.window_tracker.status();
     let metadata_card = view_daemon_metadata(status);
     let summary_row = view_summary_cards(status);
-    let subsystems = view_subsystems(status);
+    let subsystems = view_subsystems(status, session_tracker);
 
     column![header, metadata_card, summary_row, subsystems].spacing(16).width(Length::Fill).into()
 }
@@ -68,7 +70,7 @@ fn view_daemon_metadata(status: &DaemonStatus) -> Element<'_, Message> {
 }
 
 fn view_summary_cards(status: &DaemonStatus) -> Element<'_, Message> {
-    row![
+    let primary_row = row![
         metric_card("Total Blocks", status.block_count, theme::ACCENT_BLUE),
         metric_card(
             "Active",
@@ -82,8 +84,24 @@ fn view_summary_cards(status: &DaemonStatus) -> Element<'_, Message> {
         ),
     ]
     .spacing(14)
-    .width(Length::Fill)
-    .into()
+    .width(Length::Fill);
+
+    let secondary_row = row![
+        metric_card(
+            "Active Allowances",
+            status.active_allowance_count,
+            if status.active_allowance_count > 0 { theme::ACCENT_BLUE } else { theme::SLATE_DISABLED },
+        ),
+        metric_card(
+            "Active Breaks",
+            status.active_break_count,
+            if status.active_break_count > 0 { theme::GREEN_ACTIVE } else { theme::SLATE_DISABLED },
+        ),
+    ]
+    .spacing(14)
+    .width(Length::Fill);
+
+    column![primary_row, secondary_row].spacing(12).width(Length::Fill).into()
 }
 
 fn metric_card(label: &str, count: usize, accent: Color) -> Element<'_, Message> {
@@ -97,13 +115,14 @@ fn metric_card(label: &str, count: usize, accent: Color) -> Element<'_, Message>
     .into()
 }
 
-fn view_subsystems(status: &DaemonStatus) -> Element<'_, Message> {
+fn view_subsystems(status: &DaemonStatus, session_tracker: WindowTrackerStatus) -> Element<'_, Message> {
     column![
         text("Subsystems").size(18).color(theme::TEXT_PRIMARY),
         view_frozen_and_session_locker(&status.frozen, &status.session_locker),
         view_web_enforcer(&status.web_enforcer),
         view_browser_enforcer(&status.browser_enforcer),
         view_app_enforcer(&status.app_enforcer),
+        view_window_tracker(&status.window_tracker, session_tracker),
         view_clock_guard(&status.clock_guard),
         view_tamper_guard(&status.tamper_guard),
     ]
@@ -290,6 +309,30 @@ fn view_tamper_guard(tamper: &TamperGuardStatus) -> Element<'_, Message> {
 
     if let Some(detail) = &tamper.detail {
         body = body.push(kv_row("Detail", detail.as_str()));
+    }
+
+    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
+}
+
+fn view_window_tracker(daemon_wt: &WindowTrackerStatus, session_wt: WindowTrackerStatus) -> Element<'_, Message> {
+    let session_summary = if session_wt.active {
+        format!("{} (active)", session_wt.kind)
+    } else {
+        format!("{} (inactive)", session_wt.kind)
+    };
+
+    let mut body = column![
+        subsystem_header("Window Tracker", active_badge(daemon_wt.active)),
+        kv_row("Daemon Kind", daemon_wt.kind.to_string()),
+        kv_row("GUI Session Tracker", session_summary),
+    ]
+    .spacing(8);
+
+    if let Some(detail) = &daemon_wt.detail {
+        body = body.push(kv_row("Daemon Detail", detail.as_str()));
+    }
+    if let Some(detail) = session_wt.detail {
+        body = body.push(kv_row("Session Detail", detail));
     }
 
     container(body).width(Length::Fill).padding(16).style(theme::card_style).into()

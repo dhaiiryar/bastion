@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::lock::Lock;
 use crate::rules::{AppIdentity, AppRule, WebRule};
 use crate::schedule::Schedule;
+use crate::stats::{BreakConfig, DailyAllowance};
 
 pub type BlockId = Uuid;
 
@@ -37,6 +38,12 @@ pub enum ValidationError {
     EmptySchedule,
     #[error("schedule lock needs a weekly schedule; with `always` it could never be lifted")]
     ScheduleLockWithoutWeeklySchedule,
+    #[error("daily allowance limit must be between 1 and 86400 seconds")]
+    InvalidAllowance,
+    #[error("daily allowance cannot be combined with allowlist mode")]
+    AllowanceWithAllowlist,
+    #[error("break work and break durations must be between 1 and 86400 seconds")]
+    InvalidBreakConfig,
     #[error("invalid lock: {0}")]
     Lock(#[from] crate::lock::LockError),
 }
@@ -57,6 +64,12 @@ pub struct BlockSettings {
     /// Forbid weakening edits while any schedule slot is active.
     #[serde(default)]
     pub schedule_lock: bool,
+    /// Optional daily time allowance before the block activates.
+    #[serde(default)]
+    pub allowance: Option<DailyAllowance>,
+    /// Optional recurring work/break cycle.
+    #[serde(default)]
+    pub breaks: Option<BreakConfig>,
 }
 
 impl BlockSettings {
@@ -69,6 +82,8 @@ impl BlockSettings {
             enabled: true,
             schedule: Schedule::Always,
             schedule_lock: false,
+            allowance: None,
+            breaks: None,
         }
     }
 
@@ -86,6 +101,19 @@ impl BlockSettings {
                 return Err(ValidationError::ScheduleLockWithoutWeeklySchedule);
             }
             _ => {}
+        }
+        if let Some(allowance) = &self.allowance {
+            if self.mode == Mode::Allowlist {
+                return Err(ValidationError::AllowanceWithAllowlist);
+            }
+            if allowance.validate().is_err() {
+                return Err(ValidationError::InvalidAllowance);
+            }
+        }
+        if let Some(breaks) = &self.breaks
+            && breaks.validate().is_err()
+        {
+            return Err(ValidationError::InvalidBreakConfig);
         }
         Ok(())
     }
@@ -236,5 +264,31 @@ mod tests {
     fn serde_defaults() {
         let s: BlockSettings = serde_json::from_str(r#"{"name":"x","enabled":true}"#).unwrap();
         assert_eq!(s, BlockSettings::new("x"));
+    }
+
+    #[test]
+    fn allowance_and_break_validation() {
+        let mut s = BlockSettings::new("social");
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 0 });
+        assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
+
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 86_401 });
+        assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
+
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        assert_eq!(s.validate(), Ok(()));
+
+        s.mode = Mode::Allowlist;
+        assert_eq!(s.validate(), Err(ValidationError::AllowanceWithAllowlist));
+
+        let mut b = BlockSettings::new("pomodoro");
+        b.breaks = Some(BreakConfig { work_secs: 0, break_secs: 300 });
+        assert_eq!(b.validate(), Err(ValidationError::InvalidBreakConfig));
+
+        b.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 86_401 });
+        assert_eq!(b.validate(), Err(ValidationError::InvalidBreakConfig));
+
+        b.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+        assert_eq!(b.validate(), Ok(()));
     }
 }

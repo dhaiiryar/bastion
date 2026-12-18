@@ -155,4 +155,36 @@ describe("NativeHostClient", () => {
       message: "Bastion daemon is not running",
     });
   });
+
+  it("sends report_usage requests and resolves usage_ack responses", async () => {
+    const port = new MockPort();
+    const client = new NativeHostClient({ connectFn: () => port, timeoutMs: 1000 });
+
+    const promise = client.reportUsage("youtube.com", 45);
+    expect(port.posted).toHaveLength(1);
+    const req = port.posted[0] as {
+      id: number;
+      type: string;
+      domain: string;
+      duration_secs: number;
+    };
+    expect(req.type).toBe("report_usage");
+    expect(req.domain).toBe("youtube.com");
+    expect(req.duration_secs).toBe(45);
+
+    port.emitMessage({
+      id: req.id,
+      type: "usage_ack",
+      recorded_secs: 45,
+      triggered_blocks: ["blk-allow-1"],
+    });
+
+    const ack = await promise;
+    expect(ack).toEqual({
+      id: req.id,
+      type: "usage_ack",
+      recorded_secs: 45,
+      triggered_blocks: ["blk-allow-1"],
+    });
+  });
 });

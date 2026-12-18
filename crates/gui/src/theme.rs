@@ -1,7 +1,7 @@
 //! Dark-slate color palette and `iced` widget style functions for `bastion-gui`.
 
 use iced::border::Radius;
-use iced::widget::{button, container, text_input};
+use iced::widget::{button, container, progress_bar, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 pub const BG_BASE: Color = Color::from_rgb8(0x0B, 0x11, 0x1E);
@@ -191,6 +191,15 @@ pub fn input_style(_theme: &Theme, status: text_input::Status) -> text_input::St
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
         selection: with_alpha(ACCENT_BLUE, 0.35),
+    }
+}
+
+/// Horizontal progress bar style with a dark track and `bar_color` fill.
+pub fn progress_bar_style(bar_color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_theme: &Theme| progress_bar::Style {
+        background: Background::Color(BG_BASE),
+        bar: Background::Color(bar_color),
+        border: Border { color: BORDER_SUBTLE, width: 1.0, radius: Radius::from(999.0) },
     }
 }
 

@@ -1,9 +1,11 @@
 import { NativeHostClient } from "./native.js";
 import type { ExtensionState, PopupMessage, PopupResponse } from "./types.js";
-import { buildBlockedPageUrl, shouldCheckUrl } from "./url.js";
+import { buildBlockedPageUrl, extractHostname, shouldCheckUrl } from "./url.js";
 
 const HEARTBEAT_ALARM_NAME = "bastion-heartbeat";
 const DEFAULT_NEXT_HEARTBEAT_SECS = 5;
+const MAX_USAGE_CHUNK_SECS = 3600;
+const USAGE_TRACKING_STORAGE_KEY = "usageTracking";
 
 const STORAGE_KEYS = [
   "profileId",
@@ -20,6 +22,18 @@ const STORAGE_KEYS = [
 const nativeClient = new NativeHostClient();
 
 let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface UsageTrackingState {
+  activeDomain: string | null;
+  activeSinceMs: number | null;
+  windowFocused: boolean;
+}
+
+let activeDomain: string | null = null;
+let activeSinceMs: number | null = null;
+let windowFocused = true;
+let trackingInitialized = false;
+let hydratePromise: Promise<void> | null = null;
 
 function detectBrowserName(): string {
   const baseUrl = chrome.runtime.getURL("");
@@ -120,6 +134,215 @@ async function ensureHeartbeatAlarm(): Promise<void> {
   await chrome.alarms.create(HEARTBEAT_ALARM_NAME, { periodInMinutes: 1 });
 }
 
+async function persistTrackingState(): Promise<void> {
+  const state: UsageTrackingState = {
+    activeDomain,
+    activeSinceMs,
+    windowFocused,
+  };
+  try {
+    await chrome.storage.local.set({ [USAGE_TRACKING_STORAGE_KEY]: state });
+  } catch {
+    // Ignore transient storage write errors.
+  }
+}
+
+async function ensureTrackingHydrated(): Promise<void> {
+  if (trackingInitialized) {
+    return;
+  }
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      try {
+        const stored = await chrome.storage.local.get(USAGE_TRACKING_STORAGE_KEY);
+        const raw = stored[USAGE_TRACKING_STORAGE_KEY] as Partial<UsageTrackingState> | undefined;
+        if (raw && typeof raw === "object" && !trackingInitialized) {
+          activeDomain = typeof raw.activeDomain === "string" ? raw.activeDomain : null;
+          activeSinceMs =
+            typeof raw.activeSinceMs === "number" && Number.isFinite(raw.activeSinceMs)
+              ? raw.activeSinceMs
+              : null;
+          windowFocused = typeof raw.windowFocused === "boolean" ? raw.windowFocused : true;
+          trackingInitialized = true;
+        }
+      } catch {
+        // Ignore storage read errors and fall back to in-memory state.
+      }
+    })();
+  }
+  await hydratePromise;
+}
+
+async function resetUsageTrackingFromActiveTab(): Promise<void> {
+  const now = Date.now();
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: true });
+    const focused = Boolean(win.focused);
+    const activeTab = win.tabs?.find((tab) => tab.active);
+    const domain =
+      activeTab && typeof activeTab.url === "string" ? extractHostname(activeTab.url) : null;
+    windowFocused = focused;
+    activeDomain = domain;
+    activeSinceMs = focused && domain !== null ? now : null;
+  } catch {
+    windowFocused = true;
+    activeDomain = null;
+    activeSinceMs = null;
+  }
+  trackingInitialized = true;
+  await persistTrackingState();
+}
+
+async function initUsageTracking(): Promise<void> {
+  await ensureTrackingHydrated();
+  if (!trackingInitialized) {
+    await resetUsageTrackingFromActiveTab();
+  }
+}
+
+function takePendingUsageChunk(
+  now: number,
+): { domain: string; durationSecs: number } | null {
+  if (!windowFocused || activeDomain === null || activeSinceMs === null) {
+    return null;
+  }
+  if (now < activeSinceMs) {
+    activeSinceMs = now;
+    return null;
+  }
+  const rawElapsedSecs = Math.floor((now - activeSinceMs) / 1000);
+  if (rawElapsedSecs <= 0) {
+    return null;
+  }
+  const elapsedSecs = Math.min(rawElapsedSecs, MAX_USAGE_CHUNK_SECS);
+  activeSinceMs += elapsedSecs * 1000;
+  return { domain: activeDomain, durationSecs: elapsedSecs };
+}
+
+async function recheckActiveTabs(): Promise<void> {
+  try {
+    const activeTabs = await chrome.tabs.query({ active: true });
+    for (const tab of activeTabs) {
+      if (tab.id !== undefined && typeof tab.url === "string") {
+        await checkAndEnforceTab(tab.id, tab.url);
+      }
+    }
+  } catch {
+    // Ignore tab query errors if no active window is available.
+  }
+}
+
+async function sendUsageReport(
+  domain: string,
+  durationSecs: number,
+  recheckOnTrigger = true,
+): Promise<string[]> {
+  try {
+    const ack = await nativeClient.reportUsage(domain, durationSecs);
+    if (recheckOnTrigger && ack.triggered_blocks.length > 0) {
+      await recheckActiveTabs();
+    }
+    return ack.triggered_blocks;
+  } catch {
+    // Swallow transient native host disconnect errors so tracking does not crash the worker.
+    return [];
+  }
+}
+
+async function flushUsage(now = Date.now(), recheckOnTrigger = true): Promise<string[]> {
+  await ensureTrackingHydrated();
+  const chunk = takePendingUsageChunk(now);
+  if (!chunk) {
+    return [];
+  }
+  await persistTrackingState();
+  return sendUsageReport(chunk.domain, chunk.durationSecs, recheckOnTrigger);
+}
+
+async function transitionTracking(
+  nextDomain: string | null,
+  focused: boolean,
+  now: number,
+): Promise<void> {
+  await ensureTrackingHydrated();
+  trackingInitialized = true;
+
+  if (focused && windowFocused && nextDomain === activeDomain) {
+    if (activeSinceMs === null && nextDomain !== null) {
+      activeSinceMs = now;
+      await persistTrackingState();
+    }
+    return;
+  }
+
+  const chunk = takePendingUsageChunk(now);
+  windowFocused = focused;
+  activeDomain = nextDomain;
+  activeSinceMs = focused && nextDomain !== null ? now : null;
+  await persistTrackingState();
+
+  if (chunk) {
+    await sendUsageReport(chunk.domain, chunk.durationSecs);
+  }
+}
+
+async function handleTabActivated(tabId: number, windowId: number): Promise<void> {
+  const now = Date.now();
+  try {
+    const [tab, win] = await Promise.all([
+      chrome.tabs.get(tabId),
+      chrome.windows.get(windowId),
+    ]);
+    if (!tab.active) {
+      return;
+    }
+    if (!win.focused) {
+      if (windowFocused) {
+        await transitionTracking(activeDomain, false, now);
+      }
+    } else {
+      const nextDomain = typeof tab.url === "string" ? extractHostname(tab.url) : null;
+      await transitionTracking(nextDomain, true, now);
+    }
+
+    if (typeof tab.url === "string") {
+      await checkAndEnforceTab(tabId, tab.url);
+    }
+  } catch {
+    // Tab or window may have closed before inspection completed.
+  }
+}
+
+async function handleActiveTabUrlUpdated(windowId: number, url: string): Promise<void> {
+  const now = Date.now();
+  try {
+    const win = await chrome.windows.get(windowId);
+    if (!win.focused) {
+      return;
+    }
+    await transitionTracking(extractHostname(url), true, now);
+  } catch {
+    // Window may have closed mid-event.
+  }
+}
+
+async function handleWindowFocusChanged(windowId: number): Promise<void> {
+  const now = Date.now();
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    await transitionTracking(activeDomain, false, now);
+    return;
+  }
+
+  try {
+    const [activeTab] = await chrome.tabs.query({ active: true, windowId });
+    const nextDomain =
+      activeTab && typeof activeTab.url === "string" ? extractHostname(activeTab.url) : null;
+    await transitionTracking(nextDomain, true, now);
+  } catch {
+    await transitionTracking(null, true, now);
+  }
+}
+
 async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
   const profileId = await ensureProfileId();
   const manifest = chrome.runtime.getManifest();
@@ -131,6 +354,8 @@ async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
       extensionVersion: manifest.version,
       profileId,
     });
+
+    const triggeredBlocks = await flushUsage(Date.now(), false);
 
     const patch: Partial<ExtensionState> = {
       connected: true,
@@ -152,6 +377,9 @@ async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
     }
 
     const updated = await saveStatePatch(patch);
+    if (triggeredBlocks.length > 0 || ack.active_web_blocks) {
+      await recheckActiveTabs();
+    }
     scheduleNextHeartbeatTick(updated.nextHeartbeatSecs);
     return updated;
   } catch (err) {
@@ -165,7 +393,7 @@ async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
   }
 }
 
-async function handleNavigation(tabId: number, url: string): Promise<void> {
+async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
   if (tabId < 0 || !shouldCheckUrl(url)) {
     return;
   }
@@ -205,6 +433,7 @@ chrome.runtime.onInstalled.addListener(() => {
   void (async () => {
     await ensureProfileId();
     await ensureHeartbeatAlarm();
+    await resetUsageTrackingFromActiveTab();
     await runHeartbeat(true);
   })();
 });
@@ -213,6 +442,7 @@ chrome.runtime.onStartup.addListener(() => {
   void (async () => {
     await ensureProfileId();
     await ensureHeartbeatAlarm();
+    await resetUsageTrackingFromActiveTab();
     await runHeartbeat(true);
   })();
 });
@@ -225,20 +455,31 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId === 0) {
-    void handleNavigation(details.tabId, details.url);
+    void checkAndEnforceTab(details.tabId, details.url);
   }
 });
 
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
   if (details.frameId === 0) {
-    void handleNavigation(details.tabId, details.url);
+    void checkAndEnforceTab(details.tabId, details.url);
   }
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+chrome.tabs.onActivated.addListener((activeInfo) => {
+  void handleTabActivated(activeInfo.tabId, activeInfo.windowId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (typeof changeInfo.url === "string") {
-    void handleNavigation(tabId, changeInfo.url);
+    void checkAndEnforceTab(tabId, changeInfo.url);
+    if (tab.active) {
+      void handleActiveTabUrlUpdated(tab.windowId, changeInfo.url);
+    }
   }
+});
+
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  void handleWindowFocusChanged(windowId);
 });
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
@@ -279,5 +520,8 @@ void (async () => {
   const state = await loadState();
   await updateBadge(state);
   await ensureHeartbeatAlarm();
+  await initUsageTracking();
   await runHeartbeat(true);
 })();
+
+export { handleTabActivated, recheckActiveTabs, runHeartbeat };

@@ -97,6 +97,21 @@ export class NativeHostClient {
     return response;
   }
 
+  async reportUsage(
+    domain: string,
+    durationSecs: number,
+  ): Promise<Extract<NativeResponse, { type: "usage_ack" }>> {
+    const response = await this.sendRequest({
+      type: "report_usage",
+      domain,
+      duration_secs: durationSecs,
+    });
+    if (response.type !== "usage_ack") {
+      throw new Error(`Unexpected response type for report_usage: ${response.type}`);
+    }
+    return response;
+  }
+
   disconnect(): void {
     const currentPort = this.port;
     this.port = null;
@@ -143,7 +158,8 @@ export class NativeHostClient {
           profile_id?: string;
         }
       | { type: "check_url"; url: string }
-      | { type: "status" },
+      | { type: "status" }
+      | { type: "report_usage"; domain: string; duration_secs: number },
   ): Promise<NativeResponse> {
     const id = this.nextId;
     this.nextId += 1;
@@ -178,7 +194,7 @@ export class NativeHostClient {
   }
 
   private handleMessage(rawMessage: unknown): void {
-    if (!isNativeResponse(rawMessage)) {
+    if (!isNativeResponse(rawMessage) || typeof rawMessage.id !== "number") {
       return;
     }
 

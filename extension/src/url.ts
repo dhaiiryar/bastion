@@ -10,6 +10,22 @@ export function shouldCheckUrl(url: string): boolean {
   }
 }
 
+export function extractHostname(rawUrl: string): string | null {
+  if (!rawUrl) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+    return hostname.length > 0 ? hostname : null;
+  } catch {
+    return null;
+  }
+}
+
 export function buildBlockedPageUrl(
   extensionBaseUrl: string,
   blockedUrl: string,

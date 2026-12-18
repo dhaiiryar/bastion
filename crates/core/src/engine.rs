@@ -1,5 +1,6 @@
 //! Aggregate evaluation: which blocks are active at a moment, and what they block together.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -76,6 +77,13 @@ impl<'a> EffectivePolicy<'a> {
     }
 }
 
+/// Runtime exemptions for blocks whose daily allowance has remaining budget or that are on a break.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeBlockState {
+    pub allowance_remaining: HashSet<BlockId>,
+    pub on_break: HashSet<BlockId>,
+}
+
 /// Owned, sorted snapshot of the blocks active at one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicySnapshot {
@@ -87,7 +95,7 @@ impl PolicySnapshot {
     /// Selects the blocks that are enabled and inside their schedule at local time `at`,
     /// sorted deterministically by block ID.
     pub fn from_blocks(blocks: &[Block], at: DateTime) -> Self {
-        Self::from_blocks_and_frozen(blocks, at, None, Timestamp::UNIX_EPOCH)
+        Self::from_blocks_with_runtime(blocks, at, None, Timestamp::UNIX_EPOCH, &RuntimeBlockState::default())
     }
 
     /// Selects active blocks at local time `at` and applies any active frozen app allowlist at `now`.
@@ -97,7 +105,25 @@ impl PolicySnapshot {
         frozen: Option<&FrozenSession>,
         now: Timestamp,
     ) -> Self {
-        let mut active: Vec<Block> = blocks.iter().filter(|b| b.is_active(at)).cloned().collect();
+        Self::from_blocks_with_runtime(blocks, at, frozen, now, &RuntimeBlockState::default())
+    }
+
+    /// Selects active blocks at local time `at`, excluding blocks exempted by `runtime`,
+    /// and applies any active frozen app allowlist at `now`.
+    pub fn from_blocks_with_runtime(
+        blocks: &[Block],
+        at: DateTime,
+        frozen: Option<&FrozenSession>,
+        now: Timestamp,
+        runtime: &RuntimeBlockState,
+    ) -> Self {
+        let mut active: Vec<Block> = blocks
+            .iter()
+            .filter(|b| {
+                b.is_active(at) && !runtime.allowance_remaining.contains(&b.id) && !runtime.on_break.contains(&b.id)
+            })
+            .cloned()
+            .collect();
         active.sort_by_key(|b| b.id);
         let frozen_allowlist = frozen
             .filter(|session| session.is_active(now) && session.mode == FrozenMode::Allowlist)
@@ -662,5 +688,44 @@ mod tests {
             assert!(!mode_snap.has_active_app_blocks());
             assert!(!mode_snap.is_app_identity_blocked(&steam));
         }
+    }
+
+    #[test]
+    fn snapshot_from_blocks_with_runtime_excludes_allowance_and_breaks() {
+        let at = date(2026, 12, 14).at(12, 0, 0, 0);
+        let ts = |secs| Timestamp::from_second(secs).unwrap();
+
+        let b1 = block(1, &["a.com"], "");
+        let b2 = block(2, &["b.com"], "");
+        let b3 = block(3, &["c.com"], "");
+        let mut app_b4 = block(4, &[], "");
+        app_b4.settings.app_rules = vec!["steam".parse().unwrap()];
+
+        let mut runtime = RuntimeBlockState::default();
+        runtime.allowance_remaining.insert(b1.id);
+        runtime.on_break.insert(b2.id);
+
+        let allowlist_session = FrozenSession {
+            mode: FrozenMode::Allowlist,
+            started_at: ts(100),
+            end: ts(200),
+            allowed_apps: vec!["firefox".parse().unwrap()],
+        };
+
+        let snap = PolicySnapshot::from_blocks_with_runtime(
+            &[b1, b2, b3, app_b4],
+            at,
+            Some(&allowlist_session),
+            ts(150),
+            &runtime,
+        );
+
+        let active_ids: Vec<u128> = snap.active_blocks().iter().map(|b| b.id.as_u128()).collect();
+        assert_eq!(active_ids, [3, 4]);
+        assert!(!snap.is_domain_blocked("a.com"));
+        assert!(!snap.is_domain_blocked("b.com"));
+        assert!(snap.is_domain_blocked("c.com"));
+        assert!(snap.is_app_blocked(None, "steam"));
+        assert!(!snap.is_app_blocked(None, "firefox"));
     }
 }

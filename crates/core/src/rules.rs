@@ -428,6 +428,11 @@ pub fn normalize_host(input: &str) -> String {
     input.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Extracts and normalises the host portion of a bare domain or URL string.
+pub(crate) fn extract_url_host(input: &str) -> Option<String> {
+    ParsedUrl::parse(input).map(|parsed| parsed.host)
+}
+
 fn strip_www(host: &str) -> &str {
     match host.strip_prefix("www.") {
         // Keep `www.com` intact: stripping would leave a bare TLD.
