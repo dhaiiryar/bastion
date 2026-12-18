@@ -1,0 +1,13 @@
+Package: bastion
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Dhairya <dhaiiryar@users.noreply.github.com>
+Section: utils
+Priority: optional
+Installed-Size: @INSTALLED_SIZE@
+Depends: systemd, nftables, libc6, libpam0g
+Recommends: libwayland-client0 | libx11-6
+Homepage: https://github.com/dhaiiryar/bastion
+Description: Cold Turkey-style distraction blocker for Linux
+ Bastion blocks distracting websites and applications on a weekly schedule
+ with tamper-resistant locks, browser enforcement, and Frozen Turkey mode.

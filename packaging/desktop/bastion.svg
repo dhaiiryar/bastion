@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Bastion shield icon">
+  <path fill="#38bdf8" d="M 12.8 7.68 H 115.2 V 66.25 C 115.2 86 94 108 64 120.32 C 34 108 12.8 86 12.8 66.25 Z"/>
+  <path fill="#1e293b" d="M 23.04 16.64 H 104.96 V 65.23 C 104.96 82 88 100 64 110.08 C 40 100 23.04 82 23.04 65.23 Z"/>
+  <path fill="#f8fafc" d="M 38.4 34.56 H 49.28 V 46.08 H 58.24 V 34.56 H 69.76 V 46.08 H 78.72 V 34.56 H 89.6 V 85.76 H 72.32 V 65.28 H 55.68 V 85.76 H 38.4 Z"/>
+</svg>

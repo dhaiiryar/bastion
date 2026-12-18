@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+action="${1:-}"
+case "$action" in
+    remove|purge|0)
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl stop bastiond.service || true
+            systemctl disable bastiond.service || true
+            systemctl daemon-reload || true
+        fi
+        if [ "$action" = "purge" ]; then
+            rm -rf /var/lib/bastiond
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    "")
+        exit 0
+        ;;
+    *[!0-9]*)
+        exit 0
+        ;;
+    *)
+        if [ "$action" -lt 1 ] 2>/dev/null; then
+            exit 0
+        fi
+        ;;
+esac
+
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi

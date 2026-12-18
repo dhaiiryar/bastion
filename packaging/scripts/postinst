@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+action="${1:-}"
+case "$action" in
+    configure)
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure|"")
+        exit 0
+        ;;
+    *[!0-9]*)
+        exit 0
+        ;;
+    *)
+        if [ "$action" -lt 1 ] 2>/dev/null; then
+            exit 0
+        fi
+        ;;
+esac
+
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl enable bastiond.service || true
+    systemctl restart bastiond.service || systemctl start bastiond.service || true
+fi
+
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi

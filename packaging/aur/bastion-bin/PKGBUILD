@@ -1,0 +1,41 @@
+# Maintainer: Dhairya <dhaiiryar@users.noreply.github.com>
+
+pkgname=bastion-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cold Turkey-style distraction blocker for Linux (prebuilt binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/dhaiiryar/bastion"
+license=('custom:TBD')
+provides=('bastion')
+conflicts=('bastion')
+depends=('systemd' 'nftables' 'pam' 'gcc-libs' 'glibc')
+install=bastion.install
+source_x86_64=("https://github.com/dhaiiryar/bastion/releases/download/v${pkgver}/bastion-v${pkgver}-linux-x86_64.tar.gz")
+source_aarch64=("https://github.com/dhaiiryar/bastion/releases/download/v${pkgver}/bastion-v${pkgver}-linux-aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    cd "${srcdir}/bastion-v${pkgver}-linux-${CARCH}"
+
+    for bin in bastiond bastionctl bastion-nmh bastion-gui; do
+        install -Dm755 "bin/${bin}" "${pkgdir}/usr/bin/${bin}"
+    done
+
+    install -Dm644 "lib/security/pam_bastion.so" "${pkgdir}/usr/lib/security/pam_bastion.so"
+    install -Dm644 "systemd/bastiond.service" "${pkgdir}/usr/lib/systemd/system/bastiond.service"
+    install -Dm644 "desktop/bastion.desktop" "${pkgdir}/usr/share/applications/bastion.desktop"
+    install -Dm644 "desktop/bastion.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/bastion.svg"
+    install -Dm644 "pam/bastion.conf" "${pkgdir}/usr/share/doc/bastion/pam/bastion.conf"
+    install -Dm644 "nmh/com.bastion.nmh.chromium.json" "${pkgdir}/usr/share/bastion/nmh/com.bastion.nmh.chromium.json"
+    install -Dm644 "nmh/com.bastion.nmh.firefox.json" "${pkgdir}/usr/share/bastion/nmh/com.bastion.nmh.firefox.json"
+
+    if [ -d "extension/chrome" ] && [ -d "extension/firefox" ]; then
+        install -dm755 "${pkgdir}/usr/share/bastion/extension"
+        cp -a "extension/chrome" "${pkgdir}/usr/share/bastion/extension/chrome"
+        cp -a "extension/firefox" "${pkgdir}/usr/share/bastion/extension/firefox"
+        find "${pkgdir}/usr/share/bastion/extension" -type d -exec chmod 755 {} +
+        find "${pkgdir}/usr/share/bastion/extension" -type f -exec chmod 644 {} +
+    fi
+}
