@@ -1,15 +1,20 @@
-//! End-to-end integration tests driving a real `blockerd` process over Unix IPC.
+//! End-to-end integration tests driving a real `bastiond` process over Unix IPC.
 
+use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use blocker_core::{BlockSettings, PolicyError, Weakening};
-use blocker_ipc::{ApiError, Client, ClientProof, LockInfo, LockSpec, Request, Response};
+use bastion_core::schedule::MINUTES_PER_DAY;
+use bastion_core::{BlockSettings, Mode, PolicyError, Schedule, TimeSlot, Weakening, Weekday};
+use bastion_ipc::{ApiError, BrowserKind, Client, ClientProof, LockInfo, LockSpec, Request, Response, WebEnforcerKind};
+use bastion_platform_linux::BEGIN_MARKER;
+use jiff::{SignedDuration, ZonedDateTime};
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 struct DaemonProcess {
     child: Child,
@@ -17,12 +22,21 @@ struct DaemonProcess {
 
 impl DaemonProcess {
     async fn spawn(socket: &Path, db: &Path, boot_id: Option<&str>) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_blockerd"));
+        Self::spawn_with_args(socket, db, boot_id, &[] as &[&str]).await
+    }
+
+    async fn spawn_with_args<I, S>(socket: &Path, db: &Path, boot_id: Option<&str>, extra_args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bastiond"));
         cmd.arg("--socket").arg(socket).arg("--db").arg(db).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(id) = boot_id {
             cmd.arg("--boot-id").arg(id);
         }
-        let child = cmd.spawn().expect("failed to spawn blockerd");
+        cmd.args(extra_args);
+        let child = cmd.spawn().expect("failed to spawn bastiond");
         wait_for_socket(socket).await;
         Self { child }
     }
@@ -55,7 +69,7 @@ async fn wait_for_socket(socket: &Path) {
     panic!("daemon socket `{}` did not become ready in time", socket.display());
 }
 
-fn expect_block(resp: Response) -> blocker_ipc::BlockInfo {
+fn expect_block(resp: Response) -> bastion_ipc::BlockInfo {
     match resp {
         Response::Block(info) => info,
         other => panic!("expected Block response, got {other:?}"),
@@ -72,7 +86,7 @@ fn expect_rejected(resp: Response) -> Weakening {
 #[tokio::test]
 async fn timer_lock_policy_and_persistence_across_restart() {
     let tmp = TempDir::new().unwrap();
-    let socket = tmp.path().join("blockerd.sock");
+    let socket = tmp.path().join("bastiond.sock");
     let db = tmp.path().join("state.db");
 
     // 1. Start daemon and create a block.
@@ -173,7 +187,7 @@ async fn timer_lock_policy_and_persistence_across_restart() {
 #[tokio::test]
 async fn random_text_challenge_and_unlock_flow() {
     let tmp = TempDir::new().unwrap();
-    let socket = tmp.path().join("blockerd.sock");
+    let socket = tmp.path().join("bastiond.sock");
     let db = tmp.path().join("state.db");
 
     let daemon = DaemonProcess::spawn(&socket, &db, Some("boot-test-2")).await;
@@ -226,4 +240,474 @@ async fn random_text_challenge_and_unlock_flow() {
 
     drop(client);
     daemon.stop_gracefully().await;
+}
+
+fn slot_for_window(start_dt: jiff::civil::DateTime, end_dt: jiff::civil::DateTime) -> TimeSlot {
+    let day = Weekday::from(start_dt.weekday());
+    let start = u16::try_from(start_dt.hour()).expect("hour") * 60 + u16::try_from(start_dt.minute()).expect("min");
+    let raw_end = u16::try_from(end_dt.hour()).expect("hour") * 60 + u16::try_from(end_dt.minute()).expect("min");
+    let end = if raw_end == 0 { MINUTES_PER_DAY } else { raw_end };
+    TimeSlot::new(day, start, end).expect("valid non-empty time slot")
+}
+
+#[tokio::test]
+async fn hosts_fallback_enforces_and_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-hosts-1"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap()],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected status response");
+    };
+    assert_eq!(status.web_enforcer.kind, WebEnforcerKind::HostsFallback);
+    assert!(!status.web_enforcer.active);
+
+    let mut settings = BlockSettings::new("distractions");
+    settings.web_rules = vec!["reddit.com".parse().unwrap(), "youtube.com/shorts".parse().unwrap()];
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected status response");
+    };
+    assert_eq!(status.web_enforcer.kind, WebEnforcerKind::HostsFallback);
+    assert!(status.web_enforcer.active);
+
+    let Response::DomainCheck { host, blocked, matched_blocks } =
+        client.call(&Request::CheckDomain { host: "www.reddit.com".into() }).await.unwrap()
+    else {
+        panic!("expected domain check response");
+    };
+    assert_eq!(host, "www.reddit.com");
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![created.id]);
+
+    let Response::DomainCheck { host, blocked, matched_blocks } =
+        client.call(&Request::CheckDomain { host: "youtube.com".into() }).await.unwrap()
+    else {
+        panic!("expected domain check response");
+    };
+    assert_eq!(host, "youtube.com");
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+
+    let hosts_contents = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_contents.contains("127.0.0.1 localhost"));
+    assert!(hosts_contents.contains("0.0.0.0 reddit.com"));
+    assert!(hosts_contents.contains("0.0.0.0 www.reddit.com"));
+
+    // Disable block -> unblocks and clears managed hosts section.
+    let mut disabled = created.settings.clone();
+    disabled.enabled = false;
+    let updated = expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: disabled, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    assert!(!updated.active);
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".into() }).await.unwrap()
+    else {
+        panic!("expected domain check response");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected status response");
+    };
+    assert!(!status.web_enforcer.active);
+
+    let hosts_contents = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_contents.contains("127.0.0.1 localhost"));
+    assert!(!hosts_contents.contains("reddit.com"));
+    assert!(!hosts_contents.contains(BEGIN_MARKER));
+
+    // Re-enable block -> hosts section is written again.
+    let mut reenabled = updated.settings;
+    reenabled.enabled = true;
+    expect_block(
+        client
+            .call(&Request::UpdateBlock { id: created.id, settings: reenabled, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    let hosts_contents = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_contents.contains("0.0.0.0 reddit.com"));
+
+    // Graceful shutdown cleans up managed hosts entries.
+    drop(client);
+    daemon.stop_gracefully().await;
+    let hosts_contents = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_contents.contains("127.0.0.1 localhost"));
+    assert!(!hosts_contents.contains("reddit.com"));
+    assert!(!hosts_contents.contains(BEGIN_MARKER));
+}
+
+#[tokio::test]
+async fn scheduled_block_respects_active_window() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let now = ZonedDateTime::now().datetime();
+    let active_slot = slot_for_window(
+        now.checked_add(SignedDuration::from_hours(-1)).unwrap(),
+        now.checked_add(SignedDuration::from_hours(1)).unwrap(),
+    );
+    let inactive_slot = slot_for_window(
+        now.checked_add(SignedDuration::from_hours(-3)).unwrap(),
+        now.checked_add(SignedDuration::from_hours(-2)).unwrap(),
+    );
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-schedule-1"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--schedule-tick-secs", "1"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut active_settings = BlockSettings::new("active-window");
+    active_settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    active_settings.schedule = Schedule::Weekly(vec![active_slot]);
+    let active_block =
+        expect_block(client.call(&Request::CreateBlock { settings: active_settings, lock: None }).await.unwrap());
+    assert!(active_block.active);
+
+    let mut inactive_settings = BlockSettings::new("past-window");
+    inactive_settings.web_rules = vec!["news.com".parse().unwrap()];
+    inactive_settings.schedule = Schedule::Weekly(vec![inactive_slot]);
+    let inactive_block =
+        expect_block(client.call(&Request::CreateBlock { settings: inactive_settings, lock: None }).await.unwrap());
+    assert!(!inactive_block.active);
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "reddit.com".into() }).await.unwrap()
+    else {
+        panic!("expected domain check response");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![active_block.id]);
+
+    let Response::DomainCheck { blocked, matched_blocks, .. } =
+        client.call(&Request::CheckDomain { host: "news.com".into() }).await.unwrap()
+    else {
+        panic!("expected domain check response");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+
+    let hosts_contents = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_contents.contains("0.0.0.0 reddit.com"));
+    assert!(!hosts_contents.contains("news.com"));
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+fn find_nmh_binary() -> std::path::PathBuf {
+    let daemon_bin = Path::new(env!("CARGO_BIN_EXE_bastiond"));
+    let sibling = daemon_bin.with_file_name("bastion-nmh");
+    if sibling.exists() {
+        return sibling;
+    }
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let status = std::process::Command::new(cargo)
+        .args(["build", "-p", "bastion-nmh", "--bin", "bastion-nmh"])
+        .status()
+        .expect("invoke cargo build -p bastion-nmh --bin bastion-nmh");
+    assert!(status.success(), "cargo build --bin bastion-nmh failed");
+    assert!(sibling.exists(), "bastion-nmh binary missing at {}", sibling.display());
+    sibling
+}
+
+async fn write_nmh_frame(stdin: &mut ChildStdin, value: &serde_json::Value) {
+    let bytes = serde_json::to_vec(value).expect("serialize nmh request");
+    let len = u32::try_from(bytes.len()).expect("fits u32");
+    stdin.write_all(&len.to_ne_bytes()).await.expect("write nmh len");
+    stdin.write_all(&bytes).await.expect("write nmh payload");
+    stdin.flush().await.expect("flush nmh stdin");
+}
+
+async fn read_nmh_frame(stdout: &mut ChildStdout) -> serde_json::Value {
+    let mut len_buf = [0u8; 4];
+    stdout.read_exact(&mut len_buf).await.expect("read nmh len");
+    let len = usize::try_from(u32::from_ne_bytes(len_buf)).expect("fits usize");
+    let mut buf = vec![0u8; len];
+    stdout.read_exact(&mut buf).await.expect("read nmh payload");
+    serde_json::from_slice(&buf).expect("parse nmh response")
+}
+
+#[tokio::test]
+async fn check_url_evaluates_path_keyword_and_allowlist_rules() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn(&socket, &db, Some("boot-url-1")).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // Empty/whitespace URL must be rejected.
+    let empty_resp = client.call(&Request::CheckUrl { url: "   ".into() }).await.unwrap();
+    assert!(matches!(empty_resp, Response::Error { error: ApiError::InvalidInput { .. } }));
+
+    let mut shorts_settings = BlockSettings::new("shorts-block");
+    shorts_settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
+    let shorts_block =
+        expect_block(client.call(&Request::CreateBlock { settings: shorts_settings, lock: None }).await.unwrap());
+
+    let mut casino_settings = BlockSettings::new("gambling-block");
+    casino_settings.web_rules = vec!["keyword:casino".parse().unwrap()];
+    let casino_block =
+        expect_block(client.call(&Request::CreateBlock { settings: casino_settings, lock: None }).await.unwrap());
+
+    // Path rule matches /shorts, does not match /watch.
+    let Response::UrlCheck { url, blocked, matched_blocks, matched_block_names } =
+        client.call(&Request::CheckUrl { url: "https://youtube.com/shorts/abc".into() }).await.unwrap()
+    else {
+        panic!("expected UrlCheck");
+    };
+    assert_eq!(url, "https://youtube.com/shorts/abc");
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![shorts_block.id]);
+    assert_eq!(matched_block_names, vec!["shorts-block"]);
+
+    let Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } =
+        client.call(&Request::CheckUrl { url: "https://youtube.com/watch?v=123".into() }).await.unwrap()
+    else {
+        panic!("expected UrlCheck");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+    assert_eq!(matched_block_names, Vec::<String>::new());
+
+    // Keyword rule matches anywhere in URL.
+    let Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } =
+        client.call(&Request::CheckUrl { url: "https://example.org/play-casino-now".into() }).await.unwrap()
+    else {
+        panic!("expected UrlCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![casino_block.id]);
+    assert_eq!(matched_block_names, vec!["gambling-block"]);
+
+    // Allowlist block blocks everything not matching its rules.
+    let mut allow_settings = BlockSettings::new("docs-allow");
+    allow_settings.mode = Mode::Allowlist;
+    allow_settings.web_rules = vec!["docs.rs".parse().unwrap()];
+    let allow_block =
+        expect_block(client.call(&Request::CreateBlock { settings: allow_settings, lock: None }).await.unwrap());
+
+    let Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } =
+        client.call(&Request::CheckUrl { url: "https://docs.rs/tokio".into() }).await.unwrap()
+    else {
+        panic!("expected UrlCheck");
+    };
+    assert!(!blocked);
+    assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
+    assert_eq!(matched_block_names, Vec::<String>::new());
+
+    let Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } =
+        client.call(&Request::CheckUrl { url: "https://news.ycombinator.com/".into() }).await.unwrap()
+    else {
+        panic!("expected UrlCheck");
+    };
+    assert!(blocked);
+    assert_eq!(matched_blocks, vec![allow_block.id]);
+    assert_eq!(matched_block_names, vec!["docs-allow"]);
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn nmh_binary_bridges_heartbeats_url_checks_and_status() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    let daemon = DaemonProcess::spawn(&socket, &db, Some("boot-nmh-1")).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("focus");
+    settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let nmh_bin = find_nmh_binary();
+    let mut nmh = Command::new(nmh_bin)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--browser")
+        .arg("chrome")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bastion-nmh");
+
+    let mut stdin = nmh.stdin.take().expect("nmh stdin");
+    let mut stdout = nmh.stdout.take().expect("nmh stdout");
+
+    // 1. Heartbeat via NMH.
+    write_nmh_frame(
+        &mut stdin,
+        &serde_json::json!({
+            "id": 1,
+            "type": "heartbeat",
+            "extension_version": "0.1.0",
+            "profile_id": "Default"
+        }),
+    )
+    .await;
+    let hb_ack = read_nmh_frame(&mut stdout).await;
+    assert_eq!(hb_ack["id"], 1);
+    assert_eq!(hb_ack["type"], "heartbeat_ack");
+    assert_eq!(hb_ack["active_web_blocks"], true);
+    assert!(hb_ack["next_heartbeat_secs"].as_u64().unwrap() > 0);
+    assert!(hb_ack["server_time"].as_str().is_some());
+
+    // 2. Blocked URL check via NMH.
+    write_nmh_frame(
+        &mut stdin,
+        &serde_json::json!({
+            "id": 2,
+            "type": "check_url",
+            "url": "https://youtube.com/shorts/xyz"
+        }),
+    )
+    .await;
+    let blocked_resp = read_nmh_frame(&mut stdout).await;
+    assert_eq!(blocked_resp["id"], 2);
+    assert_eq!(blocked_resp["type"], "url_check");
+    assert_eq!(blocked_resp["blocked"], true);
+    assert_eq!(blocked_resp["matched_blocks"], serde_json::json!([created.id]));
+    assert_eq!(blocked_resp["matched_block_names"], serde_json::json!(["focus"]));
+
+    // 3. Allowed URL check via NMH.
+    write_nmh_frame(
+        &mut stdin,
+        &serde_json::json!({
+            "id": 3,
+            "type": "check_url",
+            "url": "https://docs.rs/anyhow"
+        }),
+    )
+    .await;
+    let allowed_resp = read_nmh_frame(&mut stdout).await;
+    assert_eq!(allowed_resp["id"], 3);
+    assert_eq!(allowed_resp["type"], "url_check");
+    assert_eq!(allowed_resp["blocked"], false);
+    assert_eq!(allowed_resp["matched_blocks"], serde_json::json!([]));
+    assert_eq!(allowed_resp["matched_block_names"], serde_json::json!([]));
+
+    // 4. Status via NMH.
+    write_nmh_frame(&mut stdin, &serde_json::json!({ "id": 4, "type": "status" })).await;
+    let nmh_status = read_nmh_frame(&mut stdout).await;
+    assert_eq!(nmh_status["id"], 4);
+    assert_eq!(nmh_status["type"], "status");
+    assert_eq!(nmh_status["active_block_count"], 1);
+    assert_eq!(nmh_status["locked_block_count"], 0);
+
+    // 5. Daemon Status reports the active Chrome heartbeat.
+    let Response::Status(daemon_status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected daemon status");
+    };
+    assert_eq!(daemon_status.browser_enforcer.active_heartbeats.len(), 1);
+    assert_eq!(daemon_status.browser_enforcer.active_heartbeats[0].browser, BrowserKind::Chrome);
+    assert_eq!(daemon_status.browser_enforcer.active_heartbeats[0].extension_version, "0.1.0");
+    assert!(daemon_status.browser_enforcer.active_heartbeats[0].healthy);
+
+    // Closing stdin causes bastion-nmh to exit cleanly with code 0.
+    drop(stdin);
+    let nmh_exit = tokio::time::timeout(Duration::from_secs(5), nmh.wait())
+        .await
+        .expect("nmh did not exit on EOF")
+        .expect("wait nmh");
+    assert!(nmh_exit.success(), "bastion-nmh exited with {nmh_exit}");
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn browser_enforcer_writes_and_cleans_up_policy_files() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let policy_root = tmp.path().join("policy-root");
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-browser-1"),
+        [
+            "--browser-enforcer",
+            "enforce",
+            "--browser-policy-root",
+            policy_root.to_str().unwrap(),
+            "--heartbeat-grace-secs",
+            "60",
+        ],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
+    let firefox_policy = policy_root.join("etc/firefox/policies/policies.json");
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
+
+    // Creating an active web block writes Chromium and Firefox policy files.
+    let mut settings = BlockSettings::new("web-block");
+    settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    assert!(chrome_policy.exists());
+    assert!(firefox_policy.exists());
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected daemon status");
+    };
+    assert!(status.browser_enforcer.policy_active);
+    assert!(status.browser_enforcer.heartbeat_enforcement_active);
+    assert!(status.browser_enforcer.managed_browsers.contains(&BrowserKind::Chrome));
+    assert!(status.browser_enforcer.managed_browsers.contains(&BrowserKind::Firefox));
+
+    // Deleting the block removes the policy files.
+    let Response::Deleted { id } =
+        client.call(&Request::DeleteBlock { id: created.id, proof: ClientProof::None }).await.unwrap()
+    else {
+        panic!("expected Deleted");
+    };
+    assert_eq!(id, created.id);
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
+
+    // Re-creating a web block writes them again, and daemon shutdown removes them.
+    let mut settings2 = BlockSettings::new("web-block-2");
+    settings2.web_rules = vec!["reddit.com".parse().unwrap()];
+    expect_block(client.call(&Request::CreateBlock { settings: settings2, lock: None }).await.unwrap());
+    assert!(chrome_policy.exists());
+    assert!(firefox_policy.exists());
+
+    drop(client);
+    daemon.stop_gracefully().await;
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
 }

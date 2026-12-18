@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Site Blocked — Bastion</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="blocked.js" defer></script>
+  </head>
+  <body class="blocked-page">
+    <main class="blocked-card" role="main">
+      <div class="brand-row">
+        <img src="icons/icon-48.png" alt="Bastion shield" class="brand-icon" width="36" height="36" />
+        <span class="brand-name">Bastion</span>
+      </div>
+      <h1 class="blocked-title">This site is blocked</h1>
+      <p class="blocked-subtitle">
+        Access to this address is currently restricted by an active Bastion block rule.
+      </p>
+      <div class="detail-group">
+        <div class="detail-label">Blocked URL</div>
+        <div id="blocked-url" class="url-box"></div>
+      </div>
+      <div class="detail-group">
+        <div class="detail-label">Matched Blocks</div>
+        <div id="blocked-rules" class="rules-list"></div>
+      </div>
+      <div class="actions-row">
+        <button id="go-back-btn" type="button" class="btn btn-primary">Go Back</button>
+      </div>
+    </main>
+  </body>
+</html>

@@ -4,6 +4,9 @@ pub mod client;
 pub mod codec;
 pub mod protocol;
 
+pub use bastion_platform::{
+    BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus, WebEnforcerKind, WebEnforcerStatus,
+};
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use protocol::{
@@ -90,5 +93,135 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, resp);
+    }
+
+    #[test]
+    fn check_domain_and_status_serde_round_trip() {
+        let req = Request::CheckDomain { host: "reddit.com".to_owned() };
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(req_json["op"], "check_domain");
+        assert_eq!(req_json["host"], "reddit.com");
+        let req_round: Request = serde_json::from_value(req_json).unwrap();
+        assert_eq!(req_round, req);
+
+        let block_id = Uuid::from_u128(7);
+        let resp =
+            Response::DomainCheck { host: "reddit.com".to_owned(), blocked: true, matched_blocks: vec![block_id] };
+        let resp_json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_json["kind"], "domain_check");
+        assert_eq!(resp_json["blocked"], true);
+        let resp_round: Response = serde_json::from_value(resp_json).unwrap();
+        assert_eq!(resp_round, resp);
+
+        let status = DaemonStatus {
+            daemon_version: "0.1.0".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            boot_id: "boot-1".to_owned(),
+            now: jiff::Timestamp::UNIX_EPOCH,
+            block_count: 3,
+            active_block_count: 2,
+            locked_block_count: 1,
+            web_enforcer: WebEnforcerStatus {
+                kind: WebEnforcerKind::DnsNftables,
+                active: true,
+                dns_listen_addr: Some("127.0.0.1:5353".to_owned()),
+                detail: Some("enforcing".to_owned()),
+            },
+            browser_enforcer: BrowserEnforcerStatus {
+                policy_active: true,
+                heartbeat_enforcement_active: true,
+                managed_browsers: vec![BrowserKind::Chrome, BrowserKind::Firefox],
+                active_heartbeats: vec![BrowserHeartbeatInfo {
+                    browser: BrowserKind::Chrome,
+                    extension_version: "0.1.0".to_owned(),
+                    age_secs: 2,
+                    healthy: true,
+                }],
+                detail: Some("browser enforcement active".to_owned()),
+            },
+        };
+        let status_json = serde_json::to_string(&status).unwrap();
+        let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_round, status);
+
+        // Older daemons/payloads without `web_enforcer` or `browser_enforcer` must deserialize using `Default`.
+        let legacy_json = serde_json::json!({
+            "daemon_version": "0.1.0",
+            "protocol_version": PROTOCOL_VERSION,
+            "boot_id": "boot-1",
+            "now": "1970-01-01T00:00:00Z",
+            "block_count": 1,
+            "active_block_count": 1,
+            "locked_block_count": 0
+        });
+        let legacy_status: DaemonStatus = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_status.web_enforcer, WebEnforcerStatus::default());
+        assert_eq!(legacy_status.browser_enforcer, BrowserEnforcerStatus::default());
+        assert_eq!(legacy_status.block_count, 1);
+    }
+
+    #[test]
+    fn url_check_and_browser_heartbeat_serde_round_trip() {
+        let url_req = Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() };
+        let url_req_json = serde_json::to_value(&url_req).unwrap();
+        assert_eq!(url_req_json["op"], "check_url");
+        assert_eq!(url_req_json["url"], "https://youtube.com/shorts/abc");
+        let url_req_round: Request = serde_json::from_value(url_req_json).unwrap();
+        assert_eq!(url_req_round, url_req);
+
+        let block_id = Uuid::from_u128(9);
+        let url_resp = Response::UrlCheck {
+            url: "https://youtube.com/shorts/abc".to_owned(),
+            blocked: true,
+            matched_blocks: vec![block_id],
+            matched_block_names: vec!["Focus".to_owned()],
+        };
+        let url_resp_json = serde_json::to_value(&url_resp).unwrap();
+        assert_eq!(url_resp_json["kind"], "url_check");
+        assert_eq!(url_resp_json["blocked"], true);
+        assert_eq!(url_resp_json["matched_block_names"], serde_json::json!(["Focus"]));
+        let url_resp_round: Response = serde_json::from_value(url_resp_json).unwrap();
+        assert_eq!(url_resp_round, url_resp);
+
+        let hb_req = Request::BrowserHeartbeat {
+            browser: BrowserKind::Brave,
+            extension_version: "0.2.0".to_owned(),
+            profile_id: Some("Profile 1".to_owned()),
+        };
+        let hb_req_json = serde_json::to_value(&hb_req).unwrap();
+        assert_eq!(hb_req_json["op"], "browser_heartbeat");
+        assert_eq!(hb_req_json["browser"], "brave");
+        assert_eq!(hb_req_json["extension_version"], "0.2.0");
+        assert_eq!(hb_req_json["profile_id"], "Profile 1");
+        let hb_req_round: Request = serde_json::from_value(hb_req_json).unwrap();
+        assert_eq!(hb_req_round, hb_req);
+
+        // `profile_id` defaults to `None` when omitted.
+        let hb_minimal_json = serde_json::json!({
+            "op": "browser_heartbeat",
+            "browser": "firefox",
+            "extension_version": "0.2.0"
+        });
+        let hb_minimal: Request = serde_json::from_value(hb_minimal_json).unwrap();
+        assert_eq!(
+            hb_minimal,
+            Request::BrowserHeartbeat {
+                browser: BrowserKind::Firefox,
+                extension_version: "0.2.0".to_owned(),
+                profile_id: None,
+            }
+        );
+
+        let ack = Response::HeartbeatAck {
+            server_time: jiff::Timestamp::UNIX_EPOCH,
+            active_web_blocks: true,
+            next_heartbeat_secs: 15,
+        };
+        let ack_json = serde_json::to_value(&ack).unwrap();
+        assert_eq!(ack_json["kind"], "heartbeat_ack");
+        assert_eq!(ack_json["active_web_blocks"], true);
+        assert_eq!(ack_json["next_heartbeat_secs"], 15);
+        let ack_round: Response = serde_json::from_value(ack_json).unwrap();
+        assert_eq!(ack_round, ack);
     }
 }

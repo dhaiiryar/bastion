@@ -1,17 +1,17 @@
 [Unit]
-Description=Blocker daemon (blockerd)
+Description=Bastion daemon (bastiond)
 After=network.target
 RefuseManualStop=yes
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/blockerd
+ExecStart=/usr/bin/bastiond
 Restart=always
 RestartSec=1
 
-RuntimeDirectory=blockerd
+RuntimeDirectory=bastiond
 RuntimeDirectoryMode=0755
-StateDirectory=blockerd
+StateDirectory=bastiond
 StateDirectoryMode=0700
 
 # Retain capabilities required by upcoming enforcers (DNS/nftables, fanotify, process kill,

@@ -1,0 +1,511 @@
+//! `bastion-nmh`: Native Messaging Host bridge between browser extensions and `bastiond`.
+
+mod framing;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use bastion_ipc::{ApiError, Client, IpcError, Request, Response};
+use bastion_platform::BrowserKind;
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::{debug, error};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+use crate::framing::{read_native_message, write_native_message};
+
+const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
+
+#[derive(Debug, Parser)]
+#[command(name = "bastion-nmh", version, about = "Native Messaging Host bridge for bastiond")]
+struct Args {
+    /// Path to the bastiond Unix socket.
+    #[arg(long, env = "BASTIOND_SOCKET")]
+    socket: Option<PathBuf>,
+
+    /// Optional browser override (auto-detected from parent process if omitted).
+    #[arg(long)]
+    browser: Option<BrowserKind>,
+
+    /// Positional arguments passed by browsers (manifest path or extension origin), ignored.
+    #[arg(hide = true)]
+    _positional: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum NmhRequest {
+    Heartbeat {
+        id: u64,
+        #[serde(default)]
+        browser: Option<BrowserKind>,
+        extension_version: String,
+        #[serde(default)]
+        profile_id: Option<String>,
+    },
+    CheckUrl {
+        id: u64,
+        url: String,
+    },
+    Status {
+        id: u64,
+    },
+}
+
+impl NmhRequest {
+    const fn id(&self) -> u64 {
+        match self {
+            Self::Heartbeat { id, .. } | Self::CheckUrl { id, .. } | Self::Status { id } => *id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum NmhResponse {
+    HeartbeatAck {
+        id: u64,
+        server_time: String,
+        active_web_blocks: bool,
+        next_heartbeat_secs: u64,
+    },
+    UrlCheck {
+        id: u64,
+        url: String,
+        blocked: bool,
+        matched_blocks: Vec<Uuid>,
+        matched_block_names: Vec<String>,
+    },
+    Status {
+        id: u64,
+        daemon_version: String,
+        active_block_count: usize,
+        locked_block_count: usize,
+    },
+    Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+struct DaemonBridge {
+    socket_path: PathBuf,
+    client: Option<Client>,
+    detected_browser: Option<BrowserKind>,
+}
+
+impl DaemonBridge {
+    fn new(socket_path: PathBuf, detected_browser: Option<BrowserKind>) -> Self {
+        Self { socket_path, client: None, detected_browser }
+    }
+
+    async fn handle_raw(&mut self, payload: &[u8]) -> NmhResponse {
+        let req: NmhRequest = match serde_json::from_slice(payload) {
+            Ok(req) => req,
+            Err(err) => {
+                #[derive(Deserialize)]
+                struct MaybeId {
+                    id: Option<u64>,
+                }
+                let id = serde_json::from_slice::<MaybeId>(payload).ok().and_then(|m| m.id);
+                return NmhResponse::Error {
+                    id,
+                    code: "invalid_message".to_owned(),
+                    message: format!("invalid NMH JSON request: {err}"),
+                };
+            }
+        };
+
+        self.dispatch(req).await
+    }
+
+    async fn dispatch(&mut self, req: NmhRequest) -> NmhResponse {
+        let req_id = req.id();
+        let ipc_req = match req {
+            NmhRequest::Heartbeat { id, browser, extension_version, profile_id } => {
+                let Some(resolved_browser) = browser.or(self.detected_browser) else {
+                    return NmhResponse::Error {
+                        id: Some(id),
+                        code: "unknown_browser".to_owned(),
+                        message: "unable to determine browser kind; pass --browser or include \"browser\" in heartbeat"
+                            .to_owned(),
+                    };
+                };
+                Request::BrowserHeartbeat { browser: resolved_browser, extension_version, profile_id }
+            }
+            NmhRequest::CheckUrl { url, .. } => Request::CheckUrl { url },
+            NmhRequest::Status { .. } => Request::Status,
+        };
+
+        match self.call_daemon(&ipc_req).await {
+            Ok(Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs }) => {
+                NmhResponse::HeartbeatAck {
+                    id: req_id,
+                    server_time: server_time.to_string(),
+                    active_web_blocks,
+                    next_heartbeat_secs,
+                }
+            }
+            Ok(Response::UrlCheck { url, blocked, matched_blocks, matched_block_names }) => {
+                NmhResponse::UrlCheck { id: req_id, url, blocked, matched_blocks, matched_block_names }
+            }
+            Ok(Response::Status(status)) => NmhResponse::Status {
+                id: req_id,
+                daemon_version: status.daemon_version,
+                active_block_count: status.active_block_count,
+                locked_block_count: status.locked_block_count,
+            },
+            Ok(Response::Error { error }) => NmhResponse::Error {
+                id: Some(req_id),
+                code: api_error_code(&error).to_owned(),
+                message: error.to_string(),
+            },
+            Ok(other) => NmhResponse::Error {
+                id: Some(req_id),
+                code: "unexpected_response".to_owned(),
+                message: format!("unexpected response from bastiond: {other:?}"),
+            },
+            Err((code, message)) => NmhResponse::Error { id: Some(req_id), code, message },
+        }
+    }
+
+    async fn call_daemon(&mut self, request: &Request) -> std::result::Result<Response, (String, String)> {
+        if self.client.is_none() {
+            let client = Client::connect(&self.socket_path)
+                .await
+                .map_err(|err| ("daemon_unavailable".to_owned(), format!("failed to connect to bastiond: {err}")))?;
+            self.client = Some(client);
+        }
+
+        let first_err = match self.client.as_mut().expect("client initialized").call(request).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => err,
+        };
+
+        match first_err {
+            IpcError::Io(_) | IpcError::Closed => {
+                debug!(error = %first_err, "IPC connection failed; reconnecting once to bastiond");
+                self.client = None;
+                let mut client = Client::connect(&self.socket_path).await.map_err(|err| {
+                    ("daemon_unavailable".to_owned(), format!("failed to reconnect to bastiond: {err}"))
+                })?;
+                match client.call(request).await {
+                    Ok(resp) => {
+                        self.client = Some(client);
+                        Ok(resp)
+                    }
+                    Err(err @ (IpcError::Io(_) | IpcError::Closed)) => {
+                        Err(("daemon_unavailable".to_owned(), format!("bastiond connection failed after retry: {err}")))
+                    }
+                    Err(err) => Err(("ipc_error".to_owned(), err.to_string())),
+                }
+            }
+            other => {
+                self.client = None;
+                Err(("ipc_error".to_owned(), other.to_string()))
+            }
+        }
+    }
+}
+
+const fn api_error_code(err: &ApiError) -> &'static str {
+    match err {
+        ApiError::NotFound { .. } => "not_found",
+        ApiError::InvalidInput { .. } => "invalid_input",
+        ApiError::Validation { .. } => "validation_error",
+        ApiError::Lock { .. } => "lock_error",
+        ApiError::Policy { .. } => "policy_error",
+        ApiError::ChallengeNotFound => "challenge_not_found",
+        ApiError::UnsupportedVersion { .. } => "unsupported_version",
+        ApiError::Internal { .. } => "internal_error",
+    }
+}
+
+fn default_socket_path() -> PathBuf {
+    let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
+    if rustix::process::geteuid().is_root() {
+        return system_path;
+    }
+    let dev_path = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(runtime_dir) if !runtime_dir.is_empty() => PathBuf::from(runtime_dir).join("bastiond.sock"),
+        _ => {
+            let uid = rustix::process::geteuid().as_raw();
+            PathBuf::from(format!("/tmp/bastiond-{uid}.sock"))
+        }
+    };
+    if dev_path.exists() {
+        dev_path
+    } else if system_path.exists() {
+        system_path
+    } else {
+        dev_path
+    }
+}
+
+fn detect_startup_browser(cli_browser: Option<BrowserKind>) -> Option<BrowserKind> {
+    if cli_browser.is_some() {
+        return cli_browser;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        bastion_platform_linux::detect_parent_browser(std::process::id())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+async fn run_bridge<R, W>(reader: &mut R, writer: &mut W, bridge: &mut DaemonBridge) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    while let Some(raw) = read_native_message(reader).await? {
+        let response = bridge.handle_raw(&raw).await;
+        let encoded = serde_json::to_vec(&response)?;
+        write_native_message(writer, &encoded).await?;
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+
+    let args = Args::parse();
+    let socket = args.socket.unwrap_or_else(default_socket_path);
+    let detected_browser = detect_startup_browser(args.browser);
+    debug!(socket = %socket.display(), ?detected_browser, "starting bastion-nmh");
+
+    let mut bridge = DaemonBridge::new(socket, detected_browser);
+    let mut stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+
+    match run_bridge(&mut stdin, &mut stdout, &mut bridge).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!(error = %err, "bastion-nmh failed");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bastion_ipc::{
+        BrowserEnforcerStatus, DaemonStatus, PROTOCOL_VERSION, WebEnforcerStatus, read_frame, server_handshake,
+        write_frame,
+    };
+    use jiff::Timestamp;
+    use tempfile::TempDir;
+    use tokio::io::BufReader;
+    use tokio::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn nmh_request_and_response_serde_round_trip() {
+        let hb_json = serde_json::json!({
+            "id": 1,
+            "type": "heartbeat",
+            "browser": "firefox",
+            "extension_version": "0.1.0",
+            "profile_id": "default-release"
+        });
+        let hb: NmhRequest = serde_json::from_value(hb_json).expect("parse heartbeat");
+        assert_eq!(
+            hb,
+            NmhRequest::Heartbeat {
+                id: 1,
+                browser: Some(BrowserKind::Firefox),
+                extension_version: "0.1.0".to_owned(),
+                profile_id: Some("default-release".to_owned()),
+            }
+        );
+
+        let hb_minimal: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 2,
+            "type": "heartbeat",
+            "extension_version": "0.1.0"
+        }))
+        .expect("parse minimal heartbeat");
+        assert_eq!(
+            hb_minimal,
+            NmhRequest::Heartbeat { id: 2, browser: None, extension_version: "0.1.0".to_owned(), profile_id: None }
+        );
+
+        let check_url: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 3,
+            "type": "check_url",
+            "url": "https://youtube.com/shorts/123"
+        }))
+        .expect("parse check_url");
+        assert_eq!(check_url, NmhRequest::CheckUrl { id: 3, url: "https://youtube.com/shorts/123".to_owned() });
+
+        let status: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 4,
+            "type": "status"
+        }))
+        .expect("parse status");
+        assert_eq!(status, NmhRequest::Status { id: 4 });
+
+        let ack = NmhResponse::HeartbeatAck {
+            id: 1,
+            server_time: "2026-12-18T00:00:00Z".to_owned(),
+            active_web_blocks: true,
+            next_heartbeat_secs: 5,
+        };
+        let ack_val = serde_json::to_value(&ack).expect("serialize ack");
+        assert_eq!(ack_val["type"], "heartbeat_ack");
+        assert_eq!(serde_json::from_value::<NmhResponse>(ack_val).expect("round-trip ack"), ack);
+
+        let err_no_id =
+            NmhResponse::Error { id: None, code: "invalid_message".to_owned(), message: "bad json".to_owned() };
+        let err_val = serde_json::to_value(&err_no_id).expect("serialize err");
+        assert_eq!(err_val, serde_json::json!({ "type": "error", "code": "invalid_message", "message": "bad json" }));
+        assert_eq!(serde_json::from_value::<NmhResponse>(err_val).expect("round-trip err"), err_no_id);
+    }
+
+    fn spawn_mock_daemon(socket_path: &std::path::Path) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = UnixListener::bind(socket_path).expect("bind mock daemon");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_clone = Arc::clone(&connections);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_num = connections_clone.fetch_add(1, Ordering::SeqCst);
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                if server_handshake(&mut reader, &mut write_half, "0.1.0").await.is_err() {
+                    continue;
+                }
+                while let Ok(Some(req)) = read_frame::<_, Request>(&mut reader).await {
+                    // Drop the first connection on CheckUrl so DaemonBridge exercises single reconnect-and-retry.
+                    if conn_num == 0 && matches!(req, Request::CheckUrl { .. }) {
+                        break;
+                    }
+                    let resp = match req {
+                        Request::BrowserHeartbeat { browser, .. } => {
+                            assert_eq!(browser, BrowserKind::Chrome);
+                            Response::HeartbeatAck {
+                                server_time: Timestamp::UNIX_EPOCH,
+                                active_web_blocks: true,
+                                next_heartbeat_secs: 5,
+                            }
+                        }
+                        Request::CheckUrl { url } => Response::UrlCheck {
+                            url,
+                            blocked: true,
+                            matched_blocks: vec![Uuid::from_u128(1)],
+                            matched_block_names: vec!["Focus".to_owned()],
+                        },
+                        Request::Status => Response::Status(DaemonStatus {
+                            daemon_version: "0.1.0".to_owned(),
+                            protocol_version: PROTOCOL_VERSION,
+                            boot_id: "boot-test".to_owned(),
+                            now: Timestamp::UNIX_EPOCH,
+                            block_count: 2,
+                            active_block_count: 1,
+                            locked_block_count: 1,
+                            web_enforcer: WebEnforcerStatus::default(),
+                            browser_enforcer: BrowserEnforcerStatus::default(),
+                        }),
+                        other => panic!("unexpected IPC request: {other:?}"),
+                    };
+                    if write_frame(&mut write_half, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (connections, handle)
+    }
+
+    #[tokio::test]
+    async fn dispatch_handles_browser_resolution_reconnect_and_errors() {
+        let dir = TempDir::new().expect("create temp dir");
+        let socket_path = dir.path().join("bastiond.sock");
+        let (connections, server_task) = spawn_mock_daemon(&socket_path);
+
+        // 1. Unknown browser when neither request nor bridge provides one.
+        let mut no_browser_bridge = DaemonBridge::new(socket_path.clone(), None);
+        let resp = no_browser_bridge.handle_raw(br#"{"id":10,"type":"heartbeat","extension_version":"0.1.0"}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::Error {
+                id: Some(10),
+                code: "unknown_browser".to_owned(),
+                message: "unable to determine browser kind; pass --browser or include \"browser\" in heartbeat"
+                    .to_owned(),
+            }
+        );
+
+        // 2. Request browser overrides detected browser.
+        let mut firefox_bridge = DaemonBridge::new(socket_path.clone(), Some(BrowserKind::Firefox));
+        let resp = firefox_bridge
+            .handle_raw(br#"{"id":11,"type":"heartbeat","browser":"chrome","extension_version":"0.1.0"}"#)
+            .await;
+        assert_eq!(
+            resp,
+            NmhResponse::HeartbeatAck {
+                id: 11,
+                server_time: "1970-01-01T00:00:00Z".to_owned(),
+                active_web_blocks: true,
+                next_heartbeat_secs: 5,
+            }
+        );
+
+        // 3. Second request on same bridge drops connection on server side -> bridge reconnects once and succeeds.
+        let resp =
+            firefox_bridge.handle_raw(br#"{"id":12,"type":"check_url","url":"https://youtube.com/shorts/abc"}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::UrlCheck {
+                id: 12,
+                url: "https://youtube.com/shorts/abc".to_owned(),
+                blocked: true,
+                matched_blocks: vec![Uuid::from_u128(1)],
+                matched_block_names: vec!["Focus".to_owned()],
+            }
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+        // 4. Status request.
+        let resp = firefox_bridge.handle_raw(br#"{"id":13,"type":"status"}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::Status {
+                id: 13,
+                daemon_version: "0.1.0".to_owned(),
+                active_block_count: 1,
+                locked_block_count: 1,
+            }
+        );
+
+        // 5. Malformed JSON without id returns error with id: None.
+        let resp = firefox_bridge.handle_raw(b"{not json").await;
+        assert!(matches!(resp, NmhResponse::Error { id: None, ref code, .. } if code == "invalid_message"));
+
+        // 6. Unavailable daemon returns daemon_unavailable.
+        let mut dead_bridge = DaemonBridge::new(dir.path().join("missing.sock"), Some(BrowserKind::Chrome));
+        let resp = dead_bridge.handle_raw(br#"{"id":14,"type":"status"}"#).await;
+        assert!(matches!(resp, NmhResponse::Error { id: Some(14), ref code, .. } if code == "daemon_unavailable"));
+
+        server_task.abort();
+    }
+}

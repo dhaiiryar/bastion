@@ -1,5 +1,5 @@
 [package]
-name = "blocker-core"
+name = "bastion-core"
 description = "Pure domain model, rule engine, schedules and lock policy."
 version.workspace = true
 edition.workspace = true

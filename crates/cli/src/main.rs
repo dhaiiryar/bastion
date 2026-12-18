@@ -1,21 +1,24 @@
-//! `blockerctl`: command-line client for `blockerd`.
+//! `bastionctl`: command-line client for `bastiond`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
-use blocker_core::schedule::parse_slots;
-use blocker_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
-use blocker_ipc::{BlockInfo, Client, ClientProof, DaemonStatus, LockInfo, LockSpec, Request, Response};
+use bastion_core::schedule::parse_slots;
+use bastion_core::{AppRule, BlockSettings, Mode, Schedule, WebRule};
+use bastion_ipc::{
+    BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof, DaemonStatus, LockInfo, LockSpec,
+    Request, Response, WebEnforcerKind, WebEnforcerStatus,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
-#[command(name = "blockerctl", version, about = "Command-line client for blockerd")]
+#[command(name = "bastionctl", version, about = "Command-line client for bastiond")]
 struct Cli {
-    /// Path to the blockerd Unix socket.
-    #[arg(long, env = "BLOCKERD_SOCKET", global = true)]
+    /// Path to the bastiond Unix socket.
+    #[arg(long, env = "BASTIOND_SOCKET", global = true)]
     socket: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
@@ -40,6 +43,10 @@ enum Command {
         #[command(subcommand)]
         action: LockAction,
     },
+    /// Check whether a domain is currently blocked.
+    Check { domain: String },
+    /// Check whether a URL is currently blocked.
+    CheckUrl { url: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -63,7 +70,7 @@ struct ProofArgs {
     #[arg(long)]
     password: Option<String>,
 
-    /// Challenge id returned by `blockerctl lock challenge`.
+    /// Challenge id returned by `bastionctl lock challenge`.
     #[arg(long, requires = "random_text")]
     challenge_id: Option<Uuid>,
 
@@ -151,7 +158,7 @@ enum LockAction {
     },
 }
 
-const SYSTEM_SOCKET_PATH: &str = "/run/blockerd/blockerd.sock";
+const SYSTEM_SOCKET_PATH: &str = "/run/bastiond/bastiond.sock";
 
 fn default_socket_path() -> PathBuf {
     let system_path = PathBuf::from(SYSTEM_SOCKET_PATH);
@@ -159,10 +166,10 @@ fn default_socket_path() -> PathBuf {
         return system_path;
     }
     let dev_path = match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(runtime_dir) if !runtime_dir.is_empty() => PathBuf::from(runtime_dir).join("blockerd.sock"),
+        Ok(runtime_dir) if !runtime_dir.is_empty() => PathBuf::from(runtime_dir).join("bastiond.sock"),
         _ => {
             let uid = rustix::process::geteuid().as_raw();
-            PathBuf::from(format!("/tmp/blockerd-{uid}.sock"))
+            PathBuf::from(format!("/tmp/bastiond-{uid}.sock"))
         }
     };
     if dev_path.exists() {
@@ -197,12 +204,14 @@ async fn run(cli: Cli) -> Result<bool> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
     let mut client = Client::connect(&socket)
         .await
-        .with_context(|| format!("failed to connect to blockerd at `{}`", socket.display()))?;
+        .with_context(|| format!("failed to connect to bastiond at `{}`", socket.display()))?;
 
     let response = match cli.command {
         Command::Status => client.call(&Request::Status).await?,
         Command::Block { action } => dispatch_block(&mut client, action).await?,
         Command::Lock { action } => dispatch_lock(&mut client, action).await?,
+        Command::Check { domain } => client.call(&Request::CheckDomain { host: domain }).await?,
+        Command::CheckUrl { url } => client.call(&Request::CheckUrl { url }).await?,
     };
 
     print_response(&response, cli.json);
@@ -406,18 +415,92 @@ fn print_response(response: &Response, json: bool) {
             println!("  id:   {challenge_id}");
             println!("  text: {text}");
         }
+        Response::DomainCheck { host, blocked, matched_blocks } => {
+            if *blocked {
+                println!("{host}: blocked");
+                if !matched_blocks.is_empty() {
+                    let ids: Vec<String> = matched_blocks.iter().map(ToString::to_string).collect();
+                    println!("  matched blocks: {}", ids.join(", "));
+                }
+            } else {
+                println!("{host}: allowed");
+            }
+        }
+        Response::UrlCheck { blocked, matched_blocks, matched_block_names, .. } => {
+            println!("{}", format_url_check(*blocked, matched_blocks, matched_block_names));
+        }
+        Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs } => {
+            println!(
+                "heartbeat ack at {server_time} (active_web_blocks={active_web_blocks}, next={next_heartbeat_secs}s)"
+            );
+        }
         Response::Error { error } => eprintln!("error: {error}"),
     }
 }
 
 fn print_status(status: &DaemonStatus) {
-    println!("blockerd v{} (protocol v{})", status.daemon_version, status.protocol_version);
+    println!("bastiond v{} (protocol v{})", status.daemon_version, status.protocol_version);
     println!("boot id: {}", status.boot_id);
     println!("now:     {}", status.now);
     println!(
         "blocks:  {} total, {} active, {} locked",
         status.block_count, status.active_block_count, status.locked_block_count
     );
+    println!("web:     {}", format_web_enforcer(&status.web_enforcer));
+    println!("browser: {}", format_browser_enforcer(&status.browser_enforcer));
+    for hb in &status.browser_enforcer.active_heartbeats {
+        println!("  heartbeat: {}", format_browser_heartbeat(hb));
+    }
+}
+
+fn format_url_check(blocked: bool, matched_blocks: &[Uuid], matched_block_names: &[String]) -> String {
+    if !blocked {
+        return "ALLOWED".to_owned();
+    }
+    if !matched_block_names.is_empty() {
+        return format!("BLOCKED ({})", matched_block_names.join(", "));
+    }
+    if !matched_blocks.is_empty() {
+        let ids: Vec<String> = matched_blocks.iter().map(ToString::to_string).collect();
+        return format!("BLOCKED ({})", ids.join(", "));
+    }
+    "BLOCKED".to_owned()
+}
+
+fn format_browser_enforcer(browser: &BrowserEnforcerStatus) -> String {
+    let policy_state = if browser.policy_active { "active" } else { "inactive" };
+    let hb_state = if browser.heartbeat_enforcement_active { "active" } else { "inactive" };
+    let mut parts = vec![format!("policy={policy_state}"), format!("heartbeat={hb_state}")];
+    if !browser.managed_browsers.is_empty() {
+        let browsers: Vec<String> = browser.managed_browsers.iter().map(ToString::to_string).collect();
+        parts.push(format!("managed=[{}]", browsers.join(", ")));
+    }
+    if let Some(detail) = &browser.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
+}
+
+fn format_browser_heartbeat(hb: &BrowserHeartbeatInfo) -> String {
+    let health = if hb.healthy { "healthy" } else { "stale" };
+    format!("{} v{} (age {}s, {health})", hb.browser, hb.extension_version, hb.age_secs)
+}
+
+fn format_web_enforcer(web: &WebEnforcerStatus) -> String {
+    let kind = match web.kind {
+        WebEnforcerKind::None => "none",
+        WebEnforcerKind::DnsNftables => "dns_nftables",
+        WebEnforcerKind::HostsFallback => "hosts_fallback",
+    };
+    let state = if web.active { "active" } else { "inactive" };
+    let mut parts = vec![format!("{kind} ({state})")];
+    if let Some(addr) = &web.dns_listen_addr {
+        parts.push(format!("dns={addr}"));
+    }
+    if let Some(detail) = &web.detail {
+        parts.push(detail.clone());
+    }
+    parts.join(", ")
 }
 
 fn print_block_list(blocks: &[BlockInfo]) {
@@ -483,5 +566,62 @@ mod tests {
         assert!(parse_duration_secs("").is_err());
         assert!(parse_duration_secs("10x").is_err());
         assert!(parse_duration_secs("1h30").is_err());
+    }
+
+    #[test]
+    fn formats_web_enforcer_status() {
+        assert_eq!(format_web_enforcer(&WebEnforcerStatus::default()), "none (inactive)");
+
+        let active = WebEnforcerStatus {
+            kind: WebEnforcerKind::DnsNftables,
+            active: true,
+            dns_listen_addr: Some("127.0.0.1:5353".to_owned()),
+            detail: Some("nftables active".to_owned()),
+        };
+        assert_eq!(format_web_enforcer(&active), "dns_nftables (active), dns=127.0.0.1:5353, nftables active");
+    }
+
+    #[test]
+    fn formats_url_check_output() {
+        assert_eq!(format_url_check(false, &[], &[]), "ALLOWED");
+        assert_eq!(
+            format_url_check(true, &[Uuid::from_u128(1)], &["Focus".to_owned(), "Social".to_owned()]),
+            "BLOCKED (Focus, Social)"
+        );
+        let id = Uuid::from_u128(7);
+        assert_eq!(format_url_check(true, &[id], &[]), format!("BLOCKED ({id})"));
+        assert_eq!(format_url_check(true, &[], &[]), "BLOCKED");
+    }
+
+    #[test]
+    fn formats_browser_enforcer_and_heartbeats() {
+        use bastion_ipc::BrowserKind;
+
+        assert_eq!(format_browser_enforcer(&BrowserEnforcerStatus::default()), "policy=inactive, heartbeat=inactive");
+
+        let active = BrowserEnforcerStatus {
+            policy_active: true,
+            heartbeat_enforcement_active: true,
+            managed_browsers: vec![BrowserKind::Chrome, BrowserKind::Firefox],
+            active_heartbeats: vec![BrowserHeartbeatInfo {
+                browser: BrowserKind::Chrome,
+                extension_version: "0.1.0".to_owned(),
+                age_secs: 3,
+                healthy: true,
+            }],
+            detail: Some("policies installed".to_owned()),
+        };
+        assert_eq!(
+            format_browser_enforcer(&active),
+            "policy=active, heartbeat=active, managed=[chrome, firefox], policies installed"
+        );
+        assert_eq!(format_browser_heartbeat(&active.active_heartbeats[0]), "chrome v0.1.0 (age 3s, healthy)");
+        let stale = BrowserHeartbeatInfo {
+            browser: BrowserKind::Firefox,
+            extension_version: "0.2.0".to_owned(),
+            age_secs: 20,
+            healthy: false,
+        };
+        assert_eq!(format_browser_heartbeat(&stale), "firefox v0.2.0 (age 20s, stale)");
     }
 }
