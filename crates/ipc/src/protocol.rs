@@ -1,7 +1,7 @@
 //! Versioned IPC protocol types shared between `bastiond` and its clients.
 
 use bastion_core::{Block, BlockId, BlockSettings, Lock, LockError, PolicyError, ValidationError};
-use bastion_platform::{BrowserEnforcerStatus, BrowserKind, WebEnforcerStatus};
+use bastion_platform::{AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, WebEnforcerStatus};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -122,6 +122,8 @@ pub struct DaemonStatus {
     pub web_enforcer: WebEnforcerStatus,
     #[serde(default)]
     pub browser_enforcer: BrowserEnforcerStatus,
+    #[serde(default)]
+    pub app_enforcer: AppEnforcerStatus,
 }
 
 /// Request sent from a client to `bastiond`.
@@ -177,6 +179,22 @@ pub enum Request {
         #[serde(default)]
         profile_id: Option<String>,
     },
+    CheckApp {
+        #[serde(default)]
+        exe: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+        #[serde(default)]
+        flatpak_id: Option<String>,
+        #[serde(default)]
+        snap_name: Option<String>,
+        #[serde(default)]
+        appimage: Option<String>,
+        #[serde(default)]
+        desktop_id: Option<String>,
+    },
 }
 
 /// Response sent from `bastiond` to a client.
@@ -191,6 +209,7 @@ pub enum Response {
     DomainCheck { host: String, blocked: bool, matched_blocks: Vec<BlockId> },
     UrlCheck { url: String, blocked: bool, matched_blocks: Vec<BlockId>, matched_block_names: Vec<String> },
     HeartbeatAck { server_time: Timestamp, active_web_blocks: bool, next_heartbeat_secs: u64 },
+    AppCheck { blocked: bool, matched_blocks: Vec<BlockId>, matched_block_names: Vec<String> },
     Error { error: ApiError },
 }
 

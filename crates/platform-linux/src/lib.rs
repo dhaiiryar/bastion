@@ -1,10 +1,16 @@
-//! Linux website blocking enforcers (DNS forwarder, nftables, and `/etc/hosts` fallback).
+//! Linux website and application blocking enforcers (`fanotify`, netlink `cn_proc`, DNS forwarder, nftables, and `/etc/hosts`).
 
+pub mod app_identity;
+pub mod app_policy;
 pub mod browser_policy;
 pub mod browser_process;
+pub mod desktop;
 pub mod dns;
+pub mod fanotify;
 pub mod hosts;
 pub mod nftables;
+pub mod proc_connector;
+mod sys_poll;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,19 +20,26 @@ use bastion_core::PolicySnapshot;
 use bastion_platform::{PlatformError, WebBlocker, WebEnforcerKind, WebEnforcerStatus};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+pub use app_identity::{
+    OwnedAppIdentity, ProcessKiller, Sha256Cache, SignalProcessKiller, inspect_process_in, sweep_blocked_processes_in,
+};
+pub use app_policy::CompiledAppPolicy;
 pub use browser_policy::{
     BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID, DEFAULT_FIREFOX_EXTENSION_ID, DEFAULT_NMH_BINARY_PATH,
     DEFAULT_NMH_HOST_NAME, LinuxBrowserPolicyEnforcer,
 };
 pub use browser_process::{ProcfsBrowserController, classify_browser_name, detect_parent_browser};
+pub use desktop::{DesktopResolver, parse_desktop_entry};
 pub use dns::{
     DEFAULT_BLOCKED_TTL_SECS, DEFAULT_DNS_PORT, DnsConfig, DnsForwarder, discover_upstreams, parse_resolv_conf,
 };
+pub use fanotify::{FanotifyAppBlocker, FanotifyEventMeta, parse_event_metadata, parse_executable_mount_points};
 pub use hosts::{BEGIN_MARKER, DEFAULT_HOSTS_PATH, END_MARKER, HostsWebBlocker, render_hosts};
 pub use nftables::{
     BYPASS_FWMARK, DOH_IPV4, DOH_IPV6, NftRunner, NftablesFirewall, SystemNftRunner, TABLE_NAME, render_ruleset,
     render_teardown,
 };
+pub use proc_connector::{ProcConnectorAppBlocker, build_mcast_op_packet, parse_proc_exec_pids};
 
 /// Linux [`WebBlocker`] combining a local [`DnsForwarder`] sinkhole with an [`NftablesFirewall`].
 #[derive(Debug)]

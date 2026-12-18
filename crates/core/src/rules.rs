@@ -17,8 +17,10 @@
 //!   so `/Shorts` and `/%73horts` cannot slip past.
 //!   Path rules never block a whole host at the DNS level.
 //! - Keywords match case-insensitively as substrings of the host (DNS level) or the whole URL.
-//! - App rules: a value starting with `/` is an executable path and compares exactly;
-//!   anything else is a process name (see [`AppRule::matches`]).
+//! - App rules: a value starting with `/` is an executable path; prefixed rules target
+//!   binaries by SHA-256 (`sha256:`), Flatpak (`flatpak:`), Snap (`snap:`),
+//!   `AppImage` (`appimage:`), or `.desktop` ID (`desktop:`); anything else is a
+//!   process name (see [`AppRule::matches_identity`]).
 
 use std::fmt;
 use std::path::Path;
@@ -27,6 +29,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 const KEYWORD_PREFIX: &str = "keyword:";
+const SHA256_PREFIX: &str = "sha256:";
+const FLATPAK_PREFIX: &str = "flatpak:";
+const SNAP_PREFIX: &str = "snap:";
+const APPIMAGE_PREFIX: &str = "appimage:";
+const DESKTOP_PREFIX: &str = "desktop:";
 const MAX_HOST_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
 /// Linux stores at most this many bytes of a process name (`TASK_COMM_LEN - 1`).
@@ -45,6 +52,16 @@ pub enum RuleError {
     InvalidPath(String),
     #[error("keyword must not be empty")]
     EmptyKeyword,
+    #[error("invalid sha256 digest `{0}`: expected 64 hex characters")]
+    InvalidSha256(String),
+    #[error("invalid flatpak app id `{0}`: expected reverse-DNS identifier")]
+    InvalidFlatpakId(String),
+    #[error("invalid snap name `{0}`: expected lowercase alphanumeric name with optional `-`")]
+    InvalidSnapName(String),
+    #[error("invalid appimage rule `{0}`: expected non-empty path or filename")]
+    InvalidAppImage(String),
+    #[error("invalid desktop id `{0}`: expected non-empty `.desktop` id without path separators")]
+    InvalidDesktopId(String),
 }
 
 /// Host part of a website rule.
@@ -200,6 +217,18 @@ impl fmt::Display for WebRule {
     }
 }
 
+/// Resolved attributes of a process or launch target checked against [`AppRule`]s.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppIdentity<'a> {
+    pub exe: Option<&'a Path>,
+    pub comm: &'a str,
+    pub sha256: Option<&'a str>,
+    pub flatpak_id: Option<&'a str>,
+    pub snap_name: Option<&'a str>,
+    pub appimage_path: Option<&'a Path>,
+    pub desktop_id: Option<&'a str>,
+}
+
 /// An application rule. Serialised as its pattern string, like [`WebRule`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -208,9 +237,38 @@ pub enum AppRule {
     ExePath(String),
     /// Process name as reported by the kernel, or the executable's file name.
     ProcessName(String),
+    /// Lowercase 64-character SHA-256 hex digest of the executable (`sha256:<hex>`).
+    Sha256(String),
+    /// Reverse-DNS Flatpak application ID (`flatpak:<app-id>`).
+    Flatpak(String),
+    /// Lowercase Snap package name (`snap:<name>`).
+    Snap(String),
+    /// `AppImage` absolute path or filename/stem (`appimage:<path-or-filename>`).
+    AppImage(String),
+    /// Freedesktop `.desktop` entry ID (`desktop:<id.desktop>`).
+    Desktop(String),
 }
 
 impl AppRule {
+    /// Matches against a full [`AppIdentity`].
+    pub fn matches_identity(&self, id: &AppIdentity<'_>) -> bool {
+        match self {
+            Self::ExePath(rule) => id.exe.is_some_and(|e| e == Path::new(rule)),
+            Self::ProcessName(rule) => {
+                let truncated_match = id.comm.len() == COMM_LEN && rule.starts_with(id.comm);
+                let exe_name_match = id.exe.and_then(Path::file_name).is_some_and(|file| file == rule.as_str());
+                id.comm == rule || truncated_match || exe_name_match
+            }
+            Self::Sha256(hex) => id.sha256.is_some_and(|h| h.eq_ignore_ascii_case(hex)),
+            Self::Flatpak(app_id) => id.flatpak_id.is_some_and(|f| f == app_id),
+            Self::Snap(name) => id.snap_name.is_some_and(|s| s.eq_ignore_ascii_case(name)),
+            Self::AppImage(rule) => matches_appimage(rule, id.appimage_path),
+            Self::Desktop(rule) => {
+                id.desktop_id.is_some_and(|d| strip_desktop_suffix(d).eq_ignore_ascii_case(strip_desktop_suffix(rule)))
+            }
+        }
+    }
+
     /// Matches if the executable path is equal, or the process name matches.
     ///
     /// A process name rule compares against both `name` (the kernel's `comm`) and the
@@ -218,14 +276,7 @@ impl AppRule {
     /// Because `comm` is truncated to 15 bytes, a 15-byte `name` also matches any longer
     /// rule it is a prefix of.
     pub fn matches(&self, exe: Option<&Path>, name: &str) -> bool {
-        match self {
-            Self::ExePath(rule) => exe.is_some_and(|exe| exe == Path::new(rule)),
-            Self::ProcessName(rule) => {
-                let truncated_match = name.len() == COMM_LEN && rule.starts_with(name);
-                let exe_name_match = exe.and_then(Path::file_name).is_some_and(|file| file == rule.as_str());
-                name == rule || truncated_match || exe_name_match
-            }
-        }
+        self.matches_identity(&AppIdentity { exe, comm: name, ..AppIdentity::default() })
     }
 }
 
@@ -238,10 +289,28 @@ impl FromStr for AppRule {
             return Err(RuleError::Empty);
         }
         if input.starts_with('/') {
-            Ok(Self::ExePath(input.to_owned()))
-        } else {
-            Ok(Self::ProcessName(input.to_owned()))
+            return Ok(Self::ExePath(input.to_owned()));
         }
+        if let Some(rest) = input.strip_prefix(SHA256_PREFIX) {
+            return parse_sha256_rule(rest);
+        }
+        if let Some(rest) = input.strip_prefix(FLATPAK_PREFIX) {
+            return parse_flatpak_rule(rest);
+        }
+        if let Some(rest) = input.strip_prefix(SNAP_PREFIX) {
+            return parse_snap_rule(rest);
+        }
+        if let Some(rest) = input.strip_prefix(APPIMAGE_PREFIX) {
+            let value = rest.trim();
+            if value.is_empty() {
+                return Err(RuleError::InvalidAppImage(value.to_owned()));
+            }
+            return Ok(Self::AppImage(value.to_owned()));
+        }
+        if let Some(rest) = input.strip_prefix(DESKTOP_PREFIX) {
+            return parse_desktop_rule(rest);
+        }
+        Ok(Self::ProcessName(input.to_owned()))
     }
 }
 
@@ -264,7 +333,93 @@ impl fmt::Display for AppRule {
         match self {
             Self::ExePath(path) => f.write_str(path),
             Self::ProcessName(name) => f.write_str(name),
+            Self::Sha256(hex) => write!(f, "{SHA256_PREFIX}{hex}"),
+            Self::Flatpak(id) => write!(f, "{FLATPAK_PREFIX}{id}"),
+            Self::Snap(name) => write!(f, "{SNAP_PREFIX}{name}"),
+            Self::AppImage(value) => write!(f, "{APPIMAGE_PREFIX}{value}"),
+            Self::Desktop(id) => write!(f, "{DESKTOP_PREFIX}{id}"),
         }
+    }
+}
+
+fn parse_sha256_rule(rest: &str) -> Result<AppRule, RuleError> {
+    let digest = rest.trim();
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RuleError::InvalidSha256(digest.to_owned()));
+    }
+    Ok(AppRule::Sha256(digest.to_ascii_lowercase()))
+}
+
+fn parse_flatpak_rule(rest: &str) -> Result<AppRule, RuleError> {
+    let id = rest.trim();
+    let mut segments = 0usize;
+    for seg in id.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(RuleError::InvalidFlatpakId(id.to_owned()));
+        }
+        segments += 1;
+    }
+    if segments < 2 {
+        return Err(RuleError::InvalidFlatpakId(id.to_owned()));
+    }
+    Ok(AppRule::Flatpak(id.to_owned()))
+}
+
+fn parse_snap_rule(rest: &str) -> Result<AppRule, RuleError> {
+    let raw = rest.trim();
+    let name = raw.to_ascii_lowercase();
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return Err(RuleError::InvalidSnapName(raw.to_owned()));
+    }
+    Ok(AppRule::Snap(name))
+}
+
+fn parse_desktop_rule(rest: &str) -> Result<AppRule, RuleError> {
+    let raw = rest.trim();
+    if !is_valid_desktop_id_part(raw) {
+        return Err(RuleError::InvalidDesktopId(raw.to_owned()));
+    }
+    let stem = strip_desktop_suffix(raw);
+    if !is_valid_desktop_id_part(stem) {
+        return Err(RuleError::InvalidDesktopId(raw.to_owned()));
+    }
+    Ok(AppRule::Desktop(format!("{stem}.desktop")))
+}
+
+fn is_valid_desktop_id_part(part: &str) -> bool {
+    !part.is_empty() && !part.starts_with(['-', '.']) && !part.contains(['/', '\\', '\0']) && !part.contains("..")
+}
+
+fn matches_appimage(rule: &str, appimage_path: Option<&Path>) -> bool {
+    let Some(path) = appimage_path else {
+        return false;
+    };
+    if rule.starts_with('/') {
+        return path == Path::new(rule);
+    }
+    let stripped_rule = strip_suffix_ignore_ascii_case(rule, ".appimage");
+    let file_name_match = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.eq_ignore_ascii_case(rule)
+            || strip_suffix_ignore_ascii_case(n, ".appimage").eq_ignore_ascii_case(stripped_rule)
+    });
+    let stem_match = path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case(stripped_rule));
+    file_name_match || stem_match
+}
+
+fn strip_desktop_suffix(s: &str) -> &str {
+    strip_suffix_ignore_ascii_case(s, ".desktop")
+}
+
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> &'a str {
+    let prefix_len = s.len().saturating_sub(suffix.len());
+    if s.len() >= suffix.len() && s.is_char_boundary(prefix_len) && s[prefix_len..].eq_ignore_ascii_case(suffix) {
+        &s[..prefix_len]
+    } else {
+        s
     }
 }
 
@@ -541,5 +696,194 @@ mod tests {
         assert!(!name.matches(None, "gnome-calc"), "short names must match exactly");
         assert!(name.matches(Some(Path::new("/opt/x/gnome-calculator")), "other"));
         assert!(!name.matches(None, "Gnome-Calculator"));
+    }
+
+    #[test]
+    fn app_rules_parse_and_normalize_new_variants() {
+        let digest = "A".repeat(64);
+        let sha: AppRule = format!("sha256: {digest} ").parse().unwrap();
+        assert_eq!(sha, AppRule::Sha256("a".repeat(64)));
+
+        let flatpak: AppRule = "flatpak: com.valvesoftware.Steam ".parse().unwrap();
+        assert_eq!(flatpak, AppRule::Flatpak("com.valvesoftware.Steam".into()));
+
+        let snap: AppRule = "snap: Discord ".parse().unwrap();
+        assert_eq!(snap, AppRule::Snap("discord".into()));
+
+        let appimage_name: AppRule = "appimage: Obsidian-1.5.3.AppImage ".parse().unwrap();
+        assert_eq!(appimage_name, AppRule::AppImage("Obsidian-1.5.3.AppImage".into()));
+
+        let appimage_path: AppRule = "appimage:/home/user/Apps/Obsidian.AppImage".parse().unwrap();
+        assert_eq!(appimage_path, AppRule::AppImage("/home/user/Apps/Obsidian.AppImage".into()));
+
+        let desktop_bare: AppRule = "desktop: firefox ".parse().unwrap();
+        assert_eq!(desktop_bare, AppRule::Desktop("firefox.desktop".into()));
+
+        let desktop_upper_ext: AppRule = "desktop:org.mozilla.firefox.DESKTOP".parse().unwrap();
+        assert_eq!(desktop_upper_ext, AppRule::Desktop("org.mozilla.firefox.desktop".into()));
+
+        let unknown_prefix: AppRule = "foo:bar".parse().unwrap();
+        assert_eq!(unknown_prefix, AppRule::ProcessName("foo:bar".into()));
+    }
+
+    #[test]
+    fn app_rules_reject_invalid_variants() {
+        assert_eq!("".parse::<AppRule>(), Err(RuleError::Empty));
+        assert_eq!("   ".parse::<AppRule>(), Err(RuleError::Empty));
+
+        // Sha256
+        assert!(matches!("sha256:".parse::<AppRule>(), Err(RuleError::InvalidSha256(_))));
+        assert!(matches!("sha256:abc".parse::<AppRule>(), Err(RuleError::InvalidSha256(_))));
+        assert!(matches!(format!("sha256:{}", "a".repeat(63)).parse::<AppRule>(), Err(RuleError::InvalidSha256(_))));
+        assert!(matches!(format!("sha256:{}", "a".repeat(65)).parse::<AppRule>(), Err(RuleError::InvalidSha256(_))));
+        assert!(matches!(format!("sha256:{}g", "a".repeat(63)).parse::<AppRule>(), Err(RuleError::InvalidSha256(_))));
+
+        // Flatpak
+        for bad in [
+            "flatpak:",
+            "flatpak:steam",
+            "flatpak:.foo",
+            "flatpak:foo.",
+            "flatpak:foo..bar",
+            "flatpak:foo/bar",
+            "flatpak:com.bad!app",
+        ] {
+            assert!(matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidFlatpakId(_))), "expected error for {bad}");
+        }
+
+        // Snap
+        for bad in ["snap:", "snap:   ", "snap:-discord", "snap:discord-", "snap:dis_cord", "snap:foo/bar"] {
+            assert!(matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidSnapName(_))), "expected error for {bad}");
+        }
+
+        // AppImage
+        for bad in ["appimage:", "appimage:   "] {
+            assert!(matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidAppImage(_))), "expected error for {bad}");
+        }
+
+        // Desktop
+        for bad in [
+            "desktop:",
+            "desktop:   ",
+            "desktop:.desktop",
+            "desktop:.DESKTOP",
+            "desktop:a/b.desktop",
+            "desktop:a\\b.desktop",
+            "desktop:-tmp-evil",
+            "desktop:-etc-passwd.desktop",
+            "desktop:..",
+            "desktop:foo..bar",
+            "desktop:foo\0bar",
+        ] {
+            assert!(matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidDesktopId(_))), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn app_rules_display_and_serde_round_trip() {
+        let valid_sha = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        let cases = [
+            "/usr/bin/steam",
+            "steam",
+            valid_sha.as_str(),
+            "flatpak:com.valvesoftware.Steam",
+            "flatpak:org.mozilla.firefox",
+            "snap:discord",
+            "appimage:Obsidian-1.5.3.AppImage",
+            "appimage:/opt/apps/Obsidian.AppImage",
+            "desktop:org.mozilla.firefox.desktop",
+        ];
+        for raw in cases {
+            let rule: AppRule = raw.parse().unwrap();
+            assert_eq!(rule.to_string(), raw);
+            let json = serde_json::to_string(&rule).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            let back: AppRule = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, rule);
+        }
+
+        assert!(serde_json::from_str::<AppRule>("\"sha256:bad\"").is_err());
+        assert!(serde_json::from_str::<AppRule>("\"flatpak:steam\"").is_err());
+        assert!(serde_json::from_str::<AppRule>("\"snap:-bad\"").is_err());
+        assert!(serde_json::from_str::<AppRule>("\"appimage:\"").is_err());
+        assert!(serde_json::from_str::<AppRule>("\"desktop:foo/bar.desktop\"").is_err());
+    }
+
+    #[test]
+    fn app_rules_match_identity() {
+        let sha_rule: AppRule = format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
+        let upper_digest = "AB".repeat(32);
+        assert!(sha_rule.matches_identity(&AppIdentity { sha256: Some(&upper_digest), ..Default::default() }));
+        assert!(!sha_rule.matches_identity(&AppIdentity { sha256: Some(&"cd".repeat(32)), ..Default::default() }));
+        assert!(!sha_rule.matches_identity(&AppIdentity::default()));
+
+        let flatpak_rule: AppRule = "flatpak:com.valvesoftware.Steam".parse().unwrap();
+        assert!(
+            flatpak_rule
+                .matches_identity(&AppIdentity { flatpak_id: Some("com.valvesoftware.Steam"), ..Default::default() })
+        );
+        assert!(
+            !flatpak_rule
+                .matches_identity(&AppIdentity { flatpak_id: Some("com.valvesoftware.steam"), ..Default::default() })
+        );
+        assert!(!flatpak_rule.matches_identity(&AppIdentity::default()));
+
+        let snap_rule: AppRule = "snap:discord".parse().unwrap();
+        assert!(snap_rule.matches_identity(&AppIdentity { snap_name: Some("Discord"), ..Default::default() }));
+        assert!(!snap_rule.matches_identity(&AppIdentity { snap_name: Some("slack"), ..Default::default() }));
+        assert!(!snap_rule.matches_identity(&AppIdentity::default()));
+
+        let appimage_abs: AppRule = "appimage:/home/u/Apps/Obsidian.AppImage".parse().unwrap();
+        assert!(appimage_abs.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/home/u/Apps/Obsidian.AppImage")),
+            ..Default::default()
+        }));
+        assert!(!appimage_abs.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/tmp/Obsidian.AppImage")),
+            ..Default::default()
+        }));
+
+        let appimage_name: AppRule = "appimage:obsidian-1.5.AppImage".parse().unwrap();
+        assert!(appimage_name.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/home/u/Obsidian-1.5.AppImage")),
+            ..Default::default()
+        }));
+        assert!(appimage_name.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/home/u/OBSIDIAN-1.5")),
+            ..Default::default()
+        }));
+        assert!(!appimage_name.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/home/u/other.AppImage")),
+            ..Default::default()
+        }));
+
+        let appimage_stem: AppRule = "appimage:Obsidian".parse().unwrap();
+        assert!(appimage_stem.matches_identity(&AppIdentity {
+            appimage_path: Some(Path::new("/home/u/obsidian.AppImage")),
+            ..Default::default()
+        }));
+        assert!(!appimage_stem.matches_identity(&AppIdentity::default()));
+
+        let desktop_rule: AppRule = "desktop:org.mozilla.firefox".parse().unwrap();
+        assert!(
+            desktop_rule.matches_identity(&AppIdentity {
+                desktop_id: Some("org.mozilla.firefox.desktop"),
+                ..Default::default()
+            })
+        );
+        assert!(
+            desktop_rule
+                .matches_identity(&AppIdentity { desktop_id: Some("ORG.MOZILLA.FIREFOX"), ..Default::default() })
+        );
+        assert!(
+            !desktop_rule.matches_identity(&AppIdentity { desktop_id: Some("chromium.desktop"), ..Default::default() })
+        );
+        assert!(!desktop_rule.matches_identity(&AppIdentity::default()));
+
+        // UTF-8 multi-byte safety in suffix stripping
+        let utf8_desktop: AppRule = "desktop:🦀a🦀".parse().unwrap();
+        assert!(
+            utf8_desktop.matches_identity(&AppIdentity { desktop_id: Some("🦀a🦀.desktop"), ..Default::default() })
+        );
     }
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::lock::Lock;
-use crate::rules::{AppRule, WebRule};
+use crate::rules::{AppIdentity, AppRule, WebRule};
 use crate::schedule::Schedule;
 
 pub type BlockId = Uuid;
@@ -117,8 +117,12 @@ impl BlockSettings {
         }
     }
 
+    pub fn blocks_app_identity(&self, id: &AppIdentity<'_>) -> bool {
+        self.app_rules.iter().any(|r| r.matches_identity(id))
+    }
+
     pub fn blocks_app(&self, exe: Option<&Path>, name: &str) -> bool {
-        self.app_rules.iter().any(|r| r.matches(exe, name))
+        self.blocks_app_identity(&AppIdentity { exe, comm: name, ..AppIdentity::default() })
     }
 }
 
@@ -220,9 +224,12 @@ mod tests {
     #[test]
     fn app_rules_ignore_mode() {
         let mut s = settings(Mode::Allowlist, &[]);
-        s.app_rules = vec!["steam".parse().unwrap()];
+        s.app_rules = vec!["steam".parse().unwrap(), "flatpak:com.valvesoftware.Steam".parse().unwrap()];
         assert!(s.blocks_app(None, "steam"));
         assert!(!s.blocks_app(None, "firefox"));
+        assert!(
+            s.blocks_app_identity(&AppIdentity { flatpak_id: Some("com.valvesoftware.Steam"), ..Default::default() })
+        );
     }
 
     #[test]

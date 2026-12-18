@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
 use bastion_ipc::{IpcError, Request, read_frame, server_handshake, write_frame};
-use bastion_platform::{BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError, WebBlocker, WebEnforcerStatus};
+use bastion_platform::{
+    AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError, WebBlocker,
+    WebEnforcerStatus,
+};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -18,6 +21,7 @@ use crate::state::DaemonState;
 pub(crate) struct Enforcers {
     pub(crate) web: Arc<dyn WebBlocker>,
     pub(crate) browser_policy: Arc<dyn BrowserPolicyEnforcer>,
+    pub(crate) app: Arc<dyn AppBlocker>,
 }
 
 /// Serializes policy snapshot reads and enforcer application so older snapshots cannot overwrite newer ones.
@@ -31,16 +35,24 @@ pub(crate) async fn sync_policy(
     let has_active_web_blocks = snapshot.has_active_web_blocks();
     let web_ref = Arc::clone(&enforcers.web);
     let browser_ref = Arc::clone(&enforcers.browser_policy);
+    let app_ref = Arc::clone(&enforcers.app);
     tokio::task::spawn_blocking(move || {
         let web_apply = web_ref.apply(&snapshot);
         let browser_apply = browser_ref.apply(has_active_web_blocks);
+        let app_apply = app_ref.apply(&snapshot);
         if web_apply.is_err()
             && let Err(err) = &browser_apply
         {
             warn!(error = %err, "browser policy apply also failed");
         }
+        if (web_apply.is_err() || browser_apply.is_err())
+            && let Err(err) = &app_apply
+        {
+            warn!(error = %err, "app enforcer apply also failed");
+        }
         web_apply?;
-        browser_apply
+        browser_apply?;
+        app_apply
     })
     .await
     .map_err(|err| PlatformError::Unavailable(format!("enforcer apply task panicked: {err}")))?
@@ -149,16 +161,16 @@ async fn handle_connection(
             }
         };
 
-        let (web_status, browser_status) = if matches!(request, Request::Status) {
-            (enforcers.web.status(), enforcers.browser_policy.status())
+        let (web_status, browser_status, app_status) = if matches!(request, Request::Status) {
+            (enforcers.web.status(), enforcers.browser_policy.status(), enforcers.app.status())
         } else {
-            (WebEnforcerStatus::default(), BrowserPolicyStatus::default())
+            (WebEnforcerStatus::default(), BrowserPolicyStatus::default(), AppEnforcerStatus::default())
         };
 
         let state_ref = Arc::clone(&state);
         let (response, mutated) = match tokio::task::spawn_blocking(move || {
             let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
-            guard.handle(request, peer_uid, web_status, browser_status)
+            guard.handle(request, peer_uid, web_status, browser_status, app_status)
         })
         .await
         {

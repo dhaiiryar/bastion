@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use bastion_core::PolicySnapshot;
 use bastion_platform::{
-    BrowserPolicyEnforcer, BrowserProcessController, NoopBrowserPolicyEnforcer, NoopBrowserProcessController,
-    NoopWebBlocker, WebBlocker,
+    AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, NoopAppBlocker, NoopBrowserPolicyEnforcer,
+    NoopBrowserProcessController, NoopWebBlocker, WebBlocker,
 };
 use bastion_platform_linux::{
     BYPASS_FWMARK, BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID, DEFAULT_FIREFOX_EXTENSION_ID,
     DEFAULT_HOSTS_PATH, DEFAULT_NMH_BINARY_PATH, DEFAULT_NMH_HOST_NAME, DnsConfig, DnsNftablesWebBlocker,
-    HostsWebBlocker, LinuxBrowserPolicyEnforcer, ProcfsBrowserController, discover_upstreams,
+    FanotifyAppBlocker, HostsWebBlocker, LinuxBrowserPolicyEnforcer, ProcConnectorAppBlocker, ProcfsBrowserController,
+    discover_upstreams,
 };
 use clap::{Parser, ValueEnum};
 use jiff::ZonedDateTime;
@@ -46,6 +47,14 @@ enum WebEnforcerMode {
 enum BrowserEnforcerMode {
     Auto,
     Enforce,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AppEnforcerMode {
+    Auto,
+    Fanotify,
+    ProcConnector,
     None,
 }
 
@@ -123,6 +132,10 @@ struct Args {
     /// Interval in seconds between heartbeat enforcement checks.
     #[arg(long, default_value_t = 2, env = "BASTIOND_HEARTBEAT_CHECK_SECS", hide = true)]
     heartbeat_check_secs: u64,
+
+    /// Application-blocking enforcement backend.
+    #[arg(long, value_enum, default_value_t = AppEnforcerMode::Auto, env = "BASTIOND_APP_ENFORCER")]
+    app_enforcer: AppEnforcerMode,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -198,7 +211,15 @@ async fn main() -> Result<()> {
                 return Err(err);
             }
         };
-    let enforcers = Enforcers { web: web_enforcer, browser_policy };
+    let app_enforcer = match init_app_enforcer(&args, &initial_snapshot).await {
+        Ok(enforcer) => enforcer,
+        Err(err) => {
+            shutdown_enforcer(web_enforcer).await;
+            let _ = tokio::task::spawn_blocking(move || browser_policy.shutdown()).await;
+            return Err(err);
+        }
+    };
+    let enforcers = Enforcers { web: web_enforcer, browser_policy, app: app_enforcer };
 
     let tracker = state.heartbeat_tracker();
     let state = Arc::new(Mutex::new(state));
@@ -320,16 +341,19 @@ async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<(
     let _apply_guard = apply_lock.lock().await;
     match tokio::task::spawn_blocking({
         let enforcers = enforcers.clone();
-        move || (enforcers.web.shutdown(), enforcers.browser_policy.shutdown())
+        move || (enforcers.web.shutdown(), enforcers.browser_policy.shutdown(), enforcers.app.shutdown())
     })
     .await
     {
-        Ok((web_shutdown, browser_shutdown)) => {
+        Ok((web_shutdown, browser_shutdown, app_shutdown)) => {
             if let Err(err) = web_shutdown {
                 warn!(error = %err, "web enforcer shutdown failed");
             }
             if let Err(err) = browser_shutdown {
                 warn!(error = %err, "browser policy enforcer shutdown failed");
+            }
+            if let Err(err) = app_shutdown {
+                warn!(error = %err, "app enforcer shutdown failed");
             }
         }
         Err(err) => warn!(error = %err, "enforcer shutdown task panicked"),
@@ -424,6 +448,94 @@ async fn init_browser_enforcers(
     }
 
     Ok((policy_enforcer, process_controller))
+}
+
+async fn apply_initial_app(enforcer: &Arc<dyn AppBlocker>, snapshot: &PolicySnapshot) -> Result<()> {
+    let enforcer_ref = Arc::clone(enforcer);
+    let snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || enforcer_ref.apply(&snapshot))
+        .await
+        .context("initial app policy apply task panicked")
+        .and_then(|res| res.context("failed to apply initial app policy"))
+}
+
+async fn shutdown_app_enforcer(enforcer: Arc<dyn AppBlocker>) {
+    let _ = tokio::task::spawn_blocking(move || enforcer.shutdown()).await;
+}
+
+async fn apply_initial_app_or_shutdown(
+    enforcer: Arc<dyn AppBlocker>,
+    initial_snapshot: &PolicySnapshot,
+) -> Result<Arc<dyn AppBlocker>> {
+    if let Err(err) = apply_initial_app(&enforcer, initial_snapshot).await {
+        shutdown_app_enforcer(enforcer).await;
+        return Err(err);
+    }
+    Ok(enforcer)
+}
+
+async fn init_app_enforcer(args: &Args, initial_snapshot: &PolicySnapshot) -> Result<Arc<dyn AppBlocker>> {
+    match args.app_enforcer {
+        AppEnforcerMode::None => {
+            let enforcer: Arc<dyn AppBlocker> =
+                Arc::new(NoopAppBlocker::with_detail("disabled via --app-enforcer none"));
+            apply_initial_app_or_shutdown(enforcer, initial_snapshot).await
+        }
+        AppEnforcerMode::Fanotify => {
+            let enforcer: Arc<dyn AppBlocker> = Arc::new(FanotifyAppBlocker::start()?);
+            apply_initial_app_or_shutdown(enforcer, initial_snapshot).await
+        }
+        AppEnforcerMode::ProcConnector => {
+            let enforcer: Arc<dyn AppBlocker> = Arc::new(ProcConnectorAppBlocker::start()?);
+            apply_initial_app_or_shutdown(enforcer, initial_snapshot).await
+        }
+        AppEnforcerMode::Auto => {
+            if !rustix::process::geteuid().is_root() {
+                let enforcer: Arc<dyn AppBlocker> =
+                    Arc::new(NoopAppBlocker::with_detail("running unprivileged; app enforcement disabled"));
+                return apply_initial_app_or_shutdown(enforcer, initial_snapshot).await;
+            }
+            match FanotifyAppBlocker::start() {
+                Ok(fanotify) => {
+                    let fanotify_arc: Arc<dyn AppBlocker> = Arc::new(fanotify);
+                    match apply_initial_app(&fanotify_arc, initial_snapshot).await {
+                        Ok(()) => return Ok(fanotify_arc),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "initial fanotify app policy apply failed; falling back to proc_connector"
+                            );
+                            shutdown_app_enforcer(fanotify_arc).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "fanotify app enforcer unavailable; falling back to proc_connector");
+                }
+            }
+            let fallback: Arc<dyn AppBlocker> = match ProcConnectorAppBlocker::start() {
+                Ok(proc_cn) => {
+                    let proc_cn_arc: Arc<dyn AppBlocker> = Arc::new(proc_cn);
+                    match apply_initial_app(&proc_cn_arc, initial_snapshot).await {
+                        Ok(()) => return Ok(proc_cn_arc),
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "initial proc_connector app policy apply failed; falling back to noop"
+                            );
+                            shutdown_app_enforcer(proc_cn_arc).await;
+                            Arc::new(NoopAppBlocker::with_detail(format!("app enforcement unavailable: {err}")))
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "proc_connector app enforcer unavailable; falling back to noop");
+                    Arc::new(NoopAppBlocker::with_detail(format!("app enforcement unavailable: {err}")))
+                }
+            };
+            apply_initial_app_or_shutdown(fallback, initial_snapshot).await
+        }
+    }
 }
 
 async fn apply_initial(enforcer: &Arc<dyn WebBlocker>, snapshot: &PolicySnapshot) -> Result<()> {
@@ -525,5 +637,21 @@ mod tests {
         let args = Args::try_parse_from(["bastiond", "--schedule-tick-secs", "5"]).expect("positive tick accepted");
         assert_eq!(args.schedule_tick_secs, NonZeroU64::new(5));
         assert_eq!(next_tick_duration(args.schedule_tick_secs), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn parses_app_enforcer_flag_variants() {
+        let default_args = Args::try_parse_from(["bastiond"]).expect("default args");
+        assert_eq!(default_args.app_enforcer, AppEnforcerMode::Auto);
+
+        for (flag, expected) in [
+            ("auto", AppEnforcerMode::Auto),
+            ("fanotify", AppEnforcerMode::Fanotify),
+            ("proc-connector", AppEnforcerMode::ProcConnector),
+            ("none", AppEnforcerMode::None),
+        ] {
+            let parsed = Args::try_parse_from(["bastiond", "--app-enforcer", flag]).expect("parse app-enforcer");
+            assert_eq!(parsed.app_enforcer, expected);
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::path::Path;
 use jiff::civil::DateTime;
 
 use crate::block::{Block, BlockId, Mode};
-use crate::rules::{HostPattern, WebRule};
+use crate::rules::{AppIdentity, AppRule, HostPattern, WebRule};
 
 /// The union of all blocks active at one moment.
 /// A host, URL or app is blocked if any active block blocks it.
@@ -41,7 +41,36 @@ impl<'a> EffectivePolicy<'a> {
     }
 
     pub fn is_app_blocked(&self, exe: Option<&Path>, name: &str) -> bool {
-        self.active.iter().any(|b| b.settings.blocks_app(exe, name))
+        self.is_app_identity_blocked(&AppIdentity { exe, comm: name, ..AppIdentity::default() })
+    }
+
+    pub fn is_app_identity_blocked(&self, id: &AppIdentity<'_>) -> bool {
+        self.active.iter().any(|b| b.settings.blocks_app_identity(id))
+    }
+
+    /// Returns references to active blocks blocking `id`.
+    pub fn blocking_blocks_for_app(&self, id: &AppIdentity<'_>) -> Vec<&'a Block> {
+        self.active.iter().copied().filter(|b| b.settings.blocks_app_identity(id)).collect()
+    }
+
+    /// Returns IDs of active blocks blocking `id`.
+    pub fn blocking_block_ids_for_app(&self, id: &AppIdentity<'_>) -> Vec<BlockId> {
+        self.blocking_blocks_for_app(id).into_iter().map(|b| b.id).collect()
+    }
+
+    /// Whether any active block enforces at least one application rule.
+    pub fn has_active_app_blocks(&self) -> bool {
+        has_active_app_blocks_in(self.active.iter().copied())
+    }
+
+    /// Whether any active block includes a `sha256:` application rule.
+    pub fn has_sha256_app_rules(&self) -> bool {
+        has_sha256_app_rules_in(self.active.iter().copied())
+    }
+
+    /// Sorted, deduplicated `.desktop` application IDs from active blocks.
+    pub fn active_desktop_app_ids(&self) -> Vec<String> {
+        active_desktop_app_ids_in(self.active.iter().copied())
     }
 }
 
@@ -97,7 +126,36 @@ impl PolicySnapshot {
     }
 
     pub fn is_app_blocked(&self, exe: Option<&Path>, name: &str) -> bool {
-        self.active.iter().any(|b| b.settings.blocks_app(exe, name))
+        self.is_app_identity_blocked(&AppIdentity { exe, comm: name, ..AppIdentity::default() })
+    }
+
+    pub fn is_app_identity_blocked(&self, id: &AppIdentity<'_>) -> bool {
+        self.active.iter().any(|b| b.settings.blocks_app_identity(id))
+    }
+
+    /// Returns references to active blocks blocking `id`, in the snapshot's sorted order.
+    pub fn blocking_blocks_for_app(&self, id: &AppIdentity<'_>) -> Vec<&Block> {
+        self.active.iter().filter(|b| b.settings.blocks_app_identity(id)).collect()
+    }
+
+    /// Returns IDs of active blocks blocking `id`, in the snapshot's sorted order.
+    pub fn blocking_block_ids_for_app(&self, id: &AppIdentity<'_>) -> Vec<BlockId> {
+        self.blocking_blocks_for_app(id).into_iter().map(|b| b.id).collect()
+    }
+
+    /// Whether any active block enforces at least one application rule.
+    pub fn has_active_app_blocks(&self) -> bool {
+        has_active_app_blocks_in(self.active.iter())
+    }
+
+    /// Whether any active block includes a `sha256:` application rule.
+    pub fn has_sha256_app_rules(&self) -> bool {
+        has_sha256_app_rules_in(self.active.iter())
+    }
+
+    /// Sorted, deduplicated `.desktop` application IDs from active blocks.
+    pub fn active_desktop_app_ids(&self) -> Vec<String> {
+        active_desktop_app_ids_in(self.active.iter())
     }
 
     /// Exact domains (plus `www.` variants) from active blocklist blocks for hosts-file fallback.
@@ -132,6 +190,29 @@ impl PolicySnapshot {
                     .any(|rule| matches!(rule, WebRule::Host(HostPattern::Wildcard(_)) | WebRule::Keyword(_)))
         })
     }
+}
+
+fn has_active_app_blocks_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> bool {
+    let mut iter = blocks;
+    iter.any(|b| !b.settings.app_rules.is_empty())
+}
+
+fn has_sha256_app_rules_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> bool {
+    let mut iter = blocks;
+    iter.any(|b| b.settings.app_rules.iter().any(|r| matches!(r, AppRule::Sha256(_))))
+}
+
+fn active_desktop_app_ids_in<'a>(blocks: impl Iterator<Item = &'a Block>) -> Vec<String> {
+    let mut ids: Vec<String> = blocks
+        .flat_map(|b| &b.settings.app_rules)
+        .filter_map(|r| match r {
+            AppRule::Desktop(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 #[cfg(test)]
@@ -371,5 +452,88 @@ mod tests {
         empty_allowlist.settings.mode = Mode::Allowlist;
         let allowlist_snap = PolicySnapshot::from_blocks(&[app_only, empty_allowlist], at);
         assert!(allowlist_snap.has_active_web_blocks());
+    }
+
+    #[test]
+    fn policy_and_snapshot_app_identity_helpers() {
+        let at = date(2026, 12, 14).at(12, 0, 0, 0);
+        let digest = "ab".repeat(32);
+
+        let mut b3 = block(3, &[], "");
+        b3.settings.app_rules = vec![
+            format!("sha256:{digest}").parse().unwrap(),
+            "desktop:org.mozilla.firefox".parse().unwrap(),
+            "desktop:steam".parse().unwrap(),
+        ];
+
+        let mut b1 = block(1, &[], "");
+        b1.settings.app_rules =
+            vec!["flatpak:com.valvesoftware.Steam".parse().unwrap(), "desktop:steam.desktop".parse().unwrap()];
+
+        let mut disabled = block(2, &[], "");
+        disabled.settings.enabled = false;
+        disabled.settings.app_rules =
+            vec![format!("sha256:{}", "cd".repeat(32)).parse().unwrap(), "desktop:disabled.desktop".parse().unwrap()];
+
+        let mut out_of_sched = block(4, &[], "sat-sun 09:00-17:00");
+        out_of_sched.settings.app_rules = vec!["desktop:weekend.desktop".parse().unwrap()];
+
+        let web_only = block(5, &["reddit.com"], "");
+        let blocks = vec![b3.clone(), web_only.clone(), disabled.clone(), out_of_sched.clone(), b1.clone()];
+
+        let policy = evaluate(&blocks, at);
+        let snap = PolicySnapshot::from_blocks(&blocks, at);
+
+        // Empty / web-only checks
+        let web_snap = PolicySnapshot::from_blocks(std::slice::from_ref(&web_only), at);
+        let web_policy = evaluate(std::slice::from_ref(&web_only), at);
+        assert!(!web_snap.has_active_app_blocks());
+        assert!(!web_policy.has_active_app_blocks());
+        assert!(!web_snap.has_sha256_app_rules());
+        assert!(!web_policy.has_sha256_app_rules());
+        assert_eq!(web_snap.active_desktop_app_ids(), Vec::<String>::new());
+        assert_eq!(web_policy.active_desktop_app_ids(), Vec::<String>::new());
+
+        // Active app + sha256 + desktop IDs
+        assert!(policy.has_active_app_blocks());
+        assert!(snap.has_active_app_blocks());
+        assert!(policy.has_sha256_app_rules());
+        assert!(snap.has_sha256_app_rules());
+
+        let expected_desktop_ids = vec!["org.mozilla.firefox.desktop".to_owned(), "steam.desktop".to_owned()];
+        assert_eq!(policy.active_desktop_app_ids(), expected_desktop_ids);
+        assert_eq!(snap.active_desktop_app_ids(), expected_desktop_ids);
+
+        // Disabled sha256 does not trigger has_sha256_app_rules
+        let disabled_snap = PolicySnapshot::from_blocks(&[disabled, out_of_sched], at);
+        assert!(!disabled_snap.has_active_app_blocks());
+        assert!(!disabled_snap.has_sha256_app_rules());
+        assert_eq!(disabled_snap.active_desktop_app_ids(), Vec::<String>::new());
+
+        // Identity matching across both blocks
+        let id = AppIdentity {
+            sha256: Some(&digest),
+            flatpak_id: Some("com.valvesoftware.Steam"),
+            desktop_id: Some("steam.desktop"),
+            ..Default::default()
+        };
+        assert!(policy.is_app_identity_blocked(&id));
+        assert!(snap.is_app_identity_blocked(&id));
+
+        let snap_ids: Vec<u128> = snap.blocking_block_ids_for_app(&id).into_iter().map(|i| i.as_u128()).collect();
+        assert_eq!(snap_ids, [1, 3]);
+        let snap_refs: Vec<u128> = snap.blocking_blocks_for_app(&id).into_iter().map(|b| b.id.as_u128()).collect();
+        assert_eq!(snap_refs, [1, 3]);
+
+        // EffectivePolicy preserves input order ([b3, b1])
+        let policy_ids: Vec<u128> = policy.blocking_block_ids_for_app(&id).into_iter().map(|i| i.as_u128()).collect();
+        assert_eq!(policy_ids, [3, 1]);
+        let policy_refs: Vec<u128> = policy.blocking_blocks_for_app(&id).into_iter().map(|b| b.id.as_u128()).collect();
+        assert_eq!(policy_refs, [3, 1]);
+
+        let unblocked = AppIdentity { comm: "bash", ..Default::default() };
+        assert!(!policy.is_app_identity_blocked(&unblocked));
+        assert!(!snap.is_app_identity_blocked(&unblocked));
+        assert_eq!(snap.blocking_block_ids_for_app(&unblocked), [] as [BlockId; 0]);
     }
 }
