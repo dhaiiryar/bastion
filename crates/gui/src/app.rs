@@ -1,0 +1,2081 @@
+//! Application state, message handling, window lifecycle, and IPC orchestration for `bastion-gui`.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::str::FromStr as _;
+use std::time::Duration;
+
+use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
+use bastion_core::{AppRule, BlockId, BlockSettings, Mode, Schedule, WebRule};
+use bastion_ipc::{BlockInfo, ClientProof, LockInfo, LockSpec, Request, Response};
+use iced::{Size, Subscription, Task, Theme, window};
+use jiff::Timestamp;
+use uuid::Uuid;
+
+use crate::ipc_client::{self, DaemonSnapshot, UpdateBlockError, parse_duration_secs};
+use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
+use crate::theme;
+use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
+use crate::views;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
+const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
+
+/// Active navigation destination in the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Dashboard,
+    Blocks,
+    Editor,
+    RuleTester,
+}
+
+/// Severity of the transient top status banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerKind {
+    Success,
+    Error,
+}
+
+/// Top status or error notification banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    pub kind: BannerKind,
+    pub message: String,
+}
+
+impl Banner {
+    /// Creates a success banner.
+    pub fn success(message: impl Into<String>) -> Self {
+        Self { kind: BannerKind::Success, message: message.into() }
+    }
+
+    /// Creates an error/warning banner.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self { kind: BannerKind::Error, message: message.into() }
+    }
+}
+
+/// State for creating a new block or editing an existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "form fields mirror BlockSettings boolean flags")]
+pub struct EditorState {
+    pub editing_id: Option<BlockId>,
+    pub was_locked: bool,
+    pub name: String,
+    pub enabled: bool,
+    pub mode: Mode,
+    pub schedule_lock: bool,
+    pub web_rule_input: String,
+    pub web_rule_error: Option<String>,
+    pub web_rules: Vec<WebRule>,
+    pub app_rule_input: String,
+    pub app_rule_error: Option<String>,
+    pub app_rules: Vec<AppRule>,
+    pub schedule_is_always: bool,
+    pub schedule_grid: ScheduleGrid,
+    pub custom_slot_input: String,
+    pub custom_slot_error: Option<String>,
+    pub validation_error: Option<String>,
+    pub saving: bool,
+}
+
+impl Default for EditorState {
+    fn default() -> Self {
+        Self::new_blank()
+    }
+}
+
+impl EditorState {
+    /// Creates a fresh editor state for a new block.
+    pub fn new_blank() -> Self {
+        Self {
+            editing_id: None,
+            was_locked: false,
+            name: String::new(),
+            enabled: true,
+            mode: Mode::Blocklist,
+            schedule_lock: false,
+            web_rule_input: String::new(),
+            web_rule_error: None,
+            web_rules: Vec::new(),
+            app_rule_input: String::new(),
+            app_rule_error: None,
+            app_rules: Vec::new(),
+            schedule_is_always: true,
+            schedule_grid: ScheduleGrid::from_schedule(&Schedule::Always),
+            custom_slot_input: String::new(),
+            custom_slot_error: None,
+            validation_error: None,
+            saving: false,
+        }
+    }
+
+    /// Populates editor fields from an existing [`BlockInfo`].
+    pub fn from_block(block: &BlockInfo) -> Self {
+        Self {
+            editing_id: Some(block.id),
+            was_locked: block.locked,
+            name: block.settings.name.clone(),
+            enabled: block.settings.enabled,
+            mode: block.settings.mode,
+            schedule_lock: block.settings.schedule_lock,
+            web_rule_input: String::new(),
+            web_rule_error: None,
+            web_rules: block.settings.web_rules.clone(),
+            app_rule_input: String::new(),
+            app_rule_error: None,
+            app_rules: block.settings.app_rules.clone(),
+            schedule_is_always: matches!(block.settings.schedule, Schedule::Always),
+            schedule_grid: ScheduleGrid::from_schedule(&block.settings.schedule),
+            custom_slot_input: String::new(),
+            custom_slot_error: None,
+            validation_error: None,
+            saving: false,
+        }
+    }
+
+    /// Parses `web_rule_input` and appends it if valid and not already present.
+    pub fn add_web_rule(&mut self) -> Result<(), String> {
+        let trimmed = self.web_rule_input.trim();
+        if trimmed.is_empty() {
+            let err = "enter a website rule (e.g. reddit.com, *.x.com, youtube.com/shorts)".to_owned();
+            self.web_rule_error = Some(err.clone());
+            return Err(err);
+        }
+        match WebRule::from_str(trimmed) {
+            Ok(rule) => {
+                if !self.web_rules.contains(&rule) {
+                    self.web_rules.push(rule);
+                }
+                self.web_rule_input.clear();
+                self.web_rule_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.web_rule_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Parses `app_rule_input` and appends it if valid and not already present.
+    pub fn add_app_rule(&mut self) -> Result<(), String> {
+        let trimmed = self.app_rule_input.trim();
+        if trimmed.is_empty() {
+            let err = "enter an application rule (e.g. steam, /usr/bin/steam, flatpak:...)".to_owned();
+            self.app_rule_error = Some(err.clone());
+            return Err(err);
+        }
+        match AppRule::from_str(trimmed) {
+            Ok(rule) => {
+                if !self.app_rules.contains(&rule) {
+                    self.app_rules.push(rule);
+                }
+                self.app_rule_input.clear();
+                self.app_rule_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.app_rule_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Parses `custom_slot_input` and merges it into `schedule_grid`.
+    pub fn add_custom_slot(&mut self) -> Result<(), String> {
+        let trimmed = self.custom_slot_input.trim();
+        if trimmed.is_empty() {
+            let err = "enter a schedule slot (e.g. mon-fri 09:30-17:15)".to_owned();
+            self.custom_slot_error = Some(err.clone());
+            return Err(err);
+        }
+        match self.schedule_grid.add_slot_spec(trimmed) {
+            Ok(()) => {
+                self.custom_slot_input.clear();
+                self.custom_slot_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.custom_slot_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Validates and builds normalized [`BlockSettings`] from the current form fields.
+    pub fn build_settings(&self) -> Result<BlockSettings, String> {
+        let schedule = if self.schedule_is_always { Schedule::Always } else { self.schedule_grid.to_schedule() };
+        let mut settings = BlockSettings {
+            name: self.name.clone(),
+            mode: self.mode,
+            web_rules: self.web_rules.clone(),
+            app_rules: self.app_rules.clone(),
+            enabled: self.enabled,
+            schedule,
+            schedule_lock: self.schedule_lock,
+        };
+        settings.normalize();
+        settings.validate().map_err(|err| err.to_string())?;
+        Ok(settings)
+    }
+}
+
+/// Lock mechanism choice in [`LockDialogState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LockKind {
+    #[default]
+    Timer,
+    Until,
+    RandomText,
+    Restart,
+    Password,
+}
+
+impl LockKind {
+    pub const ALL: [Self; 5] = [Self::Timer, Self::Until, Self::RandomText, Self::Restart, Self::Password];
+
+    /// Short display label for the lock kind selector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Timer => "Timer",
+            Self::Until => "Until",
+            Self::RandomText => "Random Text",
+            Self::Restart => "Restart",
+            Self::Password => "Password",
+        }
+    }
+}
+
+/// Modal state for configuring a new lock on a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockDialogState {
+    pub block_id: BlockId,
+    pub block_name: String,
+    pub kind: LockKind,
+    pub duration_input: String,
+    pub until_input: String,
+    pub random_len_input: String,
+    pub password_input: String,
+    pub password_confirm: String,
+    pub show_password: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl LockDialogState {
+    /// Creates a new lock dialog targeting `block_id` / `block_name`.
+    pub fn new(block_id: BlockId, block_name: impl Into<String>) -> Self {
+        Self {
+            block_id,
+            block_name: block_name.into(),
+            kind: LockKind::Timer,
+            duration_input: "30m".to_owned(),
+            until_input: String::new(),
+            random_len_input: "64".to_owned(),
+            password_input: String::new(),
+            password_confirm: String::new(),
+            show_password: false,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    /// Live validation preview and [`LockSpec`] builder for the selected lock parameters.
+    pub fn build_lock_spec(&self) -> Result<LockSpec, String> {
+        match self.kind {
+            LockKind::Timer => {
+                let secs = parse_duration_secs(&self.duration_input)?;
+                if secs <= 0 {
+                    return Err("timer duration must be positive".to_owned());
+                }
+                Ok(LockSpec::Timer { duration_secs: secs })
+            }
+            LockKind::Until => {
+                let trimmed = self.until_input.trim();
+                if trimmed.is_empty() {
+                    return Err("enter an RFC 3339 UTC timestamp (e.g. 2027-01-01T00:00:00Z)".to_owned());
+                }
+                let end = Timestamp::from_str(trimmed)
+                    .map_err(|err| format!("invalid RFC 3339 timestamp `{trimmed}`: {err}"))?;
+                Ok(LockSpec::Until { end })
+            }
+            LockKind::RandomText => {
+                let trimmed = self.random_len_input.trim();
+                let length: u16 = trimmed.parse().map_err(|_| {
+                    format!("length must be an integer between {MIN_RANDOM_TEXT_LEN} and {MAX_RANDOM_TEXT_LEN}")
+                })?;
+                if !(MIN_RANDOM_TEXT_LEN..=MAX_RANDOM_TEXT_LEN).contains(&length) {
+                    return Err(format!("length must be between {MIN_RANDOM_TEXT_LEN} and {MAX_RANDOM_TEXT_LEN}"));
+                }
+                Ok(LockSpec::RandomText { length })
+            }
+            LockKind::Restart => Ok(LockSpec::Restart),
+            LockKind::Password => {
+                if self.password_input.is_empty() {
+                    return Err("password must not be empty".to_owned());
+                }
+                if self.password_input != self.password_confirm {
+                    return Err("passwords do not match".to_owned());
+                }
+                Ok(LockSpec::Password { password: self.password_input.clone() })
+            }
+        }
+    }
+
+    /// Returns a live validation error message if the active inputs are currently invalid.
+    pub fn validation_hint(&self) -> Option<String> {
+        self.build_lock_spec().err()
+    }
+}
+
+/// Protected operation awaiting confirmation or unlock proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofAction {
+    Unlock,
+    Disable,
+    Delete,
+    SaveWeakeningEdit(BlockSettings),
+}
+
+impl ProofAction {
+    /// Human-readable title for the proof dialog.
+    pub const fn title(&self) -> &'static str {
+        match self {
+            Self::Unlock => "Unlock Block",
+            Self::Disable => "Disable Locked Block",
+            Self::Delete => "Delete Block",
+            Self::SaveWeakeningEdit(_) => "Confirm Weakening Edit",
+        }
+    }
+
+    /// Primary action button label.
+    pub const fn submit_label(&self) -> &'static str {
+        match self {
+            Self::Unlock => "Unlock",
+            Self::Disable => "Disable",
+            Self::Delete => "Delete",
+            Self::SaveWeakeningEdit(_) => "Save Changes",
+        }
+    }
+}
+
+/// Modal state for providing unlock proof or confirming a protected action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "proof dialog UI flags")]
+pub struct ProofDialogState {
+    pub block_id: BlockId,
+    pub block_name: String,
+    pub lock: LockInfo,
+    pub schedule_lock: bool,
+    pub action: ProofAction,
+    pub challenge: Option<(Uuid, String)>,
+    pub challenge_loading: bool,
+    pub typed_input: String,
+    pub password_input: String,
+    pub show_password: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl ProofDialogState {
+    /// Creates a proof dialog for `block` and `action`.
+    pub fn new(block: &BlockInfo, action: ProofAction) -> Self {
+        let needs_challenge = matches!(block.lock, LockInfo::RandomText { .. });
+        Self {
+            block_id: block.id,
+            block_name: block.settings.name.clone(),
+            lock: block.lock.clone(),
+            schedule_lock: block.settings.schedule_lock,
+            action,
+            challenge: None,
+            challenge_loading: needs_challenge,
+            typed_input: String::new(),
+            password_input: String::new(),
+            show_password: false,
+            submitting: false,
+            error: None,
+        }
+    }
+
+    /// Validates user input and builds a [`ClientProof`] matching `self.lock`.
+    pub fn build_proof(&self) -> Result<ClientProof, String> {
+        match &self.lock {
+            LockInfo::None | LockInfo::Until { .. } | LockInfo::Restart { .. } => Ok(ClientProof::None),
+            LockInfo::RandomText { .. } => {
+                let Some((challenge_id, expected)) = &self.challenge else {
+                    return Err("random-text challenge is not loaded yet".to_owned());
+                };
+                if self.typed_input != *expected {
+                    return Err("typed text must match the challenge exactly".to_owned());
+                }
+                Ok(ClientProof::RandomText { challenge_id: *challenge_id, typed: self.typed_input.clone() })
+            }
+            LockInfo::Password => {
+                if self.password_input.is_empty() {
+                    return Err("enter the lock password".to_owned());
+                }
+                Ok(ClientProof::Password { password: self.password_input.clone() })
+            }
+        }
+    }
+}
+
+/// Active sub-tab in the Rule Tester page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TesterTab {
+    #[default]
+    Domain,
+    Url,
+    App,
+}
+
+/// Result returned by a rule-tester IPC check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckResult {
+    pub query_label: String,
+    pub blocked: bool,
+    pub matched_blocks: Vec<BlockId>,
+    pub matched_block_names: Vec<String>,
+}
+
+/// State for testing domains, URLs, and application identifiers against `bastiond`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TesterState {
+    pub tab: TesterTab,
+    pub domain_input: String,
+    pub url_input: String,
+    pub app_exe: String,
+    pub app_name: String,
+    pub app_sha256: String,
+    pub app_flatpak_id: String,
+    pub app_snap_name: String,
+    pub app_appimage: String,
+    pub app_desktop_id: String,
+    pub running: bool,
+    pub error: Option<String>,
+    pub result: Option<CheckResult>,
+}
+
+impl TesterState {
+    /// Builds a [`Request::CheckApp`] from the 7 application identifier fields.
+    pub fn build_check_app_request(&self) -> Result<Request, String> {
+        let exe = non_empty(&self.app_exe);
+        let name = non_empty(&self.app_name);
+        let sha256 = non_empty(&self.app_sha256);
+        let flatpak_id = non_empty(&self.app_flatpak_id);
+        let snap_name = non_empty(&self.app_snap_name);
+        let appimage = non_empty(&self.app_appimage);
+        let desktop_id = non_empty(&self.app_desktop_id);
+
+        if [&exe, &name, &sha256, &flatpak_id, &snap_name, &appimage, &desktop_id].into_iter().all(Option::is_none) {
+            return Err("provide at least one application identifier".to_owned());
+        }
+
+        Ok(Request::CheckApp { exe, name, sha256, flatpak_id, snap_name, appimage, desktop_id })
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+}
+
+/// Messages processed by [`BastionApp::update`].
+#[derive(Debug, Clone)]
+pub enum Message {
+    WindowOpened(window::Id),
+    WindowCloseRequested(window::Id),
+    WindowClosed(window::Id),
+    Tray(TrayEvent),
+    PollTick,
+    RefreshRequested,
+    SnapshotLoaded(Result<DaemonSnapshot, String>),
+    QuitRequested,
+
+    Navigate(Page),
+    DismissBanner,
+
+    ToggleBlockDetails(BlockId),
+    ToggleBlockEnabled(BlockId),
+    BlockToggled(Result<BlockInfo, String>),
+    NewBlockPressed,
+    EditBlockPressed(BlockId),
+    OpenLockDialog(BlockId),
+    OpenUnlockDialog(BlockId),
+    OpenDeleteDialog(BlockId),
+
+    EditorNameChanged(String),
+    EditorEnabledToggled(bool),
+    EditorModeChanged(Mode),
+    EditorScheduleLockToggled(bool),
+    EditorWebRuleInputChanged(String),
+    EditorAddWebRule,
+    EditorRemoveWebRule(usize),
+    EditorAppRuleInputChanged(String),
+    EditorAddAppRule,
+    EditorRemoveAppRule(usize),
+    EditorScheduleKindChanged(bool),
+    EditorApplyPreset(SchedulePreset),
+    EditorToggleScheduleCell(usize, usize),
+    EditorToggleScheduleDay(usize),
+    EditorCustomSlotInputChanged(String),
+    EditorAddCustomSlot,
+    EditorRemoveExtraSlot(usize),
+    EditorSavePressed,
+    EditorCancelPressed,
+    BlockCreated(Result<BlockInfo, String>),
+    BlockUpdated { id: BlockId, settings: BlockSettings, result: Result<BlockInfo, UpdateBlockError> },
+
+    LockKindChanged(LockKind),
+    LockDurationChanged(String),
+    LockDurationPreset(String),
+    LockUntilChanged(String),
+    LockRandomLenChanged(String),
+    LockPasswordChanged(String),
+    LockPasswordConfirmChanged(String),
+    LockToggleShowPassword(bool),
+    LockSubmitPressed,
+    LockCancelPressed,
+    LockApplied(Result<BlockInfo, String>),
+
+    ProofRefreshChallenge,
+    ProofChallengeLoaded { block_id: BlockId, result: Result<(Uuid, String), String> },
+    ProofTypedChanged(String),
+    ProofPasswordChanged(String),
+    ProofToggleShowPassword(bool),
+    ProofSubmitPressed,
+    ProofCancelPressed,
+    ProofActionCompleted(Result<String, String>),
+
+    TesterTabChanged(TesterTab),
+    TesterDomainInputChanged(String),
+    TesterUrlInputChanged(String),
+    TesterAppExeChanged(String),
+    TesterAppNameChanged(String),
+    TesterAppSha256Changed(String),
+    TesterAppFlatpakChanged(String),
+    TesterAppSnapChanged(String),
+    TesterAppAppImageChanged(String),
+    TesterAppDesktopChanged(String),
+    TesterRunPressed,
+    TesterCheckCompleted(Result<CheckResult, String>),
+}
+
+/// Root `iced::daemon` application state for `bastion-gui`.
+#[derive(Debug)]
+pub struct BastionApp {
+    pub socket_path: PathBuf,
+    pub main_window: Option<window::Id>,
+    pub page: Page,
+    pub snapshot: Option<DaemonSnapshot>,
+    pub connection_error: Option<String>,
+    pub refreshing: bool,
+    pub tray_handle: Option<TrayHandle>,
+    pub last_tray_summary: Option<TraySummary>,
+    pub tray_available: bool,
+    pub start_minimized: bool,
+    pub expanded_blocks: BTreeSet<BlockId>,
+    pub editor: EditorState,
+    pub lock_dialog: Option<LockDialogState>,
+    pub proof_dialog: Option<ProofDialogState>,
+    pub tester: TesterState,
+    pub banner: Option<Banner>,
+}
+
+impl BastionApp {
+    /// Initializes application state, opens the main window unless `start_minimized`, and fetches daemon status.
+    pub fn boot(socket: PathBuf, start_minimized: bool) -> (Self, Task<Message>) {
+        let mut app = Self {
+            socket_path: socket,
+            main_window: None,
+            page: Page::Dashboard,
+            snapshot: None,
+            connection_error: None,
+            refreshing: true,
+            tray_handle: None,
+            last_tray_summary: None,
+            tray_available: true,
+            start_minimized,
+            expanded_blocks: BTreeSet::new(),
+            editor: EditorState::new_blank(),
+            lock_dialog: None,
+            proof_dialog: None,
+            tester: TesterState::default(),
+            banner: None,
+        };
+
+        let mut tasks = vec![app.fetch_snapshot_task()];
+        if !start_minimized {
+            let (id, open_task) = window::open(main_window_settings());
+            app.main_window = Some(id);
+            tasks.push(open_task.map(Message::WindowOpened));
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    /// Window title for `iced::daemon`.
+    pub fn title(&self, _window: window::Id) -> String {
+        match &self.snapshot {
+            Some(snap) if snap.status.locked_block_count > 0 => {
+                format!(
+                    "Bastion ({} active, {} locked)",
+                    snap.status.active_block_count, snap.status.locked_block_count
+                )
+            }
+            Some(snap) if snap.status.active_block_count > 0 => {
+                format!("Bastion ({} active)", snap.status.active_block_count)
+            }
+            Some(_) => "Bastion".to_owned(),
+            None => "Bastion (Disconnected)".to_owned(),
+        }
+    }
+
+    /// Dark theme used for all windows.
+    pub fn theme(&self, _window: window::Id) -> Theme {
+        Theme::Dark
+    }
+
+    /// Root window background and text style.
+    pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
+        iced::theme::Style { background_color: theme::BG_BASE, text_color: theme::TEXT_PRIMARY }
+    }
+
+    /// Background polling, system tray events, and window lifecycle subscriptions.
+    pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            iced::time::every(POLL_INTERVAL).map(|_| Message::PollTick),
+            tray::tray_subscription().map(Message::Tray),
+            window::close_requests().map(Message::WindowCloseRequested),
+            window::close_events().map(Message::WindowClosed),
+        ])
+    }
+
+    /// Top-level message dispatcher.
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowOpened(_) => self.sync_tray_task(),
+            Message::WindowCloseRequested(id) => self.handle_close_requested(id),
+            Message::WindowClosed(id) => {
+                if self.main_window == Some(id) {
+                    self.main_window = None;
+                }
+                self.sync_tray_task()
+            }
+            Message::Tray(event) => self.handle_tray_event(event),
+            Message::PollTick | Message::RefreshRequested => {
+                if self.refreshing {
+                    return Task::none();
+                }
+                self.refreshing = true;
+                self.fetch_snapshot_task()
+            }
+            Message::SnapshotLoaded(result) => {
+                self.apply_snapshot(result);
+                self.sync_tray_task()
+            }
+            Message::QuitRequested => self.quit_task(),
+            Message::Navigate(page) => {
+                self.page = page;
+                Task::none()
+            }
+            Message::DismissBanner => {
+                self.banner = None;
+                Task::none()
+            }
+            Message::ToggleBlockDetails(id) => {
+                if !self.expanded_blocks.remove(&id) {
+                    self.expanded_blocks.insert(id);
+                }
+                Task::none()
+            }
+            Message::ToggleBlockEnabled(id) => self.handle_toggle_block_enabled(id),
+            Message::BlockToggled(result) => self.handle_block_mutated(result, "Updated block state."),
+            Message::NewBlockPressed => {
+                self.open_new_editor();
+                Task::none()
+            }
+            Message::EditBlockPressed(id) => {
+                if let Some(block) = self.find_block(id).cloned() {
+                    self.open_edit_editor(&block);
+                }
+                Task::none()
+            }
+            Message::OpenLockDialog(id) => {
+                if let Some(block) = self.find_block(id) {
+                    let mut dialog = LockDialogState::new(block.id, &block.settings.name);
+                    match &block.lock {
+                        LockInfo::RandomText { length } => {
+                            dialog.kind = LockKind::RandomText;
+                            dialog.random_len_input = length.to_string();
+                        }
+                        LockInfo::Until { end } => {
+                            dialog.until_input = end.to_string();
+                        }
+                        LockInfo::None | LockInfo::Restart { .. } | LockInfo::Password => {}
+                    }
+                    self.lock_dialog = Some(dialog);
+                }
+                Task::none()
+            }
+            Message::OpenUnlockDialog(id) => self.open_proof_dialog(id, ProofAction::Unlock),
+            Message::OpenDeleteDialog(id) => self.open_proof_dialog(id, ProofAction::Delete),
+            other => self.update_subsystems(other),
+        }
+    }
+
+    fn update_subsystems(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::EditorNameChanged(_)
+            | Message::EditorEnabledToggled(_)
+            | Message::EditorModeChanged(_)
+            | Message::EditorScheduleLockToggled(_)
+            | Message::EditorWebRuleInputChanged(_)
+            | Message::EditorAddWebRule
+            | Message::EditorRemoveWebRule(_)
+            | Message::EditorAppRuleInputChanged(_)
+            | Message::EditorAddAppRule
+            | Message::EditorRemoveAppRule(_)
+            | Message::EditorScheduleKindChanged(_)
+            | Message::EditorApplyPreset(_)
+            | Message::EditorToggleScheduleCell(_, _)
+            | Message::EditorToggleScheduleDay(_)
+            | Message::EditorCustomSlotInputChanged(_)
+            | Message::EditorAddCustomSlot
+            | Message::EditorRemoveExtraSlot(_)
+            | Message::EditorSavePressed
+            | Message::EditorCancelPressed
+            | Message::BlockCreated(_)
+            | Message::BlockUpdated { .. } => self.handle_editor_message(message),
+
+            Message::LockKindChanged(_)
+            | Message::LockDurationChanged(_)
+            | Message::LockDurationPreset(_)
+            | Message::LockUntilChanged(_)
+            | Message::LockRandomLenChanged(_)
+            | Message::LockPasswordChanged(_)
+            | Message::LockPasswordConfirmChanged(_)
+            | Message::LockToggleShowPassword(_)
+            | Message::LockSubmitPressed
+            | Message::LockCancelPressed
+            | Message::LockApplied(_) => self.handle_lock_message(message),
+
+            Message::ProofRefreshChallenge
+            | Message::ProofChallengeLoaded { .. }
+            | Message::ProofTypedChanged(_)
+            | Message::ProofPasswordChanged(_)
+            | Message::ProofToggleShowPassword(_)
+            | Message::ProofSubmitPressed
+            | Message::ProofCancelPressed
+            | Message::ProofActionCompleted(_) => self.handle_proof_message(message),
+
+            Message::TesterTabChanged(_)
+            | Message::TesterDomainInputChanged(_)
+            | Message::TesterUrlInputChanged(_)
+            | Message::TesterAppExeChanged(_)
+            | Message::TesterAppNameChanged(_)
+            | Message::TesterAppSha256Changed(_)
+            | Message::TesterAppFlatpakChanged(_)
+            | Message::TesterAppSnapChanged(_)
+            | Message::TesterAppAppImageChanged(_)
+            | Message::TesterAppDesktopChanged(_)
+            | Message::TesterRunPressed
+            | Message::TesterCheckCompleted(_) => self.handle_tester_message(message),
+
+            _ => Task::none(),
+        }
+    }
+
+    /// Renders the view for `window`.
+    pub fn view(&self, _window: window::Id) -> iced::Element<'_, Message> {
+        views::view(self)
+    }
+
+    /// Applies a fetched snapshot or connection error and trims stale expanded-block state.
+    pub fn apply_snapshot(&mut self, result: Result<DaemonSnapshot, String>) {
+        self.refreshing = false;
+        match result {
+            Ok(snapshot) => {
+                self.expanded_blocks.retain(|id| snapshot.blocks.iter().any(|b| b.id == *id));
+                self.snapshot = Some(snapshot);
+                self.connection_error = None;
+            }
+            Err(err) => {
+                self.snapshot = None;
+                self.connection_error = Some(err);
+            }
+        }
+    }
+
+    /// Opens the block editor in create mode and navigates to [`Page::Editor`].
+    pub fn open_new_editor(&mut self) {
+        self.editor = EditorState::new_blank();
+        self.page = Page::Editor;
+    }
+
+    /// Opens the block editor pre-populated with `block` and navigates to [`Page::Editor`].
+    pub fn open_edit_editor(&mut self, block: &BlockInfo) {
+        self.editor = EditorState::from_block(block);
+        self.page = Page::Editor;
+    }
+
+    /// Validates and adds the current `editor.web_rule_input`.
+    pub fn add_web_rule(&mut self) -> Result<(), String> {
+        self.editor.add_web_rule()
+    }
+
+    /// Validates and adds the current `editor.app_rule_input`.
+    pub fn add_app_rule(&mut self) -> Result<(), String> {
+        self.editor.add_app_rule()
+    }
+
+    /// Builds a [`LockSpec`] from the active lock dialog state.
+    pub fn build_lock_spec(&self) -> Result<LockSpec, String> {
+        let dialog = self.lock_dialog.as_ref().ok_or_else(|| "no lock dialog is open".to_owned())?;
+        dialog.build_lock_spec()
+    }
+
+    /// Builds a [`Request::CheckApp`] from the active rule-tester inputs.
+    pub fn build_check_app_request(&self) -> Result<Request, String> {
+        self.tester.build_check_app_request()
+    }
+
+    /// Computes the current [`TraySummary`] from daemon connectivity and window visibility.
+    pub fn tray_summary(&self) -> TraySummary {
+        match &self.snapshot {
+            Some(snap) => TraySummary {
+                connected: true,
+                active_blocks: snap.status.active_block_count,
+                locked_blocks: snap.status.locked_block_count,
+                total_blocks: snap.status.block_count,
+                window_visible: self.main_window.is_some(),
+            },
+            None => TraySummary {
+                connected: false,
+                active_blocks: 0,
+                locked_blocks: 0,
+                total_blocks: 0,
+                window_visible: self.main_window.is_some(),
+            },
+        }
+    }
+
+    /// Finds a block by `id` in the most recent daemon snapshot.
+    pub fn find_block(&self, id: BlockId) -> Option<&BlockInfo> {
+        self.snapshot.as_ref()?.blocks.iter().find(|b| b.id == id)
+    }
+
+    fn fetch_snapshot_task(&self) -> Task<Message> {
+        let socket = self.socket_path.clone();
+        Task::perform(async move { ipc_client::fetch_snapshot(&socket).await }, Message::SnapshotLoaded)
+    }
+
+    fn sync_tray_task(&mut self) -> Task<Message> {
+        let Some(handle) = self.tray_handle.clone() else {
+            return Task::none();
+        };
+        let summary = self.tray_summary();
+        if self.last_tray_summary.as_ref() == Some(&summary) {
+            return Task::none();
+        }
+        self.last_tray_summary = Some(summary.clone());
+        Task::future(async move {
+            handle.update_summary(summary).await;
+        })
+        .discard()
+    }
+
+    fn quit_task(&mut self) -> Task<Message> {
+        if let Some(handle) = self.tray_handle.take() {
+            Task::future(async move {
+                handle.shutdown().await;
+            })
+            .discard()
+            .chain(iced::exit())
+        } else {
+            iced::exit()
+        }
+    }
+
+    fn open_main_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window {
+            return window::gain_focus(id);
+        }
+        let (id, open_task) = window::open(main_window_settings());
+        self.main_window = Some(id);
+        Task::batch([open_task.map(Message::WindowOpened), window::gain_focus(id), self.sync_tray_task()])
+    }
+
+    fn handle_close_requested(&mut self, id: window::Id) -> Task<Message> {
+        if self.tray_available { window::close(id) } else { self.quit_task() }
+    }
+
+    fn handle_tray_event(&mut self, event: TrayEvent) -> Task<Message> {
+        match event {
+            TrayEvent::Ready(handle) => {
+                self.tray_available = true;
+                self.tray_handle = Some(handle);
+                self.last_tray_summary = None;
+                self.sync_tray_task()
+            }
+            TrayEvent::ToggleWindow => {
+                if let Some(id) = self.main_window {
+                    window::close(id)
+                } else {
+                    self.open_main_window()
+                }
+            }
+            TrayEvent::Refresh => {
+                if self.refreshing {
+                    return Task::none();
+                }
+                self.refreshing = true;
+                self.fetch_snapshot_task()
+            }
+            TrayEvent::Quit => self.quit_task(),
+            TrayEvent::Unavailable(reason) => {
+                tracing::warn!(%reason, "system tray unavailable");
+                self.tray_available = false;
+                self.tray_handle = None;
+                self.last_tray_summary = None;
+                if self.start_minimized && self.main_window.is_none() {
+                    self.banner =
+                        Some(Banner::error(format!("System tray unavailable ({reason}); opened main window instead.")));
+                    self.open_main_window()
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn handle_toggle_block_enabled(&mut self, id: BlockId) -> Task<Message> {
+        let Some(block) = self.find_block(id).cloned() else {
+            return Task::none();
+        };
+        if block.settings.enabled && block.locked {
+            return self.open_proof_dialog(id, ProofAction::Disable);
+        }
+        let mut settings = block.settings;
+        settings.enabled = !settings.enabled;
+        let socket = self.socket_path.clone();
+        Task::perform(
+            async move {
+                ipc_client::update_block(&socket, id, settings, ClientProof::None).await.map_err(|e| e.to_string())
+            },
+            Message::BlockToggled,
+        )
+    }
+
+    fn handle_block_mutated(&mut self, result: Result<BlockInfo, String>, verb: &str) -> Task<Message> {
+        match result {
+            Ok(info) => {
+                let state_word = if info.settings.enabled { "enabled" } else { "disabled" };
+                self.banner = Some(Banner::success(format!("{verb} `{}` is now {state_word}.", info.settings.name)));
+                self.refreshing = true;
+                self.fetch_snapshot_task()
+            }
+            Err(err) => {
+                self.banner = Some(Banner::error(err));
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_editor_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::EditorNameChanged(name) => {
+                self.editor.name = name;
+                self.editor.validation_error = None;
+            }
+            Message::EditorEnabledToggled(enabled) => self.editor.enabled = enabled,
+            Message::EditorModeChanged(mode) => self.editor.mode = mode,
+            Message::EditorScheduleLockToggled(lock) => {
+                self.editor.schedule_lock = lock;
+                self.editor.validation_error = None;
+            }
+            Message::EditorWebRuleInputChanged(input) => {
+                self.editor.web_rule_input = input;
+                self.editor.web_rule_error = None;
+            }
+            Message::EditorAddWebRule => {
+                let _ = self.add_web_rule();
+            }
+            Message::EditorRemoveWebRule(idx) => {
+                if idx < self.editor.web_rules.len() {
+                    self.editor.web_rules.remove(idx);
+                }
+            }
+            Message::EditorAppRuleInputChanged(input) => {
+                self.editor.app_rule_input = input;
+                self.editor.app_rule_error = None;
+            }
+            Message::EditorAddAppRule => {
+                let _ = self.add_app_rule();
+            }
+            Message::EditorRemoveAppRule(idx) => {
+                if idx < self.editor.app_rules.len() {
+                    self.editor.app_rules.remove(idx);
+                }
+            }
+            Message::EditorScheduleKindChanged(is_always) => {
+                self.editor.schedule_is_always = is_always;
+                self.editor.validation_error = None;
+            }
+            Message::EditorApplyPreset(preset) => {
+                self.editor.schedule_grid.apply_preset(preset);
+                self.editor.custom_slot_error = None;
+                self.editor.validation_error = None;
+            }
+            Message::EditorToggleScheduleCell(day, hour) => {
+                self.editor.schedule_grid.toggle_cell(day, hour);
+                self.editor.validation_error = None;
+            }
+            Message::EditorToggleScheduleDay(day) => {
+                self.editor.schedule_grid.toggle_day(day);
+                self.editor.validation_error = None;
+            }
+            Message::EditorCustomSlotInputChanged(input) => {
+                self.editor.custom_slot_input = input;
+                self.editor.custom_slot_error = None;
+            }
+            Message::EditorAddCustomSlot => {
+                let _ = self.editor.add_custom_slot();
+            }
+            Message::EditorRemoveExtraSlot(idx) => {
+                self.editor.schedule_grid.remove_extra_slot(idx);
+            }
+            Message::EditorCancelPressed => {
+                self.editor = EditorState::new_blank();
+                self.page = Page::Blocks;
+            }
+            Message::EditorSavePressed => return self.submit_editor_save(),
+            Message::BlockCreated(result) => {
+                self.editor.saving = false;
+                match result {
+                    Ok(info) => {
+                        self.banner = Some(Banner::success(format!("Created block `{}`.", info.settings.name)));
+                        self.editor = EditorState::new_blank();
+                        self.page = Page::Blocks;
+                        self.refreshing = true;
+                        return self.fetch_snapshot_task();
+                    }
+                    Err(err) => {
+                        self.editor.validation_error = Some(err);
+                    }
+                }
+            }
+            Message::BlockUpdated { id, settings, result } => {
+                return self.handle_block_updated(id, settings, result);
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn submit_editor_save(&mut self) -> Task<Message> {
+        if self.editor.saving {
+            return Task::none();
+        }
+        let settings = match self.editor.build_settings() {
+            Ok(settings) => settings,
+            Err(err) => {
+                self.editor.validation_error = Some(err);
+                return Task::none();
+            }
+        };
+        self.editor.validation_error = None;
+        self.editor.saving = true;
+        let socket = self.socket_path.clone();
+
+        if let Some(id) = self.editor.editing_id {
+            let settings_for_msg = settings.clone();
+            Task::perform(
+                async move { ipc_client::update_block(&socket, id, settings, ClientProof::None).await },
+                move |result| Message::BlockUpdated { id, settings: settings_for_msg, result },
+            )
+        } else {
+            Task::perform(async move { ipc_client::create_block(&socket, settings).await }, Message::BlockCreated)
+        }
+    }
+
+    fn handle_block_updated(
+        &mut self,
+        id: BlockId,
+        settings: BlockSettings,
+        result: Result<BlockInfo, UpdateBlockError>,
+    ) -> Task<Message> {
+        self.editor.saving = false;
+        match result {
+            Ok(info) => {
+                self.banner = Some(Banner::success(format!("Saved changes to `{}`.", info.settings.name)));
+                self.editor = EditorState::new_blank();
+                self.page = Page::Blocks;
+                self.refreshing = true;
+                self.fetch_snapshot_task()
+            }
+            Err(UpdateBlockError::ProofRequired(err)) => {
+                let requires_interactive_proof = self
+                    .find_block(id)
+                    .is_some_and(|block| matches!(block.lock, LockInfo::Password | LockInfo::RandomText { .. }));
+                if requires_interactive_proof {
+                    return self.open_proof_dialog(id, ProofAction::SaveWeakeningEdit(settings));
+                }
+                self.editor.validation_error = Some(err);
+                Task::none()
+            }
+            Err(UpdateBlockError::Other(err)) => {
+                self.editor.validation_error = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_lock_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::LockKindChanged(kind) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.kind = kind;
+                    dialog.error = None;
+                }
+            }
+            Message::LockDurationChanged(value) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.duration_input = value;
+                    dialog.error = None;
+                }
+            }
+            Message::LockDurationPreset(preset) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.kind = LockKind::Timer;
+                    dialog.duration_input = preset;
+                    dialog.error = None;
+                }
+            }
+            Message::LockUntilChanged(value) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.until_input = value;
+                    dialog.error = None;
+                }
+            }
+            Message::LockRandomLenChanged(value) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.random_len_input = value;
+                    dialog.error = None;
+                }
+            }
+            Message::LockPasswordChanged(value) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.password_input = value;
+                    dialog.error = None;
+                }
+            }
+            Message::LockPasswordConfirmChanged(value) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.password_confirm = value;
+                    dialog.error = None;
+                }
+            }
+            Message::LockToggleShowPassword(show) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.show_password = show;
+                }
+            }
+            Message::LockCancelPressed => {
+                self.lock_dialog = None;
+            }
+            Message::LockSubmitPressed => return self.submit_lock_dialog(),
+            Message::LockApplied(result) => match result {
+                Ok(info) => {
+                    self.lock_dialog = None;
+                    self.banner = Some(Banner::success(format!("Locked block `{}`.", info.settings.name)));
+                    self.refreshing = true;
+                    return self.fetch_snapshot_task();
+                }
+                Err(err) => {
+                    if let Some(dialog) = &mut self.lock_dialog {
+                        dialog.submitting = false;
+                        dialog.error = Some(err);
+                    }
+                }
+            },
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn submit_lock_dialog(&mut self) -> Task<Message> {
+        if self.lock_dialog.as_ref().is_some_and(|d| d.submitting) {
+            return Task::none();
+        }
+        let spec = match self.build_lock_spec() {
+            Ok(spec) => spec,
+            Err(err) => {
+                if let Some(dialog) = &mut self.lock_dialog {
+                    dialog.error = Some(err);
+                }
+                return Task::none();
+            }
+        };
+        let Some(dialog) = &mut self.lock_dialog else {
+            return Task::none();
+        };
+        dialog.submitting = true;
+        dialog.error = None;
+        let block_id = dialog.block_id;
+        let socket = self.socket_path.clone();
+        Task::perform(
+            async move { ipc_client::set_lock(&socket, block_id, spec, ClientProof::None).await },
+            Message::LockApplied,
+        )
+    }
+
+    fn open_proof_dialog(&mut self, id: BlockId, action: ProofAction) -> Task<Message> {
+        let Some(block) = self.find_block(id) else {
+            return Task::none();
+        };
+        let dialog = ProofDialogState::new(block, action);
+        let load_challenge = dialog.challenge_loading;
+        self.proof_dialog = Some(dialog);
+        if load_challenge { self.request_challenge_task(id) } else { Task::none() }
+    }
+
+    fn request_challenge_task(&self, block_id: BlockId) -> Task<Message> {
+        let socket = self.socket_path.clone();
+        Task::perform(
+            async move { ipc_client::request_random_text_challenge(&socket, block_id).await },
+            move |result| Message::ProofChallengeLoaded { block_id, result },
+        )
+    }
+
+    fn handle_proof_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ProofRefreshChallenge => {
+                let Some(dialog) = &mut self.proof_dialog else {
+                    return Task::none();
+                };
+                dialog.challenge_loading = true;
+                dialog.error = None;
+                dialog.typed_input.clear();
+                let block_id = dialog.block_id;
+                return self.request_challenge_task(block_id);
+            }
+            Message::ProofChallengeLoaded { block_id, result } => {
+                if let Some(dialog) = &mut self.proof_dialog
+                    && dialog.block_id == block_id
+                {
+                    dialog.challenge_loading = false;
+                    match result {
+                        Ok((cid, text)) => {
+                            dialog.challenge = Some((cid, text));
+                            dialog.error = None;
+                        }
+                        Err(err) => {
+                            dialog.error = Some(err);
+                        }
+                    }
+                }
+            }
+            Message::ProofTypedChanged(typed) => {
+                if let Some(dialog) = &mut self.proof_dialog {
+                    dialog.typed_input = typed;
+                    dialog.error = None;
+                }
+            }
+            Message::ProofPasswordChanged(pw) => {
+                if let Some(dialog) = &mut self.proof_dialog {
+                    dialog.password_input = pw;
+                    dialog.error = None;
+                }
+            }
+            Message::ProofToggleShowPassword(show) => {
+                if let Some(dialog) = &mut self.proof_dialog {
+                    dialog.show_password = show;
+                }
+            }
+            Message::ProofCancelPressed => {
+                self.proof_dialog = None;
+            }
+            Message::ProofSubmitPressed => return self.submit_proof_dialog(),
+            Message::ProofActionCompleted(result) => match result {
+                Ok(msg) => {
+                    let was_editor_save = self
+                        .proof_dialog
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.action, ProofAction::SaveWeakeningEdit(_)));
+                    self.proof_dialog = None;
+                    if was_editor_save {
+                        self.editor = EditorState::new_blank();
+                        self.page = Page::Blocks;
+                    }
+                    self.banner = Some(Banner::success(msg));
+                    self.refreshing = true;
+                    return self.fetch_snapshot_task();
+                }
+                Err(err) => {
+                    if let Some(dialog) = &mut self.proof_dialog {
+                        dialog.submitting = false;
+                        dialog.error = Some(err);
+                    }
+                }
+            },
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn submit_proof_dialog(&mut self) -> Task<Message> {
+        let Some(dialog) = &self.proof_dialog else {
+            return Task::none();
+        };
+        if dialog.submitting {
+            return Task::none();
+        }
+        let proof = match dialog.build_proof() {
+            Ok(proof) => proof,
+            Err(err) => {
+                if let Some(d) = &mut self.proof_dialog {
+                    d.error = Some(err);
+                }
+                return Task::none();
+            }
+        };
+
+        let block_id = dialog.block_id;
+        let block_name = dialog.block_name.clone();
+        let action = dialog.action.clone();
+        let disable_settings = if matches!(action, ProofAction::Disable) {
+            let Some(mut settings) = self.find_block(block_id).map(|b| b.settings.clone()) else {
+                if let Some(d) = &mut self.proof_dialog {
+                    d.error = Some("block no longer exists in snapshot".to_owned());
+                }
+                return Task::none();
+            };
+            settings.enabled = false;
+            Some(settings)
+        } else {
+            None
+        };
+
+        if let Some(d) = &mut self.proof_dialog {
+            d.submitting = true;
+            d.error = None;
+        }
+        let socket = self.socket_path.clone();
+
+        Task::perform(
+            async move {
+                match action {
+                    ProofAction::Unlock => {
+                        let info = ipc_client::unlock_block(&socket, block_id, proof).await?;
+                        Ok(format!("Unlocked block `{}`.", info.settings.name))
+                    }
+                    ProofAction::Disable => {
+                        let settings = disable_settings.expect("present for Disable");
+                        let info = ipc_client::update_block(&socket, block_id, settings, proof)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!("Disabled block `{}`.", info.settings.name))
+                    }
+                    ProofAction::Delete => {
+                        let deleted_id = ipc_client::delete_block(&socket, block_id, proof).await?;
+                        Ok(format!("Deleted block `{block_name}` ({deleted_id})."))
+                    }
+                    ProofAction::SaveWeakeningEdit(settings) => {
+                        let info = ipc_client::update_block(&socket, block_id, settings, proof)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!("Saved changes to `{}`.", info.settings.name))
+                    }
+                }
+            },
+            Message::ProofActionCompleted,
+        )
+    }
+
+    fn handle_tester_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TesterTabChanged(tab) => {
+                self.tester.tab = tab;
+                self.tester.error = None;
+                self.tester.result = None;
+            }
+            Message::TesterDomainInputChanged(v) => self.tester.domain_input = v,
+            Message::TesterUrlInputChanged(v) => self.tester.url_input = v,
+            Message::TesterAppExeChanged(v) => self.tester.app_exe = v,
+            Message::TesterAppNameChanged(v) => self.tester.app_name = v,
+            Message::TesterAppSha256Changed(v) => self.tester.app_sha256 = v,
+            Message::TesterAppFlatpakChanged(v) => self.tester.app_flatpak_id = v,
+            Message::TesterAppSnapChanged(v) => self.tester.app_snap_name = v,
+            Message::TesterAppAppImageChanged(v) => self.tester.app_appimage = v,
+            Message::TesterAppDesktopChanged(v) => self.tester.app_desktop_id = v,
+            Message::TesterRunPressed => return self.submit_tester_check(),
+            Message::TesterCheckCompleted(result) => {
+                self.tester.running = false;
+                match result {
+                    Ok(check) => {
+                        self.tester.error = None;
+                        self.tester.result = Some(check);
+                    }
+                    Err(err) => {
+                        self.tester.error = Some(err);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn submit_tester_check(&mut self) -> Task<Message> {
+        if self.tester.running {
+            return Task::none();
+        }
+        let socket = self.socket_path.clone();
+        self.tester.error = None;
+
+        match self.tester.tab {
+            TesterTab::Domain => {
+                let host = self.tester.domain_input.trim().to_owned();
+                if host.is_empty() {
+                    self.tester.error = Some("enter a domain host to test".to_owned());
+                    return Task::none();
+                }
+                let block_names: Vec<(BlockId, String)> = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.blocks.iter().map(|b| (b.id, b.settings.name.clone())).collect())
+                    .unwrap_or_default();
+                self.tester.running = true;
+                Task::perform(
+                    async move {
+                        let resp = ipc_client::check_domain(&socket, host).await?;
+                        match resp {
+                            Response::DomainCheck { host, blocked, matched_blocks } => {
+                                let matched_block_names = matched_blocks
+                                    .iter()
+                                    .filter_map(|id| {
+                                        block_names.iter().find(|(bid, _)| bid == id).map(|(_, n)| n.clone())
+                                    })
+                                    .collect();
+                                Ok(CheckResult {
+                                    query_label: format!("Domain: {host}"),
+                                    blocked,
+                                    matched_blocks,
+                                    matched_block_names,
+                                })
+                            }
+                            other => Err(format!("unexpected response: {other:?}")),
+                        }
+                    },
+                    Message::TesterCheckCompleted,
+                )
+            }
+            TesterTab::Url => {
+                let url = self.tester.url_input.trim().to_owned();
+                if url.is_empty() {
+                    self.tester.error = Some("enter a URL to test".to_owned());
+                    return Task::none();
+                }
+                self.tester.running = true;
+                Task::perform(
+                    async move {
+                        let resp = ipc_client::check_url(&socket, url).await?;
+                        match resp {
+                            Response::UrlCheck { url, blocked, matched_blocks, matched_block_names } => {
+                                Ok(CheckResult {
+                                    query_label: format!("URL: {url}"),
+                                    blocked,
+                                    matched_blocks,
+                                    matched_block_names,
+                                })
+                            }
+                            other => Err(format!("unexpected response: {other:?}")),
+                        }
+                    },
+                    Message::TesterCheckCompleted,
+                )
+            }
+            TesterTab::App => {
+                let req = match self.build_check_app_request() {
+                    Ok(req) => req,
+                    Err(err) => {
+                        self.tester.error = Some(err);
+                        return Task::none();
+                    }
+                };
+                self.tester.running = true;
+                Task::perform(
+                    async move {
+                        let resp = ipc_client::check_app(&socket, req).await?;
+                        match resp {
+                            Response::AppCheck { blocked, matched_blocks, matched_block_names } => Ok(CheckResult {
+                                query_label: "Application check".to_owned(),
+                                blocked,
+                                matched_blocks,
+                                matched_block_names,
+                            }),
+                            other => Err(format!("unexpected response: {other:?}")),
+                        }
+                    },
+                    Message::TesterCheckCompleted,
+                )
+            }
+        }
+    }
+}
+
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: MAIN_WINDOW_SIZE,
+        min_size: Some(MAIN_WINDOW_MIN_SIZE),
+        exit_on_close_request: false,
+        ..window::Settings::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bastion_core::schedule::{TimeSlot, Weekday};
+    use bastion_ipc::{
+        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION, TamperGuardStatus,
+        WebEnforcerStatus,
+    };
+
+    use super::*;
+
+    fn test_app() -> BastionApp {
+        BastionApp {
+            socket_path: PathBuf::from("/tmp/bastion-gui-test.sock"),
+            main_window: Some(window::Id::unique()),
+            page: Page::Dashboard,
+            snapshot: None,
+            connection_error: None,
+            refreshing: false,
+            tray_handle: None,
+            last_tray_summary: None,
+            tray_available: true,
+            start_minimized: false,
+            expanded_blocks: BTreeSet::new(),
+            editor: EditorState::new_blank(),
+            lock_dialog: None,
+            proof_dialog: None,
+            tester: TesterState::default(),
+            banner: None,
+        }
+    }
+
+    fn sample_status(block_count: usize, active_block_count: usize, locked_block_count: usize) -> DaemonStatus {
+        DaemonStatus {
+            daemon_version: "0.1.0".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            boot_id: "boot-test".to_owned(),
+            now: Timestamp::UNIX_EPOCH,
+            block_count,
+            active_block_count,
+            locked_block_count,
+            web_enforcer: WebEnforcerStatus::default(),
+            browser_enforcer: BrowserEnforcerStatus::default(),
+            app_enforcer: AppEnforcerStatus::default(),
+            clock_guard: ClockGuardStatus::default(),
+            tamper_guard: TamperGuardStatus::default(),
+        }
+    }
+
+    fn sample_block(id: BlockId, name: &str, lock: LockInfo, active: bool, locked: bool) -> BlockInfo {
+        BlockInfo {
+            id,
+            settings: BlockSettings { mode: Mode::Blocklist, ..BlockSettings::new(name) },
+            lock,
+            active,
+            locked,
+        }
+    }
+
+    #[test]
+    fn open_new_editor_resets_state_and_navigates() {
+        let mut app = test_app();
+        app.editor.editing_id = Some(Uuid::from_u128(1));
+        app.editor.was_locked = true;
+        app.editor.name = "Stale".to_owned();
+        app.editor.validation_error = Some("old error".to_owned());
+
+        app.open_new_editor();
+
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.editor, EditorState::new_blank());
+        assert_eq!(app.editor.editing_id, None);
+        assert!(!app.editor.was_locked);
+        assert!(app.editor.schedule_is_always);
+    }
+
+    #[test]
+    fn open_edit_editor_populates_always_and_weekly_schedules() {
+        let mut app = test_app();
+        let web_rule = WebRule::from_str("reddit.com").unwrap();
+        let app_rule = AppRule::from_str("steam").unwrap();
+
+        let always_id = Uuid::from_u128(10);
+        let always_block = BlockInfo {
+            id: always_id,
+            settings: BlockSettings {
+                name: "Always Focus".to_owned(),
+                mode: Mode::Allowlist,
+                web_rules: vec![web_rule.clone()],
+                app_rules: vec![app_rule.clone()],
+                enabled: false,
+                schedule: Schedule::Always,
+                schedule_lock: false,
+            },
+            lock: LockInfo::None,
+            active: false,
+            locked: false,
+        };
+
+        app.open_edit_editor(&always_block);
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.editor.editing_id, Some(always_id));
+        assert!(!app.editor.was_locked);
+        assert_eq!(app.editor.name, "Always Focus");
+        assert!(!app.editor.enabled);
+        assert_eq!(app.editor.mode, Mode::Allowlist);
+        assert!(app.editor.schedule_is_always);
+        assert_eq!(app.editor.web_rules, vec![web_rule.clone()]);
+        assert_eq!(app.editor.app_rules, vec![app_rule.clone()]);
+        assert_eq!(app.editor.schedule_grid.extra_slots, []);
+
+        let weekly_id = Uuid::from_u128(11);
+        let hour_slot = TimeSlot::new(Weekday::Mon, 9 * 60, 11 * 60).unwrap();
+        let extra_slot = TimeSlot::new(Weekday::Tue, 10 * 60 + 30, 11 * 60 + 45).unwrap();
+        let weekly_block = BlockInfo {
+            id: weekly_id,
+            settings: BlockSettings {
+                name: "Work Hours".to_owned(),
+                mode: Mode::Blocklist,
+                web_rules: vec![web_rule.clone()],
+                app_rules: vec![app_rule.clone()],
+                enabled: true,
+                schedule: Schedule::Weekly(vec![hour_slot, extra_slot]),
+                schedule_lock: true,
+            },
+            lock: LockInfo::Password,
+            active: true,
+            locked: true,
+        };
+
+        app.open_edit_editor(&weekly_block);
+        assert_eq!(app.page, Page::Editor);
+        assert_eq!(app.editor.editing_id, Some(weekly_id));
+        assert!(app.editor.was_locked);
+        assert!(app.editor.schedule_lock);
+        assert!(!app.editor.schedule_is_always);
+        assert_eq!(app.editor.web_rules, vec![web_rule]);
+        assert_eq!(app.editor.app_rules, vec![app_rule]);
+        assert!(app.editor.schedule_grid.cells[0][9]);
+        assert!(app.editor.schedule_grid.cells[0][10]);
+        assert!(!app.editor.schedule_grid.cells[0][11]);
+        assert_eq!(app.editor.schedule_grid.extra_slots, vec![extra_slot]);
+    }
+
+    #[test]
+    fn add_and_remove_web_and_app_rules() {
+        let mut app = test_app();
+
+        // Empty web rule sets error without clearing whitespace input.
+        app.editor.web_rule_input = "   ".to_owned();
+        assert!(app.add_web_rule().is_err());
+        assert!(app.editor.web_rule_error.is_some());
+        assert_eq!(app.editor.web_rule_input, "   ");
+        assert_eq!(app.editor.web_rules, []);
+
+        // Invalid syntax preserves input and sets error.
+        app.editor.web_rule_input = "foo.*.com".to_owned();
+        assert!(app.add_web_rule().is_err());
+        assert!(app.editor.web_rule_error.is_some());
+        assert_eq!(app.editor.web_rule_input, "foo.*.com");
+        assert_eq!(app.editor.web_rules, []);
+
+        // Valid web rules append, normalize/dedup, and clear input/error.
+        app.editor.web_rule_input = " reddit.com ".to_owned();
+        assert!(app.add_web_rule().is_ok());
+        assert_eq!(app.editor.web_rule_error, None);
+        assert_eq!(app.editor.web_rule_input, "");
+        assert_eq!(app.editor.web_rules, vec![WebRule::from_str("reddit.com").unwrap()]);
+
+        app.editor.web_rule_input = "REDDIT.COM".to_owned();
+        assert!(app.add_web_rule().is_ok());
+        assert_eq!(app.editor.web_rules.len(), 1);
+
+        // Removing web rules via update handles valid and out-of-bounds indices.
+        let _ = app.update(Message::EditorRemoveWebRule(5));
+        assert_eq!(app.editor.web_rules.len(), 1);
+        let _ = app.update(Message::EditorRemoveWebRule(0));
+        assert_eq!(app.editor.web_rules, []);
+
+        // Empty app rule sets error without clearing input.
+        app.editor.app_rule_input = "  ".to_owned();
+        assert!(app.add_app_rule().is_err());
+        assert!(app.editor.app_rule_error.is_some());
+        assert_eq!(app.editor.app_rule_input, "  ");
+
+        // Invalid app rule syntax preserves input and sets error.
+        app.editor.app_rule_input = "flatpak:bad".to_owned();
+        assert!(app.add_app_rule().is_err());
+        assert!(app.editor.app_rule_error.is_some());
+        assert_eq!(app.editor.app_rule_input, "flatpak:bad");
+        assert_eq!(app.editor.app_rules, []);
+
+        // Valid app rule appends and clears input/error.
+        app.editor.app_rule_input = " /usr/bin/steam ".to_owned();
+        assert!(app.add_app_rule().is_ok());
+        assert_eq!(app.editor.app_rule_error, None);
+        assert_eq!(app.editor.app_rule_input, "");
+        assert_eq!(app.editor.app_rules, vec![AppRule::from_str("/usr/bin/steam").unwrap()]);
+
+        let _ = app.update(Message::EditorRemoveAppRule(3));
+        assert_eq!(app.editor.app_rules.len(), 1);
+        let _ = app.update(Message::EditorRemoveAppRule(0));
+        assert_eq!(app.editor.app_rules, []);
+    }
+
+    #[test]
+    fn editor_build_settings_validates_and_normalizes() {
+        let mut editor = EditorState::new_blank();
+        editor.name = "   ".to_owned();
+        let err = editor.build_settings().unwrap_err();
+        assert!(err.contains("name"), "unexpected error: {err}");
+
+        editor.name = "  Deep Work  ".to_owned();
+        editor.mode = Mode::Blocklist;
+        editor.enabled = true;
+        let rule = WebRule::from_str("news.ycombinator.com").unwrap();
+        editor.web_rules = vec![rule.clone(), rule.clone()];
+        editor.schedule_is_always = false;
+        editor.schedule_grid = ScheduleGrid::default();
+        editor.schedule_grid.toggle_cell(0, 9);
+
+        let settings = editor.build_settings().expect("valid settings");
+        assert_eq!(settings.name, "Deep Work");
+        assert_eq!(settings.web_rules, vec![rule]);
+        assert_eq!(settings.schedule, Schedule::Weekly(vec![TimeSlot::new(Weekday::Mon, 9 * 60, 10 * 60).unwrap()]));
+    }
+
+    #[test]
+    fn lock_dialog_build_lock_spec_covers_all_kinds_valid_and_invalid() {
+        let id = Uuid::from_u128(5);
+        let mut dialog = LockDialogState::new(id, "Focus");
+
+        // Timer: valid & invalid
+        dialog.kind = LockKind::Timer;
+        dialog.duration_input = "1h30m".to_owned();
+        assert_eq!(dialog.build_lock_spec().unwrap(), LockSpec::Timer { duration_secs: 5400 });
+
+        dialog.duration_input = "0s".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+        dialog.duration_input = "not-a-duration".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+
+        // Until: valid & invalid
+        dialog.kind = LockKind::Until;
+        dialog.until_input = "   ".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+        dialog.until_input = "not-a-timestamp".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+        dialog.until_input = "2027-01-01T00:00:00Z".to_owned();
+        assert_eq!(
+            dialog.build_lock_spec().unwrap(),
+            LockSpec::Until { end: Timestamp::from_str("2027-01-01T00:00:00Z").unwrap() }
+        );
+
+        // RandomText: valid & out-of-range / non-numeric
+        dialog.kind = LockKind::RandomText;
+        dialog.random_len_input = "64".to_owned();
+        assert_eq!(dialog.build_lock_spec().unwrap(), LockSpec::RandomText { length: 64 });
+        dialog.random_len_input = (MIN_RANDOM_TEXT_LEN - 1).to_string();
+        assert!(dialog.build_lock_spec().is_err());
+        dialog.random_len_input = (MAX_RANDOM_TEXT_LEN + 1).to_string();
+        assert!(dialog.build_lock_spec().is_err());
+        dialog.random_len_input = "abc".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+
+        // Restart: always valid
+        dialog.kind = LockKind::Restart;
+        assert_eq!(dialog.build_lock_spec().unwrap(), LockSpec::Restart);
+
+        // Password: empty, mismatched, valid
+        dialog.kind = LockKind::Password;
+        dialog.password_input = String::new();
+        dialog.password_confirm = String::new();
+        assert!(dialog.build_lock_spec().is_err());
+
+        dialog.password_input = "secret".to_owned();
+        dialog.password_confirm = "different".to_owned();
+        assert!(dialog.build_lock_spec().is_err());
+
+        dialog.password_confirm = "secret".to_owned();
+        assert_eq!(dialog.build_lock_spec().unwrap(), LockSpec::Password { password: "secret".to_owned() });
+    }
+
+    #[test]
+    fn proof_dialog_build_proof_covers_all_lock_variants() {
+        let id = Uuid::from_u128(9);
+
+        // Password
+        let pw_block = sample_block(id, "PW", LockInfo::Password, true, true);
+        let mut pw_dialog = ProofDialogState::new(&pw_block, ProofAction::Unlock);
+        assert!(pw_dialog.build_proof().is_err());
+        pw_dialog.password_input = "hunter2".to_owned();
+        assert_eq!(pw_dialog.build_proof().unwrap(), ClientProof::Password { password: "hunter2".to_owned() });
+
+        // RandomText: missing challenge, empty/mismatched typed text, valid typed text
+        let rt_block = sample_block(id, "RT", LockInfo::RandomText { length: 16 }, true, true);
+        let mut rt_dialog = ProofDialogState::new(&rt_block, ProofAction::Delete);
+        assert!(rt_dialog.challenge_loading);
+        assert!(rt_dialog.build_proof().is_err());
+
+        let cid = Uuid::from_u128(99);
+        rt_dialog.challenge = Some((cid, "AbCd1234".to_owned()));
+        rt_dialog.typed_input = String::new();
+        assert!(rt_dialog.build_proof().is_err());
+
+        rt_dialog.typed_input = "AbCd1234".to_owned();
+        assert_eq!(
+            rt_dialog.build_proof().unwrap(),
+            ClientProof::RandomText { challenge_id: cid, typed: "AbCd1234".to_owned() }
+        );
+
+        // Until, Restart, None -> ClientProof::None
+        let until_block = sample_block(id, "Until", LockInfo::Until { end: Timestamp::UNIX_EPOCH }, true, true);
+        assert_eq!(ProofDialogState::new(&until_block, ProofAction::Unlock).build_proof().unwrap(), ClientProof::None);
+
+        let restart_block = sample_block(id, "Restart", LockInfo::Restart { boot_id: "boot-1".to_owned() }, true, true);
+        assert_eq!(
+            ProofDialogState::new(&restart_block, ProofAction::Disable).build_proof().unwrap(),
+            ClientProof::None
+        );
+
+        let none_block = sample_block(id, "None", LockInfo::None, false, false);
+        assert_eq!(ProofDialogState::new(&none_block, ProofAction::Delete).build_proof().unwrap(), ClientProof::None);
+    }
+
+    #[test]
+    fn tester_build_check_app_request_rejects_blank_and_trims_fields() {
+        let mut tester = TesterState { app_exe: "   ".to_owned(), app_name: "\t".to_owned(), ..TesterState::default() };
+        assert!(tester.build_check_app_request().is_err());
+
+        tester.app_exe = " /usr/bin/steam ".to_owned();
+        tester.app_name = " steam ".to_owned();
+        tester.app_sha256 = "  ".to_owned();
+        tester.app_flatpak_id = " com.valvesoftware.Steam ".to_owned();
+        tester.app_snap_name = String::new();
+        tester.app_appimage = " Steam.AppImage ".to_owned();
+        tester.app_desktop_id = " steam.desktop ".to_owned();
+
+        assert_eq!(
+            tester.build_check_app_request().unwrap(),
+            Request::CheckApp {
+                exe: Some("/usr/bin/steam".to_owned()),
+                name: Some("steam".to_owned()),
+                sha256: None,
+                flatpak_id: Some("com.valvesoftware.Steam".to_owned()),
+                snap_name: None,
+                appimage: Some("Steam.AppImage".to_owned()),
+                desktop_id: Some("steam.desktop".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn apply_snapshot_updates_state_clears_error_and_derives_tray_summary() {
+        let mut app = test_app();
+        let stale_id = Uuid::from_u128(100);
+        let kept_id = Uuid::from_u128(101);
+        app.expanded_blocks.insert(stale_id);
+        app.expanded_blocks.insert(kept_id);
+        app.connection_error = Some("connection refused".to_owned());
+        app.refreshing = true;
+
+        assert_eq!(
+            app.tray_summary(),
+            TraySummary { connected: false, active_blocks: 0, locked_blocks: 0, total_blocks: 0, window_visible: true }
+        );
+
+        let block = sample_block(kept_id, "Social", LockInfo::Password, true, true);
+        let snapshot = DaemonSnapshot { status: sample_status(3, 2, 1), blocks: vec![block.clone()] };
+        app.apply_snapshot(Ok(snapshot.clone()));
+
+        assert!(!app.refreshing);
+        assert_eq!(app.connection_error, None);
+        assert_eq!(app.snapshot, Some(snapshot));
+        assert!(app.expanded_blocks.contains(&kept_id));
+        assert!(!app.expanded_blocks.contains(&stale_id));
+        assert_eq!(
+            app.tray_summary(),
+            TraySummary { connected: true, active_blocks: 2, locked_blocks: 1, total_blocks: 3, window_visible: true }
+        );
+
+        app.apply_snapshot(Err("socket gone".to_owned()));
+        assert_eq!(app.snapshot, None);
+        assert_eq!(app.connection_error.as_deref(), Some("socket gone"));
+        assert!(!app.tray_summary().connected);
+    }
+
+    #[test]
+    fn weakening_edit_on_password_or_random_text_block_opens_proof_dialog() {
+        for (id_num, lock) in [(201_u128, LockInfo::Password), (202_u128, LockInfo::RandomText { length: 32 })] {
+            let mut app = test_app();
+            let id = Uuid::from_u128(id_num);
+            let block = sample_block(id, "Locked", lock.clone(), true, true);
+            app.snapshot = Some(DaemonSnapshot { status: sample_status(1, 1, 1), blocks: vec![block] });
+            let new_settings = BlockSettings { enabled: false, ..BlockSettings::new("Locked") };
+
+            let _ = app.handle_block_updated(
+                id,
+                new_settings.clone(),
+                Err(UpdateBlockError::ProofRequired("unlock proof required".to_owned())),
+            );
+
+            let dialog = app.proof_dialog.as_ref().expect("proof dialog opened");
+            assert_eq!(dialog.block_id, id);
+            assert_eq!(dialog.lock, lock);
+            assert_eq!(dialog.action, ProofAction::SaveWeakeningEdit(new_settings));
+            assert_eq!(app.editor.validation_error, None);
+        }
+
+        // Non-proof errors (ScheduleLock, connection failure, NotFound, Validation) stay on the editor
+        // even when the block has a Password lock.
+        for err_msg in [
+            "disabling the block is not allowed: the block is schedule-locked and its schedule is active",
+            "failed to connect to bastiond at `/tmp/test.sock`: connection refused",
+            "block `00000000-0000-0000-0000-0000000000cb` not found",
+            "validation error: block name must not be empty",
+        ] {
+            let mut app = test_app();
+            let id = Uuid::from_u128(203);
+            let block = sample_block(id, "SchedLocked", LockInfo::Password, true, true);
+            app.snapshot = Some(DaemonSnapshot { status: sample_status(1, 1, 1), blocks: vec![block] });
+            let settings = BlockSettings::new("SchedLocked");
+
+            let _ = app.handle_block_updated(id, settings, Err(UpdateBlockError::Other(err_msg.to_owned())));
+            assert!(app.proof_dialog.is_none(), "must not open proof dialog for Other error: {err_msg}");
+            assert_eq!(app.editor.validation_error.as_deref(), Some(err_msg));
+        }
+
+        // ProofRequired when snapshot block has non-interactive lock does not open a bogus modal.
+        let mut app = test_app();
+        let id = Uuid::from_u128(204);
+        let block = sample_block(id, "UnlockedInSnapshot", LockInfo::None, true, false);
+        app.snapshot = Some(DaemonSnapshot { status: sample_status(1, 1, 0), blocks: vec![block] });
+        let settings = BlockSettings::new("UnlockedInSnapshot");
+        let _ = app.handle_block_updated(
+            id,
+            settings,
+            Err(UpdateBlockError::ProofRequired("password required".to_owned())),
+        );
+        assert!(app.proof_dialog.is_none());
+        assert_eq!(app.editor.validation_error.as_deref(), Some("password required"));
+    }
+
+    #[test]
+    fn in_flight_submission_guards_prevent_double_submit() {
+        let mut app = test_app();
+        let id = Uuid::from_u128(301);
+        let block = sample_block(id, "Guarded", LockInfo::Password, true, true);
+        app.snapshot = Some(DaemonSnapshot { status: sample_status(1, 1, 1), blocks: vec![block.clone()] });
+
+        // 1. submit_editor_save while editor.saving == true
+        app.editor.name = String::new(); // invalid, would set validation_error if not guarded
+        app.editor.saving = true;
+        app.editor.validation_error = Some("sentinel-editor".to_owned());
+        let _ = app.submit_editor_save();
+        assert!(app.editor.saving);
+        assert_eq!(app.editor.validation_error.as_deref(), Some("sentinel-editor"));
+
+        // 2. submit_lock_dialog while dialog.submitting == true
+        let mut lock_dialog = LockDialogState::new(id, "Guarded");
+        lock_dialog.kind = LockKind::Password; // invalid empty password, would overwrite error if not guarded
+        lock_dialog.submitting = true;
+        lock_dialog.error = Some("sentinel-lock".to_owned());
+        app.lock_dialog = Some(lock_dialog);
+        let _ = app.submit_lock_dialog();
+        let ld = app.lock_dialog.as_ref().unwrap();
+        assert!(ld.submitting);
+        assert_eq!(ld.error.as_deref(), Some("sentinel-lock"));
+
+        // 3. submit_proof_dialog while dialog.submitting == true
+        let mut proof_dialog = ProofDialogState::new(&block, ProofAction::Unlock);
+        proof_dialog.submitting = true;
+        proof_dialog.error = Some("sentinel-proof".to_owned());
+        app.proof_dialog = Some(proof_dialog);
+        let _ = app.submit_proof_dialog();
+        let pd = app.proof_dialog.as_ref().unwrap();
+        assert!(pd.submitting);
+        assert_eq!(pd.error.as_deref(), Some("sentinel-proof"));
+
+        // 4. submit_tester_check while tester.running == true
+        app.tester.tab = TesterTab::Domain;
+        app.tester.domain_input = String::new(); // invalid empty host, would set error if not guarded
+        app.tester.running = true;
+        app.tester.error = Some("sentinel-tester".to_owned());
+        let _ = app.submit_tester_check();
+        assert!(app.tester.running);
+        assert_eq!(app.tester.error.as_deref(), Some("sentinel-tester"));
+
+        // 5. TrayEvent::Refresh while refreshing == true
+        app.refreshing = true;
+        let _ = app.update(Message::Tray(TrayEvent::Refresh));
+        assert!(app.refreshing);
+    }
+
+    #[test]
+    fn tray_summary_cache_tracks_handle_availability() {
+        let mut app = test_app();
+        assert_eq!(app.last_tray_summary, None);
+
+        // Without a tray handle, sync_tray_task does not record a cached summary.
+        let _ = app.sync_tray_task();
+        assert_eq!(app.last_tray_summary, None);
+
+        // TrayEvent::Unavailable clears cached summary.
+        app.last_tray_summary = Some(app.tray_summary());
+        let _ = app.update(Message::Tray(TrayEvent::Unavailable("no dbus".to_owned())));
+        assert_eq!(app.last_tray_summary, None);
+    }
+
+    #[test]
+    fn window_close_and_tray_unavailability_transitions() {
+        // Tray unavailable while window is already open just marks tray_available = false.
+        let mut app = test_app();
+        let win_id = app.main_window.unwrap();
+        let _ = app.update(Message::Tray(TrayEvent::Unavailable("no StatusNotifierWatcher".to_owned())));
+        assert!(!app.tray_available);
+        assert!(app.tray_handle.is_none());
+        assert_eq!(app.main_window, Some(win_id));
+        assert!(app.banner.is_none());
+
+        // WindowClosed clears main_window when matching id closes.
+        let other_id = window::Id::unique();
+        let _ = app.update(Message::WindowClosed(other_id));
+        assert_eq!(app.main_window, Some(win_id));
+        let _ = app.update(Message::WindowClosed(win_id));
+        assert_eq!(app.main_window, None);
+        assert!(!app.tray_summary().window_visible);
+
+        // Tray unavailable when start_minimized and main_window is None opens fallback window + error banner.
+        let mut minimized_app = test_app();
+        minimized_app.main_window = None;
+        minimized_app.start_minimized = true;
+        let _ = minimized_app.update(Message::Tray(TrayEvent::Unavailable("dbus offline".to_owned())));
+        assert!(!minimized_app.tray_available);
+        assert!(minimized_app.main_window.is_some());
+        let banner = minimized_app.banner.as_ref().expect("fallback banner");
+        assert_eq!(banner.kind, BannerKind::Error);
+        assert!(banner.message.contains("dbus offline"));
+    }
+}

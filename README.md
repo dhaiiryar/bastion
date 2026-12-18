@@ -9,6 +9,7 @@ The licence is not yet finalised.
 - `crates/ipc`: Versioned newline-delimited JSON protocol and async Unix-socket helpers.
 - `crates/daemon`: `bastiond`, the state-owning daemon with SQLite persistence and `SO_PEERCRED` peer logging.
 - `crates/cli`: `bastionctl`, the command-line client for `bastiond`.
+- `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
 - `packaging/systemd/bastiond.service`: Systemd unit template with `Restart=always` and `RefuseManualStop=yes`.
 
 ## Build and test
@@ -42,3 +43,11 @@ cargo run --bin bastionctl -- lock timer social 1h
 cargo run --bin bastionctl -- block disable social   # rejected while locked
 cargo run --bin bastionctl -- status --json
 ```
+
+Or launch the desktop GUI and system tray client against the same socket:
+
+```bash
+cargo run --bin bastion-gui -- --socket /tmp/bastiond-dev.sock
+```
+
+Pass `--start-minimized` to start in the system tray without opening the main window until toggled from the tray menu.
