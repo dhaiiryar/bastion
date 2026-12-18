@@ -1,5 +1,6 @@
 //! `bastiond`: the privileged daemon that owns all bastion state and policy decisions.
 
+mod clock;
 mod heartbeat;
 mod server;
 mod state;
@@ -7,32 +8,34 @@ mod store;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use bastion_core::PolicySnapshot;
 use bastion_platform::{
-    AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, NoopAppBlocker, NoopBrowserPolicyEnforcer,
-    NoopBrowserProcessController, NoopWebBlocker, WebBlocker,
+    AppBlocker, BrowserPolicyEnforcer, BrowserProcessController, ClockGuard, NoopAppBlocker, NoopBrowserPolicyEnforcer,
+    NoopBrowserProcessController, NoopClockGuard, NoopTamperGuard, NoopWebBlocker, TamperGuard, WebBlocker,
 };
 use bastion_platform_linux::{
-    BYPASS_FWMARK, BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID, DEFAULT_FIREFOX_EXTENSION_ID,
-    DEFAULT_HOSTS_PATH, DEFAULT_NMH_BINARY_PATH, DEFAULT_NMH_HOST_NAME, DnsConfig, DnsNftablesWebBlocker,
-    FanotifyAppBlocker, HostsWebBlocker, LinuxBrowserPolicyEnforcer, ProcConnectorAppBlocker, ProcfsBrowserController,
-    discover_upstreams,
+    BYPASS_FWMARK, BoottimeClockGuard, BrowserPolicyConfig, DEFAULT_CHROMIUM_EXTENSION_ID,
+    DEFAULT_FIREFOX_EXTENSION_ID, DEFAULT_HOSTS_PATH, DEFAULT_NMH_BINARY_PATH, DEFAULT_NMH_HOST_NAME, DnsConfig,
+    DnsNftablesWebBlocker, FanotifyAppBlocker, HostsWebBlocker, LinuxBrowserPolicyEnforcer, LinuxClockGuard,
+    LinuxTamperGuard, ProcConnectorAppBlocker, ProcfsBrowserController, discover_upstreams,
 };
 use clap::{Parser, ValueEnum};
 use jiff::ZonedDateTime;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::clock::ClockTracker;
 use crate::heartbeat::HeartbeatConfig;
 use crate::server::Enforcers;
-use crate::state::{DaemonState, read_boot_id};
+use crate::state::{DaemonState, count_locked_blocks, read_boot_id};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -55,6 +58,20 @@ enum AppEnforcerMode {
     Auto,
     Fanotify,
     ProcConnector,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ClockGuardMode {
+    Auto,
+    Linux,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum TamperGuardMode {
+    Auto,
+    Enforce,
     None,
 }
 
@@ -136,6 +153,22 @@ struct Args {
     /// Application-blocking enforcement backend.
     #[arg(long, value_enum, default_value_t = AppEnforcerMode::Auto, env = "BASTIOND_APP_ENFORCER")]
     app_enforcer: AppEnforcerMode,
+
+    /// Clock tamper guard backend.
+    #[arg(long, value_enum, default_value_t = ClockGuardMode::Auto, env = "BASTIOND_CLOCK_GUARD")]
+    clock_guard: ClockGuardMode,
+
+    /// File tamper guard backend.
+    #[arg(long, value_enum, default_value_t = TamperGuardMode::Auto, env = "BASTIOND_TAMPER_GUARD")]
+    tamper_guard: TamperGuardMode,
+
+    /// Interval in seconds between periodic enforcer tamper/drift checks.
+    #[arg(long, default_value_t = 10, env = "BASTIOND_NFT_CHECK_SECS", hide = true)]
+    nft_check_secs: u64,
+
+    /// Check whether any blocks are currently locked (exits 1 if locked, 0 otherwise).
+    #[arg(long)]
+    check_locks: bool,
 }
 
 fn default_socket_path() -> PathBuf {
@@ -170,56 +203,41 @@ fn default_db_path() -> PathBuf {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    let args = Args::parse();
+    let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
+    let db_path = args.db.clone().unwrap_or_else(default_db_path);
+
+    if args.check_locks {
+        return check_locks(&socket_path, &db_path, args.boot_id.as_deref(), args.clock_guard).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
 
-    let args = Args::parse();
-    let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
-    let db_path = args.db.clone().unwrap_or_else(default_db_path);
-    let boot_id = match args.boot_id.clone() {
-        Some(id) => id,
-        None => read_boot_id()?,
-    };
+    run_daemon(&args, &socket_path, &db_path).await
+}
 
-    let heartbeat_config = HeartbeatConfig {
-        timeout: Duration::from_secs(args.heartbeat_timeout_secs),
-        grace: Duration::from_secs(args.heartbeat_grace_secs),
-        recommended_interval_secs: (args.heartbeat_timeout_secs / 3).clamp(1, 30),
-        sigkill_delay: Duration::from_secs(2),
-    };
-    let heartbeat_enforcement_enabled = is_heartbeat_enforcement_enabled(&args);
-
-    let store = Store::open(&db_path)?;
-    let state = DaemonState::load_with_config(store, boot_id.clone(), heartbeat_config, heartbeat_enforcement_enabled)?;
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        boot_id = %boot_id,
-        db = %db_path.display(),
-        blocks = state.block_count(),
-        "loaded daemon state"
-    );
+async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<ExitCode> {
+    let clock_jump_notify = Arc::new(Notify::new());
+    let (state, clock_tracker) = load_daemon_state(args, db_path, Arc::clone(&clock_jump_notify))?;
 
     let initial_snapshot = state.policy_snapshot();
-    let web_enforcer = init_enforcer(&args, &initial_snapshot).await?;
-    let (browser_policy, browser_controller) =
-        match init_browser_enforcers(&args, initial_snapshot.has_active_web_blocks()).await {
+    let tamper_notify = Arc::new(Notify::new());
+    let (enforcers, browser_controller) =
+        match init_all_enforcers(args, &initial_snapshot, Arc::clone(&tamper_notify)).await {
             Ok(pair) => pair,
             Err(err) => {
-                shutdown_enforcer(web_enforcer).await;
+                let _ = clock_tracker.shutdown();
                 return Err(err);
             }
         };
-    let app_enforcer = match init_app_enforcer(&args, &initial_snapshot).await {
-        Ok(enforcer) => enforcer,
-        Err(err) => {
-            shutdown_enforcer(web_enforcer).await;
-            let _ = tokio::task::spawn_blocking(move || browser_policy.shutdown()).await;
-            return Err(err);
-        }
-    };
-    let enforcers = Enforcers { web: web_enforcer, browser_policy, app: app_enforcer };
+    let initial_managed_paths =
+        server::collect_managed_paths(enforcers.web.as_ref(), enforcers.browser_policy.as_ref());
+    if let Err(err) = enforcers.tamper.update_targets(&initial_managed_paths, state.has_locked_blocks()) {
+        warn!(error = %err, "failed to set initial tamper guard targets");
+    }
 
     let tracker = state.heartbeat_tracker();
     let state = Arc::new(Mutex::new(state));
@@ -247,20 +265,246 @@ async fn main() -> Result<()> {
         shutdown_rx.clone(),
         Duration::from_secs(args.heartbeat_check_secs.max(1)),
     );
+    let tamper_handle = spawn_tamper_loop(
+        Arc::clone(&state),
+        enforcers.clone(),
+        Arc::clone(&apply_lock),
+        tamper_notify,
+        clock_jump_notify,
+        shutdown_rx.clone(),
+        Duration::from_secs(args.nft_check_secs.max(1)),
+    );
 
     let serve_result =
-        server::serve(&socket_path, Arc::clone(&state), enforcers.clone(), Arc::clone(&apply_lock), shutdown_rx).await;
+        server::serve(socket_path, Arc::clone(&state), enforcers.clone(), Arc::clone(&apply_lock), shutdown_rx).await;
 
     let _ = shutdown_tx.send(true);
-    if let Err(err) = ticker_handle.await {
-        warn!(error = %err, "schedule-ticker task panicked");
+    for (name, handle) in
+        [("schedule-ticker", ticker_handle), ("heartbeat-enforcer", heartbeat_handle), ("tamper-repair", tamper_handle)]
+    {
+        if let Err(err) = handle.await {
+            warn!(error = %err, task = name, "background task panicked");
+        }
     }
-    if let Err(err) = heartbeat_handle.await {
-        warn!(error = %err, "heartbeat-enforcer task panicked");
-    }
-    shutdown_all_enforcers(&enforcers, &apply_lock).await;
 
-    serve_result
+    let has_locked_blocks = {
+        let guard = state.lock().expect("daemon state mutex poisoned");
+        if let Err(err) = guard.persist_clock_anchor() {
+            warn!(error = %err, "failed to persist clock anchor on shutdown");
+        }
+        guard.has_locked_blocks()
+    };
+    shutdown_all_enforcers(&enforcers, &apply_lock, has_locked_blocks).await;
+    if let Err(err) = clock_tracker.shutdown() {
+        warn!(error = %err, "clock guard shutdown failed");
+    }
+
+    serve_result.map(|()| ExitCode::SUCCESS)
+}
+
+fn load_daemon_state(
+    args: &Args,
+    db_path: &Path,
+    clock_jump_notify: Arc<Notify>,
+) -> Result<(DaemonState, Arc<ClockTracker>)> {
+    let boot_id = match args.boot_id.clone() {
+        Some(id) => id,
+        None => read_boot_id()?,
+    };
+    let heartbeat_config = HeartbeatConfig {
+        timeout: Duration::from_secs(args.heartbeat_timeout_secs),
+        grace: Duration::from_secs(args.heartbeat_grace_secs),
+        recommended_interval_secs: (args.heartbeat_timeout_secs / 3).clamp(1, 30),
+        sigkill_delay: Duration::from_secs(2),
+    };
+    let store = Store::open(db_path)?;
+    let persisted_anchor = store.load_clock_anchor()?;
+    let clock_guard = init_clock_guard(args, clock_jump_notify)?;
+    let clock_tracker = Arc::new(ClockTracker::new(clock_guard, boot_id.clone(), persisted_anchor));
+
+    let state = match DaemonState::load_with_config(
+        store,
+        boot_id.clone(),
+        Arc::clone(&clock_tracker),
+        heartbeat_config,
+        is_heartbeat_enforcement_enabled(args),
+    ) {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = clock_tracker.shutdown();
+            return Err(err);
+        }
+    };
+    if let Err(err) = state.persist_clock_anchor() {
+        warn!(error = %err, "failed to persist initial clock anchor");
+    }
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        boot_id = %boot_id,
+        db = %db_path.display(),
+        blocks = state.block_count(),
+        "loaded daemon state"
+    );
+    Ok((state, clock_tracker))
+}
+
+async fn init_all_enforcers(
+    args: &Args,
+    initial_snapshot: &PolicySnapshot,
+    tamper_notify: Arc<Notify>,
+) -> Result<(Enforcers, Arc<dyn BrowserProcessController>)> {
+    let web_enforcer = init_enforcer(args, initial_snapshot).await?;
+    let (browser_policy, browser_controller) =
+        match init_browser_enforcers(args, initial_snapshot.has_active_web_blocks()).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                shutdown_enforcer(web_enforcer).await;
+                return Err(err);
+            }
+        };
+    let app_enforcer = match init_app_enforcer(args, initial_snapshot).await {
+        Ok(enforcer) => enforcer,
+        Err(err) => {
+            shutdown_enforcer(web_enforcer).await;
+            let _ = tokio::task::spawn_blocking(move || browser_policy.shutdown()).await;
+            return Err(err);
+        }
+    };
+    let tamper_guard = match init_tamper_guard(args, tamper_notify) {
+        Ok(guard) => guard,
+        Err(err) => {
+            shutdown_enforcer(web_enforcer).await;
+            let _ = tokio::task::spawn_blocking(move || browser_policy.shutdown()).await;
+            shutdown_app_enforcer(app_enforcer).await;
+            return Err(err);
+        }
+    };
+    Ok((Enforcers { web: web_enforcer, browser_policy, app: app_enforcer, tamper: tamper_guard }, browser_controller))
+}
+
+async fn check_locks(
+    socket_path: &Path,
+    db_path: &Path,
+    boot_id_override: Option<&str>,
+    clock_mode: ClockGuardMode,
+) -> Result<ExitCode> {
+    if let Ok(mut client) = bastion_ipc::Client::connect(socket_path).await
+        && let Ok(bastion_ipc::Response::Status(status)) = client.call(&bastion_ipc::Request::Status).await
+    {
+        return Ok(if status.locked_block_count > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS });
+    }
+
+    let Some(store) = Store::open_read_only(db_path)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let boot_id = match boot_id_override {
+        Some(id) => id.to_owned(),
+        None => read_boot_id()?,
+    };
+    let blocks = store.load_all()?;
+    let persisted = store.load_clock_anchor()?;
+    let clock_guard: Arc<dyn ClockGuard> = if clock_mode == ClockGuardMode::None {
+        Arc::new(NoopClockGuard::new())
+    } else {
+        Arc::new(BoottimeClockGuard::new())
+    };
+    let clock = ClockTracker::new(clock_guard, boot_id.clone(), persisted);
+    let ctx = bastion_core::Context { now: clock.effective_now(), local: clock.effective_local(), boot_id: &boot_id };
+    let locked_count = count_locked_blocks(&blocks, &ctx);
+    Ok(if locked_count > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn init_clock_guard(args: &Args, clock_jump_notify: Arc<Notify>) -> Result<Arc<dyn ClockGuard>> {
+    let cb: bastion_platform_linux::clock_guard::JumpCallback = Arc::new(move || {
+        clock_jump_notify.notify_one();
+    });
+    match args.clock_guard {
+        ClockGuardMode::None => Ok(Arc::new(NoopClockGuard::with_detail("disabled via --clock-guard none"))),
+        ClockGuardMode::Linux => {
+            let guard = LinuxClockGuard::start(Some(cb)).context("failed to start Linux clock guard")?;
+            Ok(Arc::new(guard))
+        }
+        ClockGuardMode::Auto => match LinuxClockGuard::start(Some(cb)) {
+            Ok(guard) => Ok(Arc::new(guard)),
+            Err(err) => {
+                warn!(error = %err, "Linux clock guard unavailable; falling back to noop");
+                Ok(Arc::new(NoopClockGuard::with_detail(format!("clock guard unavailable: {err}"))))
+            }
+        },
+    }
+}
+
+fn init_tamper_guard(args: &Args, tamper_notify: Arc<Notify>) -> Result<Arc<dyn TamperGuard>> {
+    let cb: bastion_platform_linux::tamper::TamperCallback = Arc::new(move || {
+        tamper_notify.notify_one();
+    });
+    match args.tamper_guard {
+        TamperGuardMode::None => Ok(Arc::new(NoopTamperGuard::with_detail("disabled via --tamper-guard none"))),
+        TamperGuardMode::Enforce => {
+            let guard = LinuxTamperGuard::start(Some(cb)).context("failed to start Linux tamper guard")?;
+            Ok(Arc::new(guard))
+        }
+        TamperGuardMode::Auto => {
+            let should_enable = rustix::process::geteuid().is_root()
+                || args.hosts_file != Path::new(DEFAULT_HOSTS_PATH)
+                || args.browser_policy_root.is_some();
+            if !should_enable {
+                return Ok(Arc::new(NoopTamperGuard::with_detail(
+                    "running unprivileged without managed file overrides; tamper guard disabled",
+                )));
+            }
+            match LinuxTamperGuard::start(Some(cb)) {
+                Ok(guard) => Ok(Arc::new(guard)),
+                Err(err) => {
+                    warn!(error = %err, "Linux tamper guard unavailable; falling back to noop");
+                    Ok(Arc::new(NoopTamperGuard::with_detail(format!("tamper guard unavailable: {err}"))))
+                }
+            }
+        }
+    }
+}
+
+fn spawn_tamper_loop(
+    state: Arc<Mutex<DaemonState>>,
+    enforcers: Enforcers,
+    apply_lock: Arc<AsyncMutex<()>>,
+    tamper_notify: Arc<Notify>,
+    clock_jump_notify: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    check_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = clock_jump_notify.notified() => {
+                    if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
+                        error!(error = %err, "failed to sync policy after wall-clock jump");
+                    }
+                    if let Err(err) = state.lock().expect("daemon state mutex poisoned").persist_clock_anchor() {
+                        warn!(error = %err, "failed to persist clock anchor after wall-clock jump");
+                    }
+                }
+                () = tamper_notify.notified() => {
+                    if let Err(err) = server::repair_policy(&state, &enforcers, &apply_lock).await {
+                        warn!(error = %err, "failed to repair tampered policy after file event");
+                    }
+                }
+                () = tokio::time::sleep(check_interval) => {
+                    if let Err(err) = server::repair_policy(&state, &enforcers, &apply_lock).await {
+                        warn!(error = %err, "periodic policy tamper check/repair failed");
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn spawn_schedule_ticker(
@@ -285,6 +529,9 @@ fn spawn_schedule_ticker(
                 () = tokio::time::sleep(delay) => {
                     if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
                         error!(error = %err, "failed to apply policy on schedule tick");
+                    }
+                    if let Err(err) = state.lock().expect("daemon state mutex poisoned").persist_clock_anchor() {
+                        warn!(error = %err, "failed to persist clock anchor");
                     }
                 }
             }
@@ -337,15 +584,29 @@ fn spawn_heartbeat_loop(
     })
 }
 
-async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<()>) {
+async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<()>, has_locked_blocks: bool) {
     let _apply_guard = apply_lock.lock().await;
     match tokio::task::spawn_blocking({
         let enforcers = enforcers.clone();
-        move || (enforcers.web.shutdown(), enforcers.browser_policy.shutdown(), enforcers.app.shutdown())
+        move || {
+            if has_locked_blocks {
+                let web_shutdown = enforcers.web.shutdown_preserving_files();
+                let browser_shutdown = enforcers.browser_policy.shutdown_preserving_files();
+                let app_shutdown = enforcers.app.shutdown();
+                let tamper_shutdown = enforcers.tamper.shutdown(true);
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)
+            } else {
+                let tamper_shutdown = enforcers.tamper.shutdown(false);
+                let web_shutdown = enforcers.web.shutdown();
+                let browser_shutdown = enforcers.browser_policy.shutdown();
+                let app_shutdown = enforcers.app.shutdown();
+                (web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)
+            }
+        }
     })
     .await
     {
-        Ok((web_shutdown, browser_shutdown, app_shutdown)) => {
+        Ok((web_shutdown, browser_shutdown, app_shutdown, tamper_shutdown)) => {
             if let Err(err) = web_shutdown {
                 warn!(error = %err, "web enforcer shutdown failed");
             }
@@ -354,6 +615,9 @@ async fn shutdown_all_enforcers(enforcers: &Enforcers, apply_lock: &AsyncMutex<(
             }
             if let Err(err) = app_shutdown {
                 warn!(error = %err, "app enforcer shutdown failed");
+            }
+            if let Err(err) = tamper_shutdown {
+                warn!(error = %err, "tamper guard shutdown failed");
             }
         }
         Err(err) => warn!(error = %err, "enforcer shutdown task panicked"),
@@ -653,5 +917,32 @@ mod tests {
             let parsed = Args::try_parse_from(["bastiond", "--app-enforcer", flag]).expect("parse app-enforcer");
             assert_eq!(parsed.app_enforcer, expected);
         }
+    }
+
+    #[test]
+    fn parses_clock_tamper_and_check_locks_flags() {
+        let default_args = Args::try_parse_from(["bastiond"]).expect("default args");
+        assert_eq!(default_args.clock_guard, ClockGuardMode::Auto);
+        assert_eq!(default_args.tamper_guard, TamperGuardMode::Auto);
+        assert_eq!(default_args.nft_check_secs, 10);
+        assert!(!default_args.check_locks);
+
+        for (flag, expected) in
+            [("auto", ClockGuardMode::Auto), ("linux", ClockGuardMode::Linux), ("none", ClockGuardMode::None)]
+        {
+            let parsed = Args::try_parse_from(["bastiond", "--clock-guard", flag]).expect("parse clock-guard");
+            assert_eq!(parsed.clock_guard, expected);
+        }
+
+        for (flag, expected) in
+            [("auto", TamperGuardMode::Auto), ("enforce", TamperGuardMode::Enforce), ("none", TamperGuardMode::None)]
+        {
+            let parsed = Args::try_parse_from(["bastiond", "--tamper-guard", flag]).expect("parse tamper-guard");
+            assert_eq!(parsed.tamper_guard, expected);
+        }
+
+        let parsed = Args::try_parse_from(["bastiond", "--check-locks", "--nft-check-secs", "3"]).expect("parse flags");
+        assert!(parsed.check_locks);
+        assert_eq!(parsed.nft_check_secs, 3);
     }
 }

@@ -1,7 +1,9 @@
 //! OS-agnostic platform enforcement traits, errors, and status types.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bastion_core::PolicySnapshot;
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,22 @@ pub trait WebBlocker: Send + Sync + std::fmt::Debug {
 
     /// Returns the current runtime status of the web enforcer.
     fn status(&self) -> WebEnforcerStatus;
+
+    /// Verifies and repairs enforcement state for the given policy, returning whether a repair was performed.
+    fn repair(&self, policy: &PolicySnapshot) -> Result<bool, PlatformError> {
+        self.apply(policy)?;
+        Ok(false)
+    }
+
+    /// Returns filesystem paths managed by this web enforcer.
+    fn managed_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Tears down runtime enforcement while preserving persistent files on disk.
+    fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
+        self.shutdown()
+    }
 }
 
 /// No-op [`WebBlocker`] implementation used when enforcement is disabled or unsupported.
@@ -192,6 +210,22 @@ pub trait BrowserPolicyEnforcer: Send + Sync + fmt::Debug {
 
     /// Returns the current runtime status of the browser policy enforcer.
     fn status(&self) -> BrowserPolicyStatus;
+
+    /// Verifies and repairs managed browser policy state, returning whether a repair was performed.
+    fn repair(&self, enforce: bool) -> Result<bool, PlatformError> {
+        self.apply(enforce)?;
+        Ok(false)
+    }
+
+    /// Returns filesystem paths managed by this browser policy enforcer.
+    fn managed_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Tears down runtime enforcement while preserving persistent policy files on disk.
+    fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
+        self.shutdown()
+    }
 }
 
 /// No-op [`BrowserPolicyEnforcer`] implementation used when browser policy enforcement is disabled or unsupported.
@@ -326,6 +360,153 @@ impl AppBlocker for NoopAppBlocker {
     }
 }
 
+/// Snapshot of the clock guard's current runtime state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockGuardStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub clock_jump_count: u64,
+    #[serde(default)]
+    pub clock_skew_secs: i64,
+    #[serde(default)]
+    pub tamper_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Platform backend responsible for monotonic boot-time tracking and clock tamper detection.
+pub trait ClockGuard: Send + Sync + fmt::Debug {
+    /// Returns elapsed monotonic time since boot (or guard start for no-op backends).
+    fn boottime(&self) -> Result<Duration, PlatformError>;
+
+    /// Returns the current wall-clock time as seconds since the Unix epoch.
+    fn wall_now_secs(&self) -> i64;
+
+    /// Returns the number of detected backward or anomalous wall-clock jumps.
+    fn jump_count(&self) -> u64;
+
+    /// Tears down any resources held by the clock guard.
+    fn shutdown(&self) -> Result<(), PlatformError>;
+
+    /// Returns the current runtime status of the clock guard.
+    fn status(&self) -> ClockGuardStatus;
+}
+
+/// No-op [`ClockGuard`] implementation used when clock tamper detection is disabled or unsupported.
+#[derive(Debug)]
+pub struct NoopClockGuard {
+    started_at: Instant,
+    detail: Option<String>,
+}
+
+impl Default for NoopClockGuard {
+    fn default() -> Self {
+        Self { started_at: Instant::now(), detail: None }
+    }
+}
+
+impl NoopClockGuard {
+    /// Creates a [`NoopClockGuard`] with no detail message.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopClockGuard`] reporting the given detail message in [`ClockGuard::status`].
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { started_at: Instant::now(), detail: Some(detail.into()) }
+    }
+}
+
+impl ClockGuard for NoopClockGuard {
+    fn boottime(&self) -> Result<Duration, PlatformError> {
+        Ok(self.started_at.elapsed())
+    }
+
+    fn wall_now_secs(&self) -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
+    fn jump_count(&self) -> u64 {
+        0
+    }
+
+    fn shutdown(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn status(&self) -> ClockGuardStatus {
+        ClockGuardStatus { active: false, detail: self.detail.clone(), ..ClockGuardStatus::default() }
+    }
+}
+
+/// Snapshot of the file tamper guard's current runtime state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TamperGuardStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub watched_paths: usize,
+    #[serde(default)]
+    pub immutable_paths: usize,
+    #[serde(default)]
+    pub repair_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Platform backend responsible for protecting and monitoring managed enforcement files.
+pub trait TamperGuard: Send + Sync + fmt::Debug {
+    /// Updates the watched target paths and whether immutability attributes should be enforced.
+    fn update_targets(&self, paths: &[PathBuf], enforce_immutable: bool) -> Result<(), PlatformError>;
+
+    /// Temporarily suppresses tamper reactions during intentional daemon-driven rewrites.
+    fn set_suppressed(&self, suppressed: bool);
+
+    /// Records that a managed target file was repaired.
+    fn record_repair(&self);
+
+    /// Tears down file watches and optionally preserves immutability attributes on disk.
+    fn shutdown(&self, preserve_immutable: bool) -> Result<(), PlatformError>;
+
+    /// Returns the current runtime status of the tamper guard.
+    fn status(&self) -> TamperGuardStatus;
+}
+
+/// No-op [`TamperGuard`] implementation used when file tamper protection is disabled or unsupported.
+#[derive(Debug, Default)]
+pub struct NoopTamperGuard {
+    detail: Option<String>,
+}
+
+impl NoopTamperGuard {
+    /// Creates a [`NoopTamperGuard`] with no detail message.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`NoopTamperGuard`] reporting the given detail message in [`TamperGuard::status`].
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { detail: Some(detail.into()) }
+    }
+}
+
+impl TamperGuard for NoopTamperGuard {
+    fn update_targets(&self, _paths: &[PathBuf], _enforce_immutable: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn set_suppressed(&self, _suppressed: bool) {}
+
+    fn record_repair(&self) {}
+
+    fn shutdown(&self, _preserve_immutable: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn status(&self) -> TamperGuardStatus {
+        TamperGuardStatus { active: false, detail: self.detail.clone(), ..TamperGuardStatus::default() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,7 +560,10 @@ mod tests {
 
         let blocker = NoopWebBlocker::new();
         assert!(blocker.apply(&policy).is_ok());
+        assert!(!blocker.repair(&policy).expect("noop repair"));
+        assert_eq!(blocker.managed_paths(), Vec::<PathBuf>::new());
         assert!(blocker.shutdown().is_ok());
+        assert!(blocker.shutdown_preserving_files().is_ok());
         assert_eq!(
             blocker.status(),
             WebEnforcerStatus { kind: WebEnforcerKind::None, active: false, dns_listen_addr: None, detail: None }
@@ -387,7 +571,10 @@ mod tests {
 
         let detailed = NoopWebBlocker::with_detail("web blocking disabled in tests");
         assert!(detailed.apply(&policy).is_ok());
+        assert!(!detailed.repair(&policy).expect("noop repair"));
+        assert_eq!(detailed.managed_paths(), Vec::<PathBuf>::new());
         assert!(detailed.shutdown().is_ok());
+        assert!(detailed.shutdown_preserving_files().is_ok());
         assert_eq!(
             detailed.status(),
             WebEnforcerStatus {
@@ -496,7 +683,10 @@ mod tests {
         let enforcer = NoopBrowserPolicyEnforcer::new();
         assert!(enforcer.apply(true).is_ok());
         assert!(enforcer.apply(false).is_ok());
+        assert!(!enforcer.repair(true).expect("noop repair"));
+        assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
         assert!(enforcer.shutdown().is_ok());
+        assert!(enforcer.shutdown_preserving_files().is_ok());
         assert_eq!(
             enforcer.status(),
             BrowserPolicyStatus { active: false, managed_browsers: Vec::new(), detail: None }
@@ -504,7 +694,10 @@ mod tests {
 
         let detailed = NoopBrowserPolicyEnforcer::with_detail("browser policy disabled");
         assert!(detailed.apply(true).is_ok());
+        assert!(!detailed.repair(false).expect("noop repair"));
+        assert_eq!(detailed.managed_paths(), Vec::<PathBuf>::new());
         assert!(detailed.shutdown().is_ok());
+        assert!(detailed.shutdown_preserving_files().is_ok());
         assert_eq!(
             detailed.status(),
             BrowserPolicyStatus {
@@ -597,6 +790,143 @@ mod tests {
                 blocked_exec_count: 0,
                 detail: Some("app blocking disabled in tests".to_owned()),
             }
+        );
+    }
+
+    #[test]
+    fn clock_guard_status_defaults_skips_none_and_round_trips() {
+        let default_status = ClockGuardStatus::default();
+        assert!(!default_status.active);
+        assert_eq!(default_status.clock_jump_count, 0);
+        assert_eq!(default_status.clock_skew_secs, 0);
+        assert!(!default_status.tamper_detected);
+        assert_eq!(default_status.detail, None);
+
+        let json = serde_json::to_value(&default_status).expect("serialize default ClockGuardStatus");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "active": false,
+                "clock_jump_count": 0,
+                "clock_skew_secs": 0,
+                "tamper_detected": false
+            })
+        );
+        assert!(json.get("detail").is_none());
+
+        let decoded: ClockGuardStatus = serde_json::from_value(json).expect("deserialize default ClockGuardStatus");
+        assert_eq!(decoded, default_status);
+
+        // Minimal payload missing defaulted fields deserializes cleanly.
+        let minimal_json = serde_json::json!({ "active": true });
+        let minimal_decoded: ClockGuardStatus =
+            serde_json::from_value(minimal_json).expect("deserialize minimal ClockGuardStatus");
+        assert_eq!(
+            minimal_decoded,
+            ClockGuardStatus {
+                active: true,
+                clock_jump_count: 0,
+                clock_skew_secs: 0,
+                tamper_detected: false,
+                detail: None,
+            }
+        );
+
+        let full_status = ClockGuardStatus {
+            active: true,
+            clock_jump_count: 2,
+            clock_skew_secs: -15,
+            tamper_detected: true,
+            detail: Some("wall clock jumped backward".to_owned()),
+        };
+        let full_json = serde_json::to_string(&full_status).expect("serialize full ClockGuardStatus");
+        let full_decoded: ClockGuardStatus =
+            serde_json::from_str(&full_json).expect("deserialize full ClockGuardStatus");
+        assert_eq!(full_decoded, full_status);
+    }
+
+    #[test]
+    fn noop_clock_guard_behavior() {
+        let guard = NoopClockGuard::new();
+        assert!(guard.boottime().is_ok());
+        assert!(guard.wall_now_secs() > 0);
+        assert_eq!(guard.jump_count(), 0);
+        assert!(guard.shutdown().is_ok());
+        assert_eq!(guard.status(), ClockGuardStatus::default());
+
+        let detailed = NoopClockGuard::with_detail("clock guard disabled");
+        assert!(detailed.boottime().is_ok());
+        assert_eq!(detailed.jump_count(), 0);
+        assert!(detailed.shutdown().is_ok());
+        assert_eq!(
+            detailed.status(),
+            ClockGuardStatus { detail: Some("clock guard disabled".to_owned()), ..ClockGuardStatus::default() }
+        );
+    }
+
+    #[test]
+    fn tamper_guard_status_defaults_skips_none_and_round_trips() {
+        let default_status = TamperGuardStatus::default();
+        assert!(!default_status.active);
+        assert_eq!(default_status.watched_paths, 0);
+        assert_eq!(default_status.immutable_paths, 0);
+        assert_eq!(default_status.repair_count, 0);
+        assert_eq!(default_status.detail, None);
+
+        let json = serde_json::to_value(&default_status).expect("serialize default TamperGuardStatus");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "active": false,
+                "watched_paths": 0,
+                "immutable_paths": 0,
+                "repair_count": 0
+            })
+        );
+        assert!(json.get("detail").is_none());
+
+        let decoded: TamperGuardStatus = serde_json::from_value(json).expect("deserialize default TamperGuardStatus");
+        assert_eq!(decoded, default_status);
+
+        let minimal_json = serde_json::json!({ "active": true });
+        let minimal_decoded: TamperGuardStatus =
+            serde_json::from_value(minimal_json).expect("deserialize minimal TamperGuardStatus");
+        assert_eq!(
+            minimal_decoded,
+            TamperGuardStatus { active: true, watched_paths: 0, immutable_paths: 0, repair_count: 0, detail: None }
+        );
+
+        let full_status = TamperGuardStatus {
+            active: true,
+            watched_paths: 4,
+            immutable_paths: 3,
+            repair_count: 7,
+            detail: Some("inotify + immutable active".to_owned()),
+        };
+        let full_json = serde_json::to_string(&full_status).expect("serialize full TamperGuardStatus");
+        let full_decoded: TamperGuardStatus =
+            serde_json::from_str(&full_json).expect("deserialize full TamperGuardStatus");
+        assert_eq!(full_decoded, full_status);
+    }
+
+    #[test]
+    fn noop_tamper_guard_behavior() {
+        let guard = NoopTamperGuard::new();
+        let targets = [PathBuf::from("/etc/hosts")];
+        assert!(guard.update_targets(&targets, true).is_ok());
+        guard.set_suppressed(true);
+        guard.record_repair();
+        assert!(guard.shutdown(true).is_ok());
+        assert_eq!(guard.status(), TamperGuardStatus::default());
+
+        let detailed = NoopTamperGuard::with_detail("tamper guard disabled");
+        assert!(detailed.update_targets(&targets, false).is_ok());
+        detailed.set_suppressed(false);
+        detailed.record_repair();
+        assert!(detailed.shutdown(false).is_ok());
+        assert_eq!(
+            detailed.status(),
+            TamperGuardStatus { detail: Some("tamper guard disabled".to_owned()), ..TamperGuardStatus::default() }
         );
     }
 }

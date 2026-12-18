@@ -144,6 +144,42 @@ impl WebBlocker for HostsWebBlocker {
             detail: Some(self.path.display().to_string()),
         }
     }
+
+    fn repair(&self, policy: &PolicySnapshot) -> Result<bool, PlatformError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let domains = policy.hosts_fallback_domains();
+        if domains.is_empty() {
+            return Ok(false);
+        }
+
+        let (existing, existed) = match std::fs::read_to_string(&self.path) {
+            Ok(contents) => (contents, true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+            Err(err) => return Err(PlatformError::Io(err)),
+        };
+
+        let rendered = render_hosts(&existing, &domains);
+        if rendered != existing || !existed {
+            write_hosts_atomically(&self.path, &rendered)?;
+            state.last_policy = Some(policy.clone());
+            state.active = true;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn managed_paths(&self) -> Vec<PathBuf> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.active { vec![self.path.clone()] } else { Vec::new() }
+    }
+
+    fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last_policy = None;
+        state.active = false;
+        Ok(())
+    }
 }
 
 fn write_hosts_atomically(path: &Path, contents: &str) -> Result<(), PlatformError> {
@@ -165,6 +201,8 @@ fn write_hosts_atomically(path: &Path, contents: &str) -> Result<(), PlatformErr
     if let Some(perms) = existing_perms {
         temp.as_file().set_permissions(perms)?;
     }
+
+    crate::immutable::set_immutable_best_effort(path, false);
 
     match temp.persist(path) {
         Ok(_) => Ok(()),
@@ -320,5 +358,54 @@ mod tests {
         blocker.shutdown().expect("shutdown removes block");
         assert!(!blocker.status().active);
         assert_eq!(std::fs::read_to_string(&hosts_path).expect("read cleaned"), "");
+    }
+
+    #[test]
+    fn hosts_blocker_repair_restores_tampered_and_deleted_files() {
+        let dir = TempDir::new().expect("create temp dir");
+        let hosts_path = dir.path().join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("seed hosts");
+
+        let blocker = HostsWebBlocker::new(&hosts_path);
+        assert_eq!(blocker.managed_paths(), Vec::<PathBuf>::new());
+
+        let policy = snapshot(&["reddit.com"], Mode::Blocklist);
+        blocker.apply(&policy).expect("apply policy");
+        assert_eq!(blocker.managed_paths(), vec![hosts_path.clone()]);
+
+        // Untouched file requires no repair.
+        assert!(!blocker.repair(&policy).expect("repair untouched"));
+
+        // Tamper with contents.
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("tamper hosts");
+        assert!(blocker.repair(&policy).expect("repair tampered"));
+        let repaired = std::fs::read_to_string(&hosts_path).expect("read repaired");
+        assert!(repaired.contains("0.0.0.0 reddit.com\n"));
+        assert!(!blocker.repair(&policy).expect("no second repair"));
+
+        // Delete file completely.
+        std::fs::remove_file(&hosts_path).expect("delete hosts");
+        assert!(blocker.repair(&policy).expect("repair deleted"));
+        assert!(hosts_path.exists());
+        assert!(std::fs::read_to_string(&hosts_path).expect("read recreated").contains("0.0.0.0 reddit.com\n"));
+
+        // Empty policy does not trigger repair.
+        assert!(!blocker.repair(&PolicySnapshot::default()).expect("empty policy repair"));
+    }
+
+    #[test]
+    fn hosts_blocker_shutdown_preserving_files_keeps_hosts_intact() {
+        let dir = TempDir::new().expect("create temp dir");
+        let hosts_path = dir.path().join("hosts");
+        let blocker = HostsWebBlocker::new(&hosts_path);
+        let policy = snapshot(&["example.com"], Mode::Blocklist);
+
+        blocker.apply(&policy).expect("apply policy");
+        let expected = std::fs::read_to_string(&hosts_path).expect("read applied");
+
+        blocker.shutdown_preserving_files().expect("shutdown preserving files");
+        assert!(!blocker.status().active);
+        assert_eq!(blocker.managed_paths(), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read_to_string(&hosts_path).expect("read preserved"), expected);
     }
 }

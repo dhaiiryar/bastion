@@ -7,16 +7,24 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use bastion_core::schedule::MINUTES_PER_DAY;
-use bastion_core::{BlockSettings, Mode, PolicyError, Schedule, TimeSlot, Weakening, Weekday};
+use bastion_core::{Block, BlockSettings, Lock, Mode, PolicyError, Schedule, TimeSlot, Weakening, Weekday};
 use bastion_ipc::{
     ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, LockInfo, LockSpec, Request, Response, WebEnforcerKind,
 };
-use bastion_platform_linux::BEGIN_MARKER;
-use jiff::{SignedDuration, ZonedDateTime};
+use bastion_platform::ClockGuard as _;
+use bastion_platform_linux::{BEGIN_MARKER, BoottimeClockGuard};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use rustix::process::{Pid, Signal, kill_process};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use uuid::Uuid;
+
+#[allow(dead_code)]
+#[path = "../src/store.rs"]
+mod store;
+
+use store::{PersistedClockAnchor, Store};
 
 struct DaemonProcess {
     child: Child,
@@ -869,4 +877,314 @@ async fn check_app_evaluates_exe_name_hash_flatpak_snap_appimage_and_desktop_rul
 
     drop(client);
     daemon.stop_gracefully().await;
+}
+
+async fn run_check_locks(socket: &Path, db: &Path, boot_id: &str) -> std::process::ExitStatus {
+    Command::new(env!("CARGO_BIN_EXE_bastiond"))
+        .arg("--check-locks")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--db")
+        .arg(db)
+        .arg("--boot-id")
+        .arg(boot_id)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .expect("run bastiond --check-locks")
+}
+
+#[tokio::test]
+async fn check_locks_reports_zero_when_unlocked_and_one_when_locked_online_and_offline() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+
+    // Missing DB -> exit 0.
+    let status = run_check_locks(&socket, &db, "boot-check-1").await;
+    assert_eq!(status.code(), Some(0));
+
+    // Running daemon with unlocked block -> exit 0.
+    let daemon = DaemonProcess::spawn(&socket, &db, Some("boot-check-1")).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("locked-block");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+    assert_eq!(run_check_locks(&socket, &db, "boot-check-1").await.code(), Some(0));
+
+    // Lock the block -> online --check-locks exits 1.
+    expect_block(
+        client
+            .call(&Request::SetLock {
+                id: created.id,
+                lock: LockSpec::Timer { duration_secs: 3600 },
+                proof: ClientProof::None,
+            })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(run_check_locks(&socket, &db, "boot-check-1").await.code(), Some(1));
+
+    // Stop daemon -> offline --check-locks reads SQLite read-only and still exits 1.
+    drop(client);
+    daemon.stop_gracefully().await;
+    assert_eq!(run_check_locks(&socket, &db, "boot-check-1").await.code(), Some(1));
+}
+
+#[tokio::test]
+async fn check_locks_uses_boottime_for_expired_lock_while_offline() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("missing.sock");
+    let db = tmp.path().join("state.db");
+    let boot_id = "boot-offline-exp";
+
+    let now = Timestamp::now().as_second();
+    let boottime_anchor_secs =
+        i64::try_from(BoottimeClockGuard::new().boottime().expect("read CLOCK_BOOTTIME").as_secs())
+            .expect("boottime fits i64");
+
+    {
+        let store = Store::open(&db).unwrap();
+        store
+            .save_clock_anchor(&PersistedClockAnchor {
+                boot_id: boot_id.to_owned(),
+                wall_anchor_secs: now - 30,
+                boottime_anchor_secs,
+                high_water_wall_secs: now - 30,
+            })
+            .unwrap();
+
+        let mut expired_block = Block::new(Uuid::from_u128(101), BlockSettings::new("expired-timer"));
+        expired_block.lock = Lock::Until { end: Timestamp::from_second(now - 5).unwrap() };
+        store.upsert(&expired_block).unwrap();
+    }
+
+    assert_eq!(run_check_locks(&socket, &db, boot_id).await.code(), Some(0));
+
+    {
+        let store = Store::open(&db).unwrap();
+        let mut active_block = Block::new(Uuid::from_u128(102), BlockSettings::new("active-timer"));
+        active_block.lock = Lock::Until { end: Timestamp::from_second(now + 3600).unwrap() };
+        store.upsert(&active_block).unwrap();
+    }
+
+    assert_eq!(run_check_locks(&socket, &db, boot_id).await.code(), Some(1));
+}
+
+#[tokio::test]
+async fn tamper_repair_loop_restores_hosts_and_browser_policy_files() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    let policy_root = tmp.path().join("policy-root");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-tamper-1"),
+        [
+            "--web-enforcer",
+            "hosts",
+            "--hosts-file",
+            hosts_file.to_str().unwrap(),
+            "--browser-enforcer",
+            "enforce",
+            "--browser-policy-root",
+            policy_root.to_str().unwrap(),
+            "--heartbeat-grace-secs",
+            "60",
+            "--nft-check-secs",
+            "60",
+        ],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("tamper-test");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
+    let firefox_policy = policy_root.join("etc/firefox/policies/policies.json");
+    assert!(std::fs::read_to_string(&hosts_file).unwrap().contains("0.0.0.0 reddit.com"));
+    assert!(chrome_policy.exists());
+    assert!(firefox_policy.exists());
+
+    // Simulate external tampering with hosts, Chrome policy, and Firefox policy files.
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+    std::fs::remove_file(&chrome_policy).unwrap();
+    std::fs::remove_file(&firefox_policy).unwrap();
+
+    let mut repaired = false;
+    for _ in 0..40 {
+        let hosts_ok = std::fs::read_to_string(&hosts_file).unwrap_or_default().contains("0.0.0.0 reddit.com");
+        if hosts_ok && chrome_policy.exists() && firefox_policy.exists() {
+            repaired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(repaired, "tamper loop did not repair hosts and browser policy files in time");
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected status response");
+    };
+    assert!(status.tamper_guard.active);
+    assert!(status.tamper_guard.repair_count >= 1);
+    assert!(status.tamper_guard.watched_paths >= 2);
+    assert!(status.clock_guard.active);
+
+    // Simulate atomic replacement of the hosts file via temp file + rename.
+    let prev_repair_count = status.tamper_guard.repair_count;
+    let hosts_replacement = tmp.path().join("hosts.replacement");
+    std::fs::write(&hosts_replacement, "127.0.0.1 localhost\n").unwrap();
+    std::fs::rename(&hosts_replacement, &hosts_file).unwrap();
+
+    let mut atomic_repaired = false;
+    for _ in 0..40 {
+        let hosts_ok = std::fs::read_to_string(&hosts_file).unwrap_or_default().contains("0.0.0.0 reddit.com");
+        if hosts_ok {
+            let Response::Status(after_status) = client.call(&Request::Status).await.unwrap() else {
+                panic!("expected status response");
+            };
+            if after_status.tamper_guard.repair_count > prev_repair_count {
+                atomic_repaired = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(atomic_repaired, "tamper loop did not repair atomically replaced hosts file in time");
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+async fn run_prerm(action: &str, socket: &Path, db: &Path, boot_id: &str) -> std::process::ExitStatus {
+    let prerm_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/scripts/prerm"));
+    Command::new(prerm_path)
+        .arg(action)
+        .env("BASTIOND_BIN", env!("CARGO_BIN_EXE_bastiond"))
+        .env("BASTIOND_SOCKET", socket)
+        .env("BASTIOND_DB", db)
+        .env("BASTIOND_BOOT_ID", boot_id)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .expect("run packaging/scripts/prerm")
+}
+
+#[tokio::test]
+async fn prerm_guard_blocks_removal_while_locked_and_allows_upgrade_or_unlocked() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let boot_id = "boot-prerm-1";
+
+    let daemon = DaemonProcess::spawn(&socket, &db, Some(boot_id)).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("prerm-lock");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    let created = expect_block(
+        client
+            .call(&Request::CreateBlock { settings, lock: Some(LockSpec::Password { password: "secret".to_owned() }) })
+            .await
+            .unwrap(),
+    );
+    assert!(created.locked);
+
+    // Package removal actions must be blocked while a lock is active.
+    assert!(!run_prerm("remove", &socket, &db, boot_id).await.success());
+    assert!(!run_prerm("0", &socket, &db, boot_id).await.success());
+
+    // Upgrade actions are allowed even while locked.
+    assert_eq!(run_prerm("upgrade", &socket, &db, boot_id).await.code(), Some(0));
+    assert_eq!(run_prerm("1", &socket, &db, boot_id).await.code(), Some(0));
+
+    // Stopping the daemon verifies read-only SQLite fallback while offline.
+    drop(client);
+    daemon.stop_gracefully().await;
+    assert!(!run_prerm("remove", &socket, &db, boot_id).await.success());
+
+    // Restarting, unlocking, and removing should now succeed.
+    let daemon = DaemonProcess::spawn(&socket, &db, Some(boot_id)).await;
+    let mut client = Client::connect(&socket).await.unwrap();
+    let unlocked = expect_block(
+        client
+            .call(&Request::Unlock { id: created.id, proof: ClientProof::Password { password: "secret".to_owned() } })
+            .await
+            .unwrap(),
+    );
+    assert!(!unlocked.locked);
+    assert_eq!(run_prerm("remove", &socket, &db, boot_id).await.code(), Some(0));
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}
+
+#[test]
+fn systemd_unit_has_refuse_manual_stop_restart_and_immutable_cap() {
+    let unit_path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/systemd/bastiond.service"));
+    let unit = std::fs::read_to_string(unit_path).expect("read packaging/systemd/bastiond.service");
+    assert!(unit.contains("RefuseManualStop=yes"), "missing RefuseManualStop=yes in bastiond.service");
+    assert!(unit.contains("Restart=always"), "missing Restart=always in bastiond.service");
+    assert!(unit.contains("CAP_LINUX_IMMUTABLE"), "missing CAP_LINUX_IMMUTABLE in bastiond.service");
+}
+
+#[tokio::test]
+async fn locked_shutdown_preserves_managed_files_on_disk() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    let policy_root = tmp.path().join("policy-root");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-locked-shutdown"),
+        [
+            "--web-enforcer",
+            "hosts",
+            "--hosts-file",
+            hosts_file.to_str().unwrap(),
+            "--browser-enforcer",
+            "enforce",
+            "--browser-policy-root",
+            policy_root.to_str().unwrap(),
+            "--heartbeat-grace-secs",
+            "60",
+        ],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("locked-shutdown");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    expect_block(
+        client
+            .call(&Request::CreateBlock { settings, lock: Some(LockSpec::Timer { duration_secs: 3600 }) })
+            .await
+            .unwrap(),
+    );
+
+    let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
+    assert!(std::fs::read_to_string(&hosts_file).unwrap().contains("0.0.0.0 reddit.com"));
+    assert!(chrome_policy.exists());
+
+    drop(client);
+    daemon.stop_gracefully().await;
+
+    // Locked blocks must preserve hosts and browser policy files on daemon shutdown.
+    let hosts_after = std::fs::read_to_string(&hosts_file).unwrap();
+    assert!(hosts_after.contains("0.0.0.0 reddit.com"));
+    assert!(hosts_after.contains(BEGIN_MARKER));
+    assert!(chrome_policy.exists());
 }

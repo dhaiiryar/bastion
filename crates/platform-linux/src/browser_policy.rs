@@ -219,7 +219,14 @@ impl LinuxBrowserPolicyEnforcer {
             .as_object_mut()
             .ok_or_else(|| invalid_json_error(path, "expected `policies.ExtensionSettings` to be a JSON object"))?;
 
-        let ext_entry = match self.config.firefox_install_url.as_deref() {
+        let ext_entry = self.expected_firefox_extension_entry();
+        ext_settings.insert(self.config.firefox_extension_id.clone(), ext_entry);
+
+        write_json_atomically(path, &Value::Object(root))
+    }
+
+    fn expected_firefox_extension_entry(&self) -> Value {
+        match self.config.firefox_install_url.as_deref() {
             Some(url) => json!({
                 "installation_mode": "force_installed",
                 "install_url": url,
@@ -228,10 +235,46 @@ impl LinuxBrowserPolicyEnforcer {
             None => json!({
                 "private_browsing": true,
             }),
-        };
-        ext_settings.insert(self.config.firefox_extension_id.clone(), ext_entry);
+        }
+    }
 
-        write_json_atomically(path, &Value::Object(root))
+    fn chromium_policy_needs_repair(&self, path: &Path) -> bool {
+        let Ok(contents) = fs::read_to_string(path) else {
+            return true;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+            return true;
+        };
+        value != self.render_chromium_policy()
+    }
+
+    fn firefox_policy_needs_repair(&self, path: &Path) -> (bool, bool) {
+        let root = match read_json_object_if_exists(path) {
+            Ok(Some(map)) => map,
+            Ok(None) => return (true, false),
+            Err(_) => return (true, true),
+        };
+
+        let Some(policies_val) = root.get("policies") else {
+            return (true, false);
+        };
+        let Some(policies) = policies_val.as_object() else {
+            return (true, true);
+        };
+
+        let doh_ok = policies.get("DNSOverHTTPS") == Some(&json!({ "Enabled": false, "Locked": true }));
+        let addons_ok = policies.get("BlockAboutAddons") == Some(&Value::Bool(true));
+
+        let Some(ext_settings_val) = policies.get("ExtensionSettings") else {
+            return (true, false);
+        };
+        let Some(ext_settings) = ext_settings_val.as_object() else {
+            return (true, true);
+        };
+        let ext_ok =
+            ext_settings.get(&self.config.firefox_extension_id) == Some(&self.expected_firefox_extension_entry());
+
+        (!(doh_ok && addons_ok && ext_ok), false)
     }
 
     fn unmerge_firefox_policy(&self, path: &Path) -> Result<(), PlatformError> {
@@ -307,6 +350,65 @@ impl BrowserPolicyEnforcer for LinuxBrowserPolicyEnforcer {
         let active = self.active.load(Ordering::Acquire);
         let managed_browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clone();
         BrowserPolicyStatus { active, managed_browsers, detail: None }
+    }
+
+    fn repair(&self, enforce: bool) -> Result<bool, PlatformError> {
+        if !enforce {
+            return Ok(false);
+        }
+
+        let _guard = self.op_lock.lock().expect("browser policy enforcer op lock poisoned");
+        let targets = self.resolve_targets();
+        let mut needs_repair = false;
+
+        for browser in targets {
+            if browser == BrowserKind::Firefox {
+                let policy_path = firefox_policy_path(&self.config.root_dir);
+                let (repair_ff, corrupt_ff) = self.firefox_policy_needs_repair(&policy_path);
+                if corrupt_ff {
+                    remove_file_if_exists(&policy_path)?;
+                }
+                if repair_ff {
+                    needs_repair = true;
+                }
+            } else {
+                let policy_path = chromium_policy_path(&self.config.root_dir, browser);
+                if self.chromium_policy_needs_repair(&policy_path) {
+                    needs_repair = true;
+                }
+            }
+        }
+
+        if needs_repair {
+            self.install_policies()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn managed_paths(&self) -> Vec<PathBuf> {
+        if !self.active.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner);
+        browsers
+            .iter()
+            .map(|&browser| {
+                if browser == BrowserKind::Firefox {
+                    firefox_policy_path(&self.config.root_dir)
+                } else {
+                    chromium_policy_path(&self.config.root_dir, browser)
+                }
+            })
+            .collect()
+    }
+
+    fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
+        let _guard = self.op_lock.lock().expect("browser policy enforcer op lock poisoned");
+        self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.active.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -386,6 +488,7 @@ fn invalid_json_error(path: &Path, message: &str) -> PlatformError {
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), PlatformError> {
+    crate::immutable::set_immutable_best_effort(path, false);
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -411,6 +514,7 @@ fn write_json_atomically(path: &Path, value: &Value) -> Result<(), PlatformError
         temp.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
     }
 
+    crate::immutable::set_immutable_best_effort(path, false);
     temp.persist(path).map_err(|err| PlatformError::Io(err.error))?;
     Ok(())
 }
@@ -660,5 +764,83 @@ mod tests {
         assert!(!dir.path().join("etc/opt/chrome/policies/managed/bastion.json").exists());
         assert!(!dir.path().join("etc/chromium/policies/managed/bastion.json").exists());
         assert!(!dir.path().join("etc/opt/edge/policies/managed/bastion.json").exists());
+    }
+
+    #[test]
+    fn repair_restores_deleted_and_corrupted_chromium_and_firefox_policies() {
+        let dir = TempDir::new().expect("create temp dir");
+        let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
+        assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
+
+        enforcer.apply(true).expect("initial apply");
+        let paths = enforcer.managed_paths();
+        assert_eq!(paths.len(), ALL_BROWSERS.len());
+        assert!(!enforcer.repair(false).expect("repair disabled"));
+        assert!(!enforcer.repair(true).expect("repair intact"));
+
+        // Delete a Chromium policy file and verify repair restores it.
+        let chrome_policy_path = dir.path().join("etc/opt/chrome/policies/managed/bastion.json");
+        fs::remove_file(&chrome_policy_path).expect("delete chrome policy");
+        assert!(enforcer.repair(true).expect("repair deleted chrome policy"));
+        assert!(chrome_policy_path.exists());
+        assert!(!enforcer.repair(true).expect("no repair after restore"));
+
+        // Tamper a Chromium policy value and verify repair restores it.
+        let brave_policy_path = dir.path().join("etc/brave/policies/managed/bastion.json");
+        fs::write(&brave_policy_path, "{ \"DnsOverHttpsMode\": \"automatic\" }\n").expect("tamper brave policy");
+        assert!(enforcer.repair(true).expect("repair tampered brave policy"));
+        let repaired_brave: Value =
+            serde_json::from_str(&fs::read_to_string(&brave_policy_path).expect("read brave")).expect("parse brave");
+        assert_eq!(repaired_brave["DnsOverHttpsMode"], json!("off"));
+
+        // Tamper Firefox policies.json by removing BlockAboutAddons while keeping unrelated keys.
+        let ff_policy_path = dir.path().join("etc/firefox/policies/policies.json");
+        fs::write(
+            &ff_policy_path,
+            serde_json::to_string_pretty(&json!({
+                "_admin_note": "keep me",
+                "policies": {
+                    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+                    "ExtensionSettings": {
+                        DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true }
+                    }
+                }
+            }))
+            .expect("serialize"),
+        )
+        .expect("tamper firefox");
+        assert!(enforcer.repair(true).expect("repair tampered firefox"));
+        let repaired_ff: Value =
+            serde_json::from_str(&fs::read_to_string(&ff_policy_path).expect("read ff")).expect("parse ff");
+        assert_eq!(repaired_ff["_admin_note"], json!("keep me"));
+        assert_eq!(repaired_ff["policies"]["BlockAboutAddons"], json!(true));
+
+        // Corrupt Firefox policies.json with invalid JSON and verify repair recovers.
+        fs::write(&ff_policy_path, "{ corrupt json").expect("corrupt firefox");
+        assert!(enforcer.repair(true).expect("repair corrupt firefox"));
+        let recovered_ff: Value =
+            serde_json::from_str(&fs::read_to_string(&ff_policy_path).expect("read recovered ff")).expect("parse");
+        assert_eq!(recovered_ff["policies"]["BlockAboutAddons"], json!(true));
+        assert!(!enforcer.repair(true).expect("intact after recovery"));
+    }
+
+    #[test]
+    fn shutdown_preserving_files_clears_state_without_deleting_policies() {
+        let dir = TempDir::new().expect("create temp dir");
+        let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
+        enforcer.apply(true).expect("apply");
+
+        let chrome_policy_path = dir.path().join("etc/opt/chrome/policies/managed/bastion.json");
+        let ff_policy_path = dir.path().join("etc/firefox/policies/policies.json");
+        assert!(chrome_policy_path.exists());
+        assert!(ff_policy_path.exists());
+
+        enforcer.shutdown_preserving_files().expect("shutdown preserving files");
+        let status = enforcer.status();
+        assert!(!status.active);
+        assert_eq!(status.managed_browsers, Vec::new());
+        assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
+        assert!(chrome_policy_path.exists());
+        assert!(ff_policy_path.exists());
     }
 }
