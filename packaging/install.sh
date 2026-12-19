@@ -827,7 +827,11 @@ install_tarball() {
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         run_priv systemctl daemon-reload
         run_priv systemctl enable bastiond.service
-        run_priv systemctl restart bastiond.service || run_priv systemctl start bastiond.service
+        if systemctl is-active --quiet bastiond.service; then
+            run_priv systemctl kill --kill-who=main -s SIGTERM bastiond.service
+        else
+            run_priv systemctl start bastiond.service
+        fi
     else
         warn "systemd does not appear to be running; enable and start bastiond.service manually"
     fi
@@ -889,7 +893,7 @@ print_dry_run_install() {
             info "  ${pp}install -Dm0755 <pam_bastion.so> ${pam_dir}/pam_bastion.so"
             info "  ${pp}install -Dm0644 <bastiond.service> /usr/lib/systemd/system/bastiond.service"
             info "  ${pp}install desktop, icon, NMH manifests, extension, and docs to /etc and /usr/share"
-            info "  ${pp}systemctl daemon-reload && ${pp}systemctl enable bastiond.service && ${pp}systemctl restart bastiond.service"
+            info "  ${pp}systemctl daemon-reload && ${pp}systemctl enable bastiond.service && ${pp}systemctl start bastiond.service"
             ;;
     esac
 }

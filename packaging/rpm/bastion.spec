@@ -85,7 +85,11 @@ fi
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     systemctl enable bastiond.service || true
-    systemctl restart bastiond.service || systemctl start bastiond.service || true
+    if systemctl is-active --quiet bastiond.service; then
+        systemctl kill --kill-who=main -s SIGTERM bastiond.service || true
+    else
+        systemctl start bastiond.service || true
+    fi
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
     gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
@@ -101,7 +105,6 @@ if [ "$1" -eq 0 ]; then
 elif [ "$1" -ge 1 ]; then
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
-        systemctl try-restart bastiond.service || true
     fi
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then
