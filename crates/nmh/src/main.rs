@@ -61,6 +61,8 @@ enum NmhRequest {
         #[serde(default)]
         id: Option<u64>,
         domain: String,
+        #[serde(default)]
+        url: Option<String>,
         duration_secs: u32,
     },
 }
@@ -158,8 +160,8 @@ impl DaemonBridge {
             }
             NmhRequest::CheckUrl { url, .. } => Request::CheckUrl { url },
             NmhRequest::Status { .. } => Request::Status,
-            NmhRequest::ReportUsage { domain, duration_secs, .. } => {
-                Request::ReportUsage { kind: UsageKind::Site, target: domain, duration_secs }
+            NmhRequest::ReportUsage { domain, url, duration_secs, .. } => {
+                Request::ReportUsage { kind: UsageKind::Site, target: domain, url, duration_secs }
             }
         };
 
@@ -398,7 +400,7 @@ mod tests {
         .expect("parse report_usage");
         assert_eq!(
             report_usage,
-            NmhRequest::ReportUsage { id: Some(5), domain: "youtube.com".to_owned(), duration_secs: 30 }
+            NmhRequest::ReportUsage { id: Some(5), domain: "youtube.com".to_owned(), url: None, duration_secs: 30 }
         );
 
         let report_usage_no_id: NmhRequest = serde_json::from_value(serde_json::json!({
@@ -409,7 +411,7 @@ mod tests {
         .expect("parse report_usage without id");
         assert_eq!(
             report_usage_no_id,
-            NmhRequest::ReportUsage { id: None, domain: "reddit.com".to_owned(), duration_secs: 15 }
+            NmhRequest::ReportUsage { id: None, domain: "reddit.com".to_owned(), url: None, duration_secs: 15 }
         );
 
         let ack = NmhResponse::HeartbeatAck {
@@ -447,6 +449,27 @@ mod tests {
         let err_val = serde_json::to_value(&err_no_id).expect("serialize err");
         assert_eq!(err_val, serde_json::json!({ "type": "error", "code": "invalid_message", "message": "bad json" }));
         assert_eq!(serde_json::from_value::<NmhResponse>(err_val).expect("round-trip err"), err_no_id);
+    }
+
+    #[test]
+    fn report_usage_with_url_serde_round_trip() {
+        let req: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "type": "report_usage",
+            "domain": "youtube.com",
+            "url": "https://youtube.com/shorts/abc",
+            "duration_secs": 20
+        }))
+        .expect("parse report_usage with url");
+        assert_eq!(
+            req,
+            NmhRequest::ReportUsage {
+                id: Some(6),
+                domain: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/shorts/abc".to_owned()),
+                duration_secs: 20,
+            }
+        );
     }
 }
 
@@ -522,13 +545,15 @@ mod unix_tests {
                             active_allowance_count: 0,
                             active_break_count: 0,
                         }),
-                        Request::ReportUsage { kind, target, duration_secs } => {
+                        Request::ReportUsage { kind, target, url, duration_secs } => {
                             assert_eq!(kind, UsageKind::Site);
                             if duration_secs == 0 {
                                 Response::Error {
                                     error: ApiError::Stats { source: StatsError::InvalidDuration(duration_secs) },
                                 }
-                            } else if target == "youtube.com" {
+                            } else if target == "youtube.com"
+                                || url.as_deref() == Some("https://youtube.com/shorts/abc")
+                            {
                                 Response::UsageRecorded {
                                     recorded_secs: duration_secs,
                                     triggered_blocks: vec![Uuid::from_u128(42)],
@@ -622,6 +647,18 @@ mod unix_tests {
             NmhResponse::UsageAck {
                 id: Some(15),
                 recorded_secs: 30,
+                triggered_blocks: vec![Uuid::from_u128(42).to_string()],
+            }
+        );
+
+        let resp = firefox_bridge
+            .handle_raw(br#"{"id":17,"type":"report_usage","domain":"example.com","url":"https://youtube.com/shorts/abc","duration_secs":12}"#)
+            .await;
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: Some(17),
+                recorded_secs: 12,
                 triggered_blocks: vec![Uuid::from_u128(42).to_string()],
             }
         );

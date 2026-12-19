@@ -433,6 +433,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "comprehensive serde round-trip test")]
     fn stats_allowance_and_break_serde_round_trip() {
         use bastion_core::{
             AllowanceStatus, Block, BlockSettings, BreakPhase, BreakStatus, Context, DailyReport, StatsError,
@@ -457,7 +458,12 @@ mod tests {
         };
 
         let requests = [
-            Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 30 },
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 30,
+            },
             full_window_req,
             minimal_window_req,
             Request::GetDailyReport { date: Some("2026-12-18".to_owned()) },
@@ -543,5 +549,30 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_info.allowance_status, None);
         assert_eq!(legacy_info.break_status, None);
+    }
+
+    #[test]
+    fn report_usage_with_url_serde_round_trip() {
+        let req = Request::ReportUsage {
+            kind: bastion_core::UsageKind::Site,
+            target: "youtube.com".to_owned(),
+            url: Some("https://youtube.com/shorts/abc".to_owned()),
+            duration_secs: 15,
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["url"], "https://youtube.com/shorts/abc");
+        let round: Request = serde_json::from_value(val).unwrap();
+        assert_eq!(round, req);
+
+        let without_url = Request::ReportUsage {
+            kind: bastion_core::UsageKind::Site,
+            target: "reddit.com".to_owned(),
+            url: None,
+            duration_secs: 10,
+        };
+        let val_without = serde_json::to_value(&without_url).unwrap();
+        assert!(val_without.get("url").is_none());
+        let round_without: Request = serde_json::from_value(val_without).unwrap();
+        assert_eq!(round_without, without_url);
     }
 }

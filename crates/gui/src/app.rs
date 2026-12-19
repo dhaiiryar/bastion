@@ -28,6 +28,8 @@ const WINDOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const WINDOW_POLL_SECS: u32 = 5;
 const MAX_LIMIT_MINUTES: u32 = 1440;
 const MAX_LIMIT_SECS: u32 = MAX_LIMIT_MINUTES * 60;
+const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
+const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
 
@@ -160,54 +162,72 @@ impl EditorState {
         }
     }
 
-    /// Parses `web_rule_input` and appends it if valid and not already present.
+    /// Parses `web_rule_input` (supporting comma, semicolon, newline, or whitespace separation)
+    /// and appends all valid rules not already present.
     pub fn add_web_rule(&mut self) -> Result<(), String> {
-        let trimmed = self.web_rule_input.trim();
-        if trimmed.is_empty() {
+        let entries = split_web_rule_entries(&self.web_rule_input);
+        if entries.is_empty() {
             let err = "enter a website rule (e.g. reddit.com, *.x.com, youtube.com/shorts)".to_owned();
             self.web_rule_error = Some(err.clone());
             return Err(err);
         }
-        match WebRule::from_str(trimmed) {
-            Ok(rule) => {
-                if !self.web_rules.contains(&rule) {
-                    self.web_rules.push(rule);
+        let mut parsed = Vec::with_capacity(entries.len());
+        for token in entries {
+            match WebRule::from_str(token) {
+                Ok(rule) => {
+                    if !parsed.contains(&rule) {
+                        parsed.push(rule);
+                    }
                 }
-                self.web_rule_input.clear();
-                self.web_rule_error = None;
-                Ok(())
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                self.web_rule_error = Some(msg.clone());
-                Err(msg)
+                Err(err) => {
+                    let msg = format!("Invalid site rule `{token}`: {err}");
+                    self.web_rule_error = Some(msg.clone());
+                    return Err(msg);
+                }
             }
         }
+        for rule in parsed {
+            if !self.web_rules.contains(&rule) {
+                self.web_rules.push(rule);
+            }
+        }
+        self.web_rule_input.clear();
+        self.web_rule_error = None;
+        Ok(())
     }
 
-    /// Parses `app_rule_input` and appends it if valid and not already present.
+    /// Parses `app_rule_input` (supporting comma, semicolon, or newline separation)
+    /// and appends all valid rules not already present.
     pub fn add_app_rule(&mut self) -> Result<(), String> {
-        let trimmed = self.app_rule_input.trim();
-        if trimmed.is_empty() {
+        let entries = split_app_rule_entries(&self.app_rule_input);
+        if entries.is_empty() {
             let err = "enter an application rule (e.g. steam, /usr/bin/steam, flatpak:...)".to_owned();
             self.app_rule_error = Some(err.clone());
             return Err(err);
         }
-        match AppRule::from_str(trimmed) {
-            Ok(rule) => {
-                if !self.app_rules.contains(&rule) {
-                    self.app_rules.push(rule);
+        let mut parsed = Vec::with_capacity(entries.len());
+        for token in entries {
+            match AppRule::from_str(token) {
+                Ok(rule) => {
+                    if !parsed.contains(&rule) {
+                        parsed.push(rule);
+                    }
                 }
-                self.app_rule_input.clear();
-                self.app_rule_error = None;
-                Ok(())
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                self.app_rule_error = Some(msg.clone());
-                Err(msg)
+                Err(err) => {
+                    let msg = format!("Invalid app rule `{token}`: {err}");
+                    self.app_rule_error = Some(msg.clone());
+                    return Err(msg);
+                }
             }
         }
+        for rule in parsed {
+            if !self.app_rules.contains(&rule) {
+                self.app_rules.push(rule);
+            }
+        }
+        self.app_rule_input.clear();
+        self.app_rule_error = None;
+        Ok(())
     }
 
     /// Parses `custom_slot_input` and merges it into `schedule_grid`.
@@ -251,6 +271,27 @@ impl EditorState {
         settings.validate().map_err(|err| err.to_string())?;
         Ok(settings)
     }
+}
+
+fn split_web_rule_entries(raw: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    for segment in raw.split([',', ';', '\n']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_keyword = trimmed.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("keyword:"));
+        if !is_keyword && trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            entries.extend(trimmed.split_ascii_whitespace());
+        } else {
+            entries.push(trimmed);
+        }
+    }
+    entries
+}
+
+fn split_app_rule_entries(raw: &str) -> Vec<&str> {
+    raw.split([',', ';', '\n']).map(str::trim).filter(|s| !s.is_empty()).collect()
 }
 
 fn format_editor_duration(secs: u32) -> String {
@@ -589,31 +630,40 @@ impl Default for FrozenFormState {
 }
 
 impl FrozenFormState {
-    /// Parses `allow_app_input` and appends it if valid and not already present, disarming confirmation.
+    /// Parses `allow_app_input` (supporting comma, semicolon, or newline separation)
+    /// and appends all valid rules not already present, disarming confirmation.
     pub fn add_allow_app(&mut self) -> Result<(), String> {
-        let trimmed = self.allow_app_input.trim();
-        if trimmed.is_empty() {
+        let entries = split_app_rule_entries(&self.allow_app_input);
+        if entries.is_empty() {
             let err = "enter an application rule (e.g. firefox, /usr/bin/firefox, flatpak:...)".to_owned();
             self.allow_app_error = Some(err.clone());
             return Err(err);
         }
-        match AppRule::from_str(trimmed) {
-            Ok(rule) => {
-                if !self.allow_apps.contains(&rule) {
-                    self.allow_apps.push(rule);
+        let mut parsed = Vec::with_capacity(entries.len());
+        for token in entries {
+            match AppRule::from_str(token) {
+                Ok(rule) => {
+                    if !parsed.contains(&rule) {
+                        parsed.push(rule);
+                    }
                 }
-                self.allow_app_input.clear();
-                self.allow_app_error = None;
-                self.validation_error = None;
-                self.confirm_armed = false;
-                Ok(())
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                self.allow_app_error = Some(msg.clone());
-                Err(msg)
+                Err(err) => {
+                    let msg = format!("Invalid app rule `{token}`: {err}");
+                    self.allow_app_error = Some(msg.clone());
+                    return Err(msg);
+                }
             }
         }
+        for rule in parsed {
+            if !self.allow_apps.contains(&rule) {
+                self.allow_apps.push(rule);
+            }
+        }
+        self.allow_app_input.clear();
+        self.allow_app_error = None;
+        self.validation_error = None;
+        self.confirm_armed = false;
+        Ok(())
     }
 
     /// Removes the allowed-app rule at `index` if in bounds, disarming confirmation.
@@ -694,6 +744,7 @@ pub enum Message {
 
     Navigate(Page),
     DismissBanner,
+    BannerExpired(u64),
 
     ToggleBlockDetails(BlockId),
     ToggleBlockEnabled(BlockId),
@@ -796,6 +847,7 @@ pub struct BastionApp {
     pub snapshot: Option<DaemonSnapshot>,
     pub connection_error: Option<String>,
     pub refreshing: bool,
+    poll_in_flight: bool,
     pub tray_handle: Option<TrayHandle>,
     pub last_tray_summary: Option<TraySummary>,
     pub tray_available: bool,
@@ -811,11 +863,13 @@ pub struct BastionApp {
     pub allowances: Vec<AllowanceStatus>,
     pub breaks: Vec<BreakStatus>,
     pub stats_loading: bool,
+    stats_poll_in_flight: bool,
     pub stats_error: Option<String>,
     pub skipping_break: Option<BlockId>,
     pub window_tracker: Arc<dyn ActiveWindowTracker>,
     pub polling_window: bool,
     pub banner: Option<Banner>,
+    banner_seq: u64,
 }
 
 fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
@@ -842,8 +896,6 @@ impl BastionApp {
     pub fn boot(socket: PathBuf, start_minimized: bool) -> (Self, Task<Message>) {
         let tray_supported = tray::IS_SUPPORTED;
         let open_window = !start_minimized || !tray_supported;
-        let banner = (start_minimized && !tray_supported)
-            .then(|| Banner::error("System tray is not supported on this platform; opened main window instead."));
         let mut app = Self {
             socket_path: socket,
             main_window: None,
@@ -851,6 +903,7 @@ impl BastionApp {
             snapshot: None,
             connection_error: None,
             refreshing: true,
+            poll_in_flight: true,
             tray_handle: None,
             last_tray_summary: None,
             tray_available: tray_supported,
@@ -866,14 +919,22 @@ impl BastionApp {
             allowances: Vec::new(),
             breaks: Vec::new(),
             stats_loading: false,
+            stats_poll_in_flight: false,
             stats_error: None,
             skipping_break: None,
             window_tracker: detect_window_tracker(),
             polling_window: false,
-            banner,
+            banner: None,
+            banner_seq: 0,
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
+        if start_minimized && !tray_supported {
+            tasks.push(app.set_banner(
+                BannerKind::Error,
+                "System tray is not supported on this platform; opened main window instead.",
+            ));
+        }
         if open_window {
             let (id, open_task) = window::open(main_window_settings());
             app.main_window = Some(id);
@@ -945,7 +1006,8 @@ impl BastionApp {
                 self.sync_tray_task()
             }
             Message::Tray(event) => self.handle_tray_event(event),
-            Message::PollTick | Message::RefreshRequested => self.refresh_all_for_active_page(),
+            Message::PollTick => self.refresh_all_for_active_page(false),
+            Message::RefreshRequested => self.refresh_all_for_active_page(true),
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
                 self.sync_tray_task()
@@ -953,10 +1015,21 @@ impl BastionApp {
             Message::QuitRequested => self.quit_task(),
             Message::Navigate(page) => {
                 self.page = page;
-                if page == Page::Stats && !self.stats_loading { self.fetch_stats_task() } else { Task::none() }
+                if page == Page::Stats && !self.stats_poll_in_flight {
+                    self.fetch_stats_task(true)
+                } else {
+                    Task::none()
+                }
             }
             Message::DismissBanner => {
+                self.banner_seq = self.banner_seq.wrapping_add(1);
                 self.banner = None;
+                Task::none()
+            }
+            Message::BannerExpired(seq) => {
+                if self.banner_seq == seq {
+                    self.banner = None;
+                }
                 Task::none()
             }
             Message::ToggleBlockDetails(id) => {
@@ -1095,6 +1168,7 @@ impl BastionApp {
     /// Applies a fetched snapshot or connection error and trims stale expanded-block state.
     pub fn apply_snapshot(&mut self, result: Result<DaemonSnapshot, String>) {
         self.refreshing = false;
+        self.poll_in_flight = false;
         let was_frozen_active = self.snapshot.as_ref().is_some_and(|s| s.status.frozen.active);
         match result {
             Ok(snapshot) => {
@@ -1180,14 +1254,34 @@ impl BastionApp {
         self.snapshot.as_ref()?.blocks.iter().find(|b| b.id == id)
     }
 
+    fn set_banner(&mut self, kind: BannerKind, text: impl Into<String>) -> Task<Message> {
+        self.banner_seq = self.banner_seq.wrapping_add(1);
+        let seq = self.banner_seq;
+        let ttl = match kind {
+            BannerKind::Success => BANNER_SUCCESS_TTL,
+            BannerKind::Error => BANNER_ERROR_TTL,
+        };
+        self.banner = Some(Banner { kind, message: text.into() });
+        Task::perform(
+            async move {
+                tokio::time::sleep(ttl).await;
+                seq
+            },
+            Message::BannerExpired,
+        )
+    }
+
     fn fetch_snapshot_task(&self) -> Task<Message> {
         let socket = self.socket_path.clone();
         Task::perform(async move { ipc_client::fetch_snapshot(&socket).await }, Message::SnapshotLoaded)
     }
 
-    fn fetch_stats_task(&mut self) -> Task<Message> {
-        self.stats_loading = true;
-        self.stats_error = None;
+    fn fetch_stats_task(&mut self, show_loading: bool) -> Task<Message> {
+        if show_loading {
+            self.stats_loading = true;
+            self.stats_error = None;
+        }
+        self.stats_poll_in_flight = true;
         let socket = self.socket_path.clone();
         let date = self.stats_date.clone();
         let query_date = Some(date.clone());
@@ -1196,14 +1290,19 @@ impl BastionApp {
         })
     }
 
-    fn refresh_all_for_active_page(&mut self) -> Task<Message> {
+    fn refresh_all_for_active_page(&mut self, show_loading: bool) -> Task<Message> {
         let mut tasks = Vec::new();
-        if !self.refreshing {
-            self.refreshing = true;
+        let snapshot_blocked = if show_loading { self.refreshing } else { self.poll_in_flight };
+        if !snapshot_blocked {
+            if show_loading {
+                self.refreshing = true;
+            }
+            self.poll_in_flight = true;
             tasks.push(self.fetch_snapshot_task());
         }
-        if self.page == Page::Stats && !self.stats_loading {
-            tasks.push(self.fetch_stats_task());
+        let stats_blocked = if show_loading { self.stats_loading } else { self.stats_poll_in_flight };
+        if self.page == Page::Stats && !stats_blocked {
+            tasks.push(self.fetch_stats_task(show_loading));
         }
         Task::batch(tasks)
     }
@@ -1268,6 +1367,7 @@ impl BastionApp {
                     return Task::none();
                 }
                 self.refreshing = true;
+                self.poll_in_flight = true;
                 self.fetch_snapshot_task()
             }
             TrayEvent::Quit => self.quit_task(),
@@ -1277,9 +1377,11 @@ impl BastionApp {
                 self.tray_handle = None;
                 self.last_tray_summary = None;
                 if self.start_minimized && self.main_window.is_none() {
-                    self.banner =
-                        Some(Banner::error(format!("System tray unavailable ({reason}); opened main window instead.")));
-                    self.open_main_window()
+                    let banner_task = self.set_banner(
+                        BannerKind::Error,
+                        format!("System tray unavailable ({reason}); opened main window instead."),
+                    );
+                    Task::batch([banner_task, self.open_main_window()])
                 } else {
                     Task::none()
                 }
@@ -1309,14 +1411,13 @@ impl BastionApp {
         match result {
             Ok(info) => {
                 let state_word = if info.settings.enabled { "enabled" } else { "disabled" };
-                self.banner = Some(Banner::success(format!("{verb} `{}` is now {state_word}.", info.settings.name)));
+                let banner_task = self
+                    .set_banner(BannerKind::Success, format!("{verb} `{}` is now {state_word}.", info.settings.name));
                 self.refreshing = true;
-                self.fetch_snapshot_task()
+                self.poll_in_flight = true;
+                Task::batch([banner_task, self.fetch_snapshot_task()])
             }
-            Err(err) => {
-                self.banner = Some(Banner::error(err));
-                Task::none()
-            }
+            Err(err) => self.set_banner(BannerKind::Error, err),
         }
     }
 
@@ -1416,11 +1517,13 @@ impl BastionApp {
         self.editor.saving = false;
         match result {
             Ok(info) => {
-                self.banner = Some(Banner::success(format!("Created block `{}`.", info.settings.name)));
+                let banner_task =
+                    self.set_banner(BannerKind::Success, format!("Created block `{}`.", info.settings.name));
                 self.editor = EditorState::new_blank();
                 self.page = Page::Blocks;
                 self.refreshing = true;
-                self.fetch_snapshot_task()
+                self.poll_in_flight = true;
+                Task::batch([banner_task, self.fetch_snapshot_task()])
             }
             Err(err) => {
                 self.editor.validation_error = Some(err);
@@ -1431,6 +1534,18 @@ impl BastionApp {
 
     fn submit_editor_save(&mut self) -> Task<Message> {
         if self.editor.saving {
+            return Task::none();
+        }
+        if !self.editor.web_rule_input.trim().is_empty()
+            && let Err(err) = self.editor.add_web_rule()
+        {
+            self.editor.validation_error = Some(err);
+            return Task::none();
+        }
+        if !self.editor.app_rule_input.trim().is_empty()
+            && let Err(err) = self.editor.add_app_rule()
+        {
+            self.editor.validation_error = Some(err);
             return Task::none();
         }
         let settings = match self.editor.build_settings() {
@@ -1464,11 +1579,13 @@ impl BastionApp {
         self.editor.saving = false;
         match result {
             Ok(info) => {
-                self.banner = Some(Banner::success(format!("Saved changes to `{}`.", info.settings.name)));
+                let banner_task =
+                    self.set_banner(BannerKind::Success, format!("Saved changes to `{}`.", info.settings.name));
                 self.editor = EditorState::new_blank();
                 self.page = Page::Blocks;
                 self.refreshing = true;
-                self.fetch_snapshot_task()
+                self.poll_in_flight = true;
+                Task::batch([banner_task, self.fetch_snapshot_task()])
             }
             Err(UpdateBlockError::ProofRequired(err)) => {
                 let requires_interactive_proof = self
@@ -1544,9 +1661,11 @@ impl BastionApp {
             Message::LockApplied(result) => match result {
                 Ok(info) => {
                     self.lock_dialog = None;
-                    self.banner = Some(Banner::success(format!("Locked block `{}`.", info.settings.name)));
+                    let banner_task =
+                        self.set_banner(BannerKind::Success, format!("Locked block `{}`.", info.settings.name));
                     self.refreshing = true;
-                    return self.fetch_snapshot_task();
+                    self.poll_in_flight = true;
+                    return Task::batch([banner_task, self.fetch_snapshot_task()]);
                 }
                 Err(err) => {
                     if let Some(dialog) = &mut self.lock_dialog {
@@ -1664,9 +1783,10 @@ impl BastionApp {
                         self.editor = EditorState::new_blank();
                         self.page = Page::Blocks;
                     }
-                    self.banner = Some(Banner::success(msg));
+                    let banner_task = self.set_banner(BannerKind::Success, msg);
                     self.refreshing = true;
-                    return self.fetch_snapshot_task();
+                    self.poll_in_flight = true;
+                    return Task::batch([banner_task, self.fetch_snapshot_task()]);
                 }
                 Err(err) => {
                     if let Some(dialog) = &mut self.proof_dialog {
@@ -1932,24 +2052,25 @@ impl BastionApp {
                 match result {
                     Ok(status) => {
                         self.frozen_form.validation_error = None;
-                        if status.active {
+                        let banner_task = if status.active {
                             let mode_str = status.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
-                            self.banner = Some(Banner::success(format!(
-                                "Frozen Turkey ({mode_str}) active for {}s.",
-                                status.remaining_secs
-                            )));
+                            self.set_banner(
+                                BannerKind::Success,
+                                format!("Frozen Turkey ({mode_str}) active for {}s.", status.remaining_secs),
+                            )
                         } else {
-                            self.banner = Some(Banner::success("Cleared Frozen Turkey session."));
-                        }
+                            self.set_banner(BannerKind::Success, "Cleared Frozen Turkey session.")
+                        };
                         if let Some(snap) = &mut self.snapshot {
                             snap.status.frozen = status;
                         }
                         self.refreshing = true;
-                        return self.fetch_snapshot_task();
+                        self.poll_in_flight = true;
+                        return Task::batch([banner_task, self.fetch_snapshot_task()]);
                     }
                     Err(err) => {
                         self.frozen_form.validation_error = Some(err.clone());
-                        self.banner = Some(Banner::error(err));
+                        return self.set_banner(BannerKind::Error, err);
                     }
                 }
             }
@@ -1995,7 +2116,7 @@ impl BastionApp {
         match message {
             Message::StatsPrevDay => {
                 self.stats_date = prev_date_str(&self.stats_date);
-                self.fetch_stats_task()
+                self.fetch_stats_task(true)
             }
             Message::StatsNextDay => {
                 let today = local_today_date();
@@ -2004,22 +2125,23 @@ impl BastionApp {
                     Task::none()
                 } else {
                     self.stats_date = next;
-                    self.fetch_stats_task()
+                    self.fetch_stats_task(true)
                 }
             }
             Message::StatsToday => {
                 self.stats_date = local_today_date();
-                self.fetch_stats_task()
+                self.fetch_stats_task(true)
             }
             Message::StatsRefresh => {
                 if self.stats_loading {
                     Task::none()
                 } else {
-                    self.fetch_stats_task()
+                    self.fetch_stats_task(true)
                 }
             }
             Message::StatsLoaded { date, result } => {
                 self.stats_loading = false;
+                self.stats_poll_in_flight = false;
                 if date == self.stats_date {
                     match result {
                         Ok(stats) => {
@@ -2042,23 +2164,21 @@ impl BastionApp {
                 }
                 match result {
                     Ok(status) => {
-                        self.banner = Some(Banner::success(format!("Skipped break for `{}`.", status.block_name)));
+                        let banner_task =
+                            self.set_banner(BannerKind::Success, format!("Skipped break for `{}`.", status.block_name));
                         if let Some(existing) = self.breaks.iter_mut().find(|b| b.block_id == status.block_id) {
                             *existing = status;
                         }
-                        self.refresh_all_for_active_page()
+                        Task::batch([banner_task, self.refresh_all_for_active_page(true)])
                     }
-                    Err(err) => {
-                        self.banner = Some(Banner::error(err));
-                        Task::none()
-                    }
+                    Err(err) => self.set_banner(BannerKind::Error, err),
                 }
             }
             Message::WindowPollTick => self.poll_active_window_task(),
             Message::WindowUsageReported(result) => {
                 self.polling_window = false;
                 match result {
-                    Ok(triggered) if !triggered.is_empty() => self.refresh_all_for_active_page(),
+                    Ok(triggered) if !triggered.is_empty() => self.refresh_all_for_active_page(false),
                     Ok(_) => Task::none(),
                     Err(err) => {
                         tracing::debug!(%err, "active window usage poll failed");
@@ -2192,6 +2312,7 @@ mod tests {
             snapshot: None,
             connection_error: None,
             refreshing: false,
+            poll_in_flight: false,
             tray_handle: None,
             last_tray_summary: None,
             tray_available: true,
@@ -2207,11 +2328,13 @@ mod tests {
             allowances: Vec::new(),
             breaks: Vec::new(),
             stats_loading: false,
+            stats_poll_in_flight: false,
             stats_error: None,
             skipping_break: None,
             window_tracker: Arc::new(NoopWindowTracker::new()),
             polling_window: false,
             banner: None,
+            banner_seq: 0,
         }
     }
 
@@ -3084,5 +3207,161 @@ mod tests {
         app.polling_window = true;
         let _ = app.update(Message::WindowUsageReported(Ok(vec![])));
         assert!(!app.polling_window);
+    }
+
+    #[test]
+    fn poll_tick_does_not_flicker_while_manual_refresh_sets_loading() {
+        let mut app = test_app();
+        app.page = Page::Stats;
+        app.stats_error = Some("transient error".to_owned());
+
+        // Background poll sets internal in-flight flags without touching UI loading flags or stats_error.
+        let _ = app.update(Message::PollTick);
+        assert!(!app.refreshing);
+        assert!(!app.stats_loading);
+        assert!(app.poll_in_flight);
+        assert!(app.stats_poll_in_flight);
+        assert_eq!(app.stats_error.as_deref(), Some("transient error"));
+
+        // Completing snapshot and stats clears in-flight flags and clears stats_error on Ok.
+        let snap = DaemonSnapshot { status: sample_status(0, 0, 0), blocks: vec![] };
+        app.apply_snapshot(Ok(snap));
+        assert!(!app.poll_in_flight);
+        assert!(!app.refreshing);
+
+        let date = app.stats_date.clone();
+        let _ = app.update(Message::StatsLoaded {
+            date: date.clone(),
+            result: Ok(StatsSnapshot {
+                report: DailyReport {
+                    date,
+                    total_site_secs: 0,
+                    total_app_secs: 0,
+                    sites: Vec::new(),
+                    apps: Vec::new(),
+                },
+                allowances: vec![],
+                breaks: vec![],
+            }),
+        });
+        assert!(!app.stats_poll_in_flight);
+        assert!(!app.stats_loading);
+        assert_eq!(app.stats_error, None);
+
+        // Manual RefreshRequested sets both UI loading flags and internal in-flight flags.
+        let _ = app.update(Message::RefreshRequested);
+        assert!(app.refreshing);
+        assert!(app.stats_loading);
+        assert!(app.poll_in_flight);
+        assert!(app.stats_poll_in_flight);
+    }
+
+    #[test]
+    fn multi_entry_web_and_app_rules_and_auto_flush_on_save() {
+        // Web rule splitting: comma, semicolon, newline, whitespace; preserves spaces in `keyword:`.
+        assert_eq!(
+            split_web_rule_entries(
+                "reddit.com, youtube.com; x.com\nnews.ycombinator.com\nkeyword:social media, foo.bar baz.org"
+            ),
+            vec![
+                "reddit.com",
+                "youtube.com",
+                "x.com",
+                "news.ycombinator.com",
+                "keyword:social media",
+                "foo.bar",
+                "baz.org",
+            ]
+        );
+
+        let mut editor = EditorState::new_blank();
+        editor.web_rule_input = "reddit.com, YOUTUBE.COM; reddit.com\nkeyword:social media".to_owned();
+        assert!(editor.add_web_rule().is_ok());
+        assert_eq!(editor.web_rule_input, "");
+        assert_eq!(editor.web_rule_error, None);
+        assert_eq!(
+            editor.web_rules,
+            vec![
+                WebRule::from_str("reddit.com").unwrap(),
+                WebRule::from_str("youtube.com").unwrap(),
+                WebRule::from_str("keyword:social media").unwrap(),
+            ]
+        );
+
+        // Invalid entry in batch fails without clearing input or appending partial rules.
+        editor.web_rule_input = "example.com, foo.*.com".to_owned();
+        let err = editor.add_web_rule().unwrap_err();
+        assert!(err.contains("foo.*.com"), "unexpected error: {err}");
+        assert_eq!(editor.web_rule_input, "example.com, foo.*.com");
+        assert_eq!(editor.web_rules.len(), 3);
+
+        // App rule splitting preserves spaces inside entries.
+        assert_eq!(
+            split_app_rule_entries("steam, /usr/bin/my app; discord\nslack"),
+            vec!["steam", "/usr/bin/my app", "discord", "slack"]
+        );
+
+        editor.app_rule_input = "steam, discord; steam".to_owned();
+        assert!(editor.add_app_rule().is_ok());
+        assert_eq!(editor.app_rule_input, "");
+        assert_eq!(editor.app_rules, vec![AppRule::from_str("steam").unwrap(), AppRule::from_str("discord").unwrap()]);
+
+        // FrozenFormState multi-app adding.
+        let mut frozen =
+            FrozenFormState { allow_app_input: "firefox, alacritty; firefox".to_owned(), ..FrozenFormState::default() };
+        assert!(frozen.add_allow_app().is_ok());
+        assert_eq!(
+            frozen.allow_apps,
+            vec![AppRule::from_str("firefox").unwrap(), AppRule::from_str("alacritty").unwrap()]
+        );
+
+        // Auto-flush on submit_editor_save: valid pending input is parsed before saving.
+        let mut app = test_app();
+        app.editor.name = "Focus".to_owned();
+        app.editor.web_rule_input = "reddit.com, x.com".to_owned();
+        app.editor.app_rule_input = "steam, discord".to_owned();
+        let _ = app.submit_editor_save();
+        assert!(app.editor.saving);
+        assert_eq!(app.editor.web_rule_input, "");
+        assert_eq!(app.editor.app_rule_input, "");
+        assert_eq!(app.editor.web_rules.len(), 2);
+        assert_eq!(app.editor.app_rules.len(), 2);
+
+        // Auto-flush aborts save if pending rule input is invalid.
+        let mut bad_app = test_app();
+        bad_app.editor.name = "Focus".to_owned();
+        bad_app.editor.web_rule_input = "foo.*.com".to_owned();
+        let _ = bad_app.submit_editor_save();
+        assert!(!bad_app.editor.saving);
+        assert!(bad_app.editor.validation_error.as_deref().unwrap().contains("foo.*.com"));
+    }
+
+    #[test]
+    fn banner_expired_clears_only_matching_sequence() {
+        let mut app = test_app();
+        let _ = app.set_banner(BannerKind::Success, "first");
+        let seq1 = app.banner_seq;
+        assert!(app.banner.is_some());
+
+        let _ = app.set_banner(BannerKind::Error, "second");
+        let seq2 = app.banner_seq;
+        assert_ne!(seq1, seq2);
+
+        // Stale expiration for first banner is ignored.
+        let _ = app.update(Message::BannerExpired(seq1));
+        assert_eq!(app.banner.as_ref().map(|b| b.message.as_str()), Some("second"));
+
+        // Matching expiration clears the active banner.
+        let _ = app.update(Message::BannerExpired(seq2));
+        assert!(app.banner.is_none());
+
+        // DismissBanner bumps banner_seq so an in-flight expiration cannot clear a newer banner.
+        let _ = app.set_banner(BannerKind::Success, "third");
+        let seq3 = app.banner_seq;
+        let _ = app.update(Message::DismissBanner);
+        assert!(app.banner.is_none());
+        assert_ne!(app.banner_seq, seq3);
+        let _ = app.update(Message::BannerExpired(seq3));
+        assert!(app.banner.is_none());
     }
 }

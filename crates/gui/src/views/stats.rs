@@ -14,12 +14,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let can_go_next = app.stats_date < today;
     let refresh_label = if app.stats_loading { "Loading..." } else { "Refresh" };
 
-    let header = row![
-        page_header(
-            "Stats & Breaks",
-            Some("Daily site and application usage, allowances, and Pomodoro break cycles".to_owned()),
-        ),
-        space::horizontal(),
+    let controls = row![
         button(text("Prev").size(13))
             .padding([8, 12])
             .style(theme::secondary_button_style)
@@ -41,7 +36,19 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
             .on_press_maybe((!app.stats_loading).then_some(Message::StatsRefresh)),
     ]
     .spacing(8)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(8);
+
+    let header = column![
+        page_header(
+            "Stats & Breaks",
+            Some("Daily site and application usage, allowances, and Pomodoro break cycles".to_owned()),
+        ),
+        controls,
+    ]
+    .spacing(12)
+    .width(Length::Fill);
 
     if app.snapshot.is_none() {
         return column![header, view_disconnected_card(app)].spacing(16).width(Length::Fill).into();
@@ -139,20 +146,22 @@ fn view_allowance_row(allowance: &AllowanceStatus) -> Element<'_, Message> {
     let ratio = progress_ratio(u64::from(allowance.used_secs), u64::from(allowance.daily_limit_secs));
     let bar_color = if allowance.exhausted { theme::RED_LOCKED } else { theme::ACCENT_BLUE };
 
-    let mut header = row![
+    let badge = if allowance.exhausted {
+        pill_badge("Exhausted", theme::RED_LOCKED)
+    } else {
+        pill_badge("Available", theme::GREEN_ACTIVE)
+    };
+
+    let header = row![
         text(&allowance.block_name).size(14).color(theme::TEXT_PRIMARY),
-        space::horizontal(),
         text(format!("{used} / {limit}")).size(13).font(Font::MONOSPACE).color(theme::TEXT_PRIMARY),
         text(format!("({remaining} remaining)")).size(12).color(theme::TEXT_MUTED),
+        badge,
     ]
     .spacing(10)
-    .align_y(Alignment::Center);
-
-    if allowance.exhausted {
-        header = header.push(pill_badge("Exhausted", theme::RED_LOCKED));
-    } else {
-        header = header.push(pill_badge("Available", theme::GREEN_ACTIVE));
-    }
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(6);
 
     container(
         column![header, progress_bar(0.0..=1.0, ratio).girth(8.0).style(theme::progress_bar_style(bar_color)),]

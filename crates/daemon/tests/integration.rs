@@ -1631,13 +1631,18 @@ async fn usage_reporting_daily_report_and_usage_range() {
 
     // Validation errors on invalid duration / target / date / range.
     let zero_dur = client
-        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 0 })
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "reddit.com".to_owned(),
+            url: None,
+            duration_secs: 0,
+        })
         .await
         .unwrap();
     assert!(matches!(zero_dur, Response::Error { error: ApiError::Stats { source: StatsError::InvalidDuration(0) } }));
 
     let empty_target = client
-        .call(&Request::ReportUsage { kind: UsageKind::App, target: "   ".to_owned(), duration_secs: 10 })
+        .call(&Request::ReportUsage { kind: UsageKind::App, target: "   ".to_owned(), url: None, duration_secs: 10 })
         .await
         .unwrap();
     assert!(matches!(empty_target, Response::Error { error: ApiError::Stats { source: StatsError::EmptyTarget } }));
@@ -1661,7 +1666,10 @@ async fn usage_reporting_daily_report_and_usage_range() {
         (UsageKind::App, "  steam ", 20),
         (UsageKind::App, "firefox", 30),
     ] {
-        let resp = client.call(&Request::ReportUsage { kind, target: target.to_owned(), duration_secs }).await.unwrap();
+        let resp = client
+            .call(&Request::ReportUsage { kind, target: target.to_owned(), url: None, duration_secs })
+            .await
+            .unwrap();
         assert_eq!(resp, Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: vec![] });
     }
 
@@ -1711,6 +1719,7 @@ async fn usage_reporting_daily_report_and_usage_range() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "end-to-end daily allowance lifecycle integration test")]
 async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_restart() {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("bastiond.sock");
@@ -1757,7 +1766,12 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
 
     // Record 30s -> still below 60s limit, not blocked.
     let resp = client
-        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "www.reddit.com".to_owned(), duration_secs: 30 })
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "www.reddit.com".to_owned(),
+            url: None,
+            duration_secs: 30,
+        })
         .await
         .unwrap();
     assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![] });
@@ -1779,7 +1793,12 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
 
     // Record another 30s -> allowance exhausted, block triggers immediately.
     let resp = client
-        .call(&Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 30 })
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "reddit.com".to_owned(),
+            url: None,
+            duration_secs: 30,
+        })
         .await
         .unwrap();
     assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![created.id] });

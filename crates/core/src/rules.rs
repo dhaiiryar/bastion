@@ -256,9 +256,16 @@ impl AppRule {
         match self {
             Self::ExePath(rule) => id.exe.is_some_and(|e| matches_exe_path(rule, e)),
             Self::ProcessName(rule) => {
-                let truncated_match = id.comm.len() == COMM_LEN && rule.starts_with(id.comm);
-                let exe_name_match = id.exe.and_then(Path::file_name).is_some_and(|file| file == rule.as_str());
-                id.comm == rule || truncated_match || exe_name_match
+                let truncated_match = id.comm.len() == COMM_LEN
+                    && rule.len() >= COMM_LEN
+                    && rule.is_char_boundary(COMM_LEN)
+                    && rule[..COMM_LEN].eq_ignore_ascii_case(id.comm);
+                let exe_name_match = id
+                    .exe
+                    .and_then(Path::file_name)
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|file| file.eq_ignore_ascii_case(rule));
+                id.comm.eq_ignore_ascii_case(rule) || truncated_match || exe_name_match
             }
             Self::Sha256(hex) => id.sha256.is_some_and(|h| h.eq_ignore_ascii_case(hex)),
             Self::Flatpak(app_id) => id.flatpak_id.is_some_and(|f| f == app_id),
@@ -742,7 +749,20 @@ mod tests {
         assert!(name.matches(None, "gnome-calculato"), "truncated comm");
         assert!(!name.matches(None, "gnome-calc"), "short names must match exactly");
         assert!(name.matches(Some(Path::new("/opt/x/gnome-calculator")), "other"));
-        assert!(!name.matches(None, "Gnome-Calculator"));
+        assert!(name.matches(None, "Gnome-Calculator"), "case-insensitive comm match");
+        assert!(name.matches(None, "Gnome-Calculato"), "case-insensitive truncated comm match");
+        assert!(name.matches(Some(Path::new("/opt/x/Gnome-Calculator")), "other"), "case-insensitive exe name match");
+
+        for (rule_str, app_id) in [("firefox", "Firefox"), ("steam", "Steam"), ("discord", "Discord")] {
+            let rule: AppRule = rule_str.parse().unwrap();
+            assert!(rule.matches(None, app_id), "expected {rule_str} to match {app_id}");
+        }
+
+        let desktop: AppRule = "desktop:org.mozilla.firefox.desktop".parse().unwrap();
+        assert!(
+            desktop
+                .matches_identity(&AppIdentity { desktop_id: Some("ORG.MOZILLA.FIREFOX"), ..AppIdentity::default() })
+        );
     }
 
     #[test]

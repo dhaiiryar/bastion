@@ -249,7 +249,7 @@ fn view_block_actions(block: &BlockInfo, skipping_break: Option<BlockId>) -> Ele
             .on_press(Message::OpenDeleteDialog(block.id)),
     );
 
-    actions.into()
+    actions.wrap().vertical_spacing(6).into()
 }
 
 fn view_expanded_details(block: &BlockInfo) -> Element<'_, Message> {

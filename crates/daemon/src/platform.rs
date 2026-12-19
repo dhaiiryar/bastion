@@ -282,6 +282,40 @@ mod imp {
     pub(super) fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
         Arc::new(LinuxWindowTracker::detect())
     }
+
+    pub(super) fn scan_running_app_identities(needs_sha256: bool) -> Vec<super::ScannedAppIdentity> {
+        let cache = needs_sha256.then(|| std::sync::Mutex::new(bastion_platform_linux::Sha256Cache::new()));
+        bastion_platform_linux::scan_running_processes_in(
+            std::path::Path::new("/proc"),
+            std::process::id(),
+            cache.as_ref(),
+        )
+        .into_iter()
+        .map(|id| super::ScannedAppIdentity {
+            exe: id.exe,
+            comm: id.comm,
+            sha256: id.sha256,
+            flatpak_id: id.flatpak_id,
+            snap_name: id.snap_name,
+            appimage_path: id.appimage_path,
+            desktop_id: id.desktop_id,
+        })
+        .collect()
+    }
+
+    pub(super) fn resolve_desktop_app_rules(rules: &[bastion_core::AppRule]) -> Vec<bastion_core::AppRule> {
+        let desktop_ids: Vec<String> = rules
+            .iter()
+            .filter_map(|rule| match rule {
+                bastion_core::AppRule::Desktop(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        if desktop_ids.is_empty() {
+            return Vec::new();
+        }
+        bastion_platform_linux::DesktopResolver::new().resolve_many(&desktop_ids)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -519,6 +553,14 @@ mod imp {
 
     pub(super) fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
         Arc::new(MacosWindowTracker::new())
+    }
+
+    pub(super) fn scan_running_app_identities(_needs_sha256: bool) -> Vec<super::ScannedAppIdentity> {
+        Vec::new()
+    }
+
+    pub(super) fn resolve_desktop_app_rules(_rules: &[bastion_core::AppRule]) -> Vec<bastion_core::AppRule> {
+        Vec::new()
     }
 }
 
@@ -785,6 +827,14 @@ mod imp {
 
     pub(super) fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
         Arc::new(WindowsWindowTracker::new())
+    }
+
+    pub(super) fn scan_running_app_identities(_needs_sha256: bool) -> Vec<super::ScannedAppIdentity> {
+        Vec::new()
+    }
+
+    pub(super) fn resolve_desktop_app_rules(_rules: &[bastion_core::AppRule]) -> Vec<bastion_core::AppRule> {
+        Vec::new()
     }
 }
 
@@ -1097,6 +1147,40 @@ pub(crate) fn init_window_tracker(args: &Args) -> Arc<dyn ActiveWindowTracker> {
         WindowTrackerMode::None => Arc::new(NoopWindowTracker::with_detail("disabled via --window-tracker none")),
         WindowTrackerMode::Auto => imp::detect_window_tracker(),
     }
+}
+
+/// Owned application identity returned by the daemon's running-process fallback scanner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ScannedAppIdentity {
+    pub(crate) exe: Option<PathBuf>,
+    pub(crate) comm: String,
+    pub(crate) sha256: Option<String>,
+    pub(crate) flatpak_id: Option<String>,
+    pub(crate) snap_name: Option<String>,
+    pub(crate) appimage_path: Option<PathBuf>,
+    pub(crate) desktop_id: Option<String>,
+}
+
+impl ScannedAppIdentity {
+    pub(crate) fn as_identity(&self) -> bastion_core::AppIdentity<'_> {
+        bastion_core::AppIdentity {
+            exe: self.exe.as_deref(),
+            comm: &self.comm,
+            sha256: self.sha256.as_deref(),
+            flatpak_id: self.flatpak_id.as_deref(),
+            snap_name: self.snap_name.as_deref(),
+            appimage_path: self.appimage_path.as_deref(),
+            desktop_id: self.desktop_id.as_deref(),
+        }
+    }
+}
+
+pub(crate) fn scan_running_app_identities(needs_sha256: bool) -> Vec<ScannedAppIdentity> {
+    imp::scan_running_app_identities(needs_sha256)
+}
+
+pub(crate) fn resolve_desktop_app_rules(rules: &[bastion_core::AppRule]) -> Vec<bastion_core::AppRule> {
+    imp::resolve_desktop_app_rules(rules)
 }
 
 #[cfg(test)]

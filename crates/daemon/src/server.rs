@@ -61,17 +61,17 @@ pub(crate) async fn sync_policy(
 ) -> Result<(), PlatformError> {
     let _apply_guard = apply_lock.lock().await;
     let _suppress = SuppressGuard::new(enforcers.tamper.as_ref());
-    let (snapshot, active_frozen, has_protections) = {
+    let (snapshot, needs_browser_policy, active_frozen, has_protections) = {
         let guard = state.lock().expect("daemon state mutex poisoned");
         let snapshot = guard.policy_snapshot();
+        let needs_browser_policy = guard.needs_browser_policy();
         let active_frozen = guard.active_frozen().cloned();
         let has_protections = guard.has_active_protections();
         if let Err(err) = guard.persist_clock_anchor() {
             warn!(error = %err, "failed to persist clock anchor");
         }
-        (snapshot, active_frozen, has_protections)
+        (snapshot, needs_browser_policy, active_frozen, has_protections)
     };
-    let has_active_web_blocks = snapshot.has_active_web_blocks();
     let web_ref = Arc::clone(&enforcers.web);
     let browser_ref = Arc::clone(&enforcers.browser_policy);
     let app_ref = Arc::clone(&enforcers.app);
@@ -79,7 +79,7 @@ pub(crate) async fn sync_policy(
     let session_locker_ref = Arc::clone(&enforcers.session_locker);
     tokio::task::spawn_blocking(move || {
         let web_apply = web_ref.apply(&snapshot);
-        let browser_apply = browser_ref.apply(has_active_web_blocks);
+        let browser_apply = browser_ref.apply(needs_browser_policy);
         let app_apply = app_ref.apply(&snapshot);
         let session_apply = session_locker_ref.apply(active_frozen.as_ref());
         if web_apply.is_err()
@@ -120,22 +120,22 @@ pub(crate) async fn repair_policy(
 ) -> Result<bool, PlatformError> {
     let _apply_guard = apply_lock.lock().await;
     let _suppress = SuppressGuard::new(enforcers.tamper.as_ref());
-    let (snapshot, has_protections) = {
+    let (snapshot, needs_browser_policy, has_protections) = {
         let guard = state.lock().expect("daemon state mutex poisoned");
         let snapshot = guard.policy_snapshot();
+        let needs_browser_policy = guard.needs_browser_policy();
         let has_protections = guard.has_active_protections();
         if let Err(err) = guard.persist_clock_anchor() {
             warn!(error = %err, "failed to persist clock anchor");
         }
-        (snapshot, has_protections)
+        (snapshot, needs_browser_policy, has_protections)
     };
-    let has_active_web_blocks = snapshot.has_active_web_blocks();
     let web_ref = Arc::clone(&enforcers.web);
     let browser_ref = Arc::clone(&enforcers.browser_policy);
     let tamper_ref = Arc::clone(&enforcers.tamper);
     tokio::task::spawn_blocking(move || {
         let web_repair = web_ref.repair(&snapshot);
-        let browser_repair = browser_ref.repair(has_active_web_blocks);
+        let browser_repair = browser_ref.repair(needs_browser_policy);
         if web_repair.is_err()
             && let Err(err) = &browser_repair
         {

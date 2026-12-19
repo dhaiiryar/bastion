@@ -26,7 +26,8 @@ use bastion_platform::{PlatformError, WebBlocker, WebEnforcerKind, WebEnforcerSt
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 pub use app_identity::{
-    OwnedAppIdentity, ProcessKiller, Sha256Cache, SignalProcessKiller, inspect_process_in, sweep_blocked_processes_in,
+    OwnedAppIdentity, ProcessKiller, Sha256Cache, SignalProcessKiller, inspect_process_in, scan_running_processes_in,
+    sweep_blocked_processes_in,
 };
 pub use app_policy::{CompiledAppPolicy, is_essential_system_binary};
 pub use browser_policy::{

@@ -377,7 +377,7 @@ pub async fn report_usage(
     target: String,
     duration_secs: u32,
 ) -> Result<(u32, Vec<BlockId>), String> {
-    call_once(socket_path, &Request::ReportUsage { kind, target, duration_secs }, |resp| match resp {
+    call_once(socket_path, &Request::ReportUsage { kind, target, url: None, duration_secs }, |resp| match resp {
         Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
         other => unexpected(other),
     })
@@ -812,6 +812,7 @@ mod unix_tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "comprehensive IPC round-trip test for stats and usage reporting")]
     async fn stats_allowances_breaks_and_usage_reporting_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let block_id = Uuid::from_u128(55);
@@ -904,7 +905,12 @@ mod unix_tests {
         let srv = spawn_mock_server(&sock, move |req| async move {
             assert_eq!(
                 req,
-                Request::ReportUsage { kind: UsageKind::App, target: "firefox".to_owned(), duration_secs: 5 }
+                Request::ReportUsage {
+                    kind: UsageKind::App,
+                    target: "firefox".to_owned(),
+                    url: None,
+                    duration_secs: 5
+                }
             );
             vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]
         });

@@ -49,6 +49,7 @@ pub struct DaemonState {
     clock: Arc<ClockTracker>,
     heartbeat: Arc<Mutex<HeartbeatTracker>>,
     heartbeat_enforcement_enabled: bool,
+    last_external_window_report: Option<Instant>,
 }
 
 impl DaemonState {
@@ -99,6 +100,7 @@ impl DaemonState {
             clock,
             heartbeat: Arc::new(Mutex::new(HeartbeatTracker::new(heartbeat_config))),
             heartbeat_enforcement_enabled,
+            last_external_window_report: None,
         })
     }
 
@@ -274,6 +276,35 @@ impl DaemonState {
         self.policy_snapshot().has_active_web_blocks()
     }
 
+    /// Returns `true` when browser policy / NMH manifests must be installed.
+    ///
+    /// Includes active web blocks that are currently unblocked due to remaining
+    /// daily allowance or a Pomodoro break so the extension stays connected to
+    /// report usage and enforce immediately when the allowance is exhausted.
+    pub fn needs_browser_policy(&self) -> bool {
+        if self.has_active_web_blocks() {
+            return true;
+        }
+        let local = self.clock.effective_local();
+        self.blocks.values().any(|block| block.is_active(local) && !block.settings.web_rules.is_empty())
+    }
+
+    pub fn active_allowance_app_blocks(&self) -> Vec<(BlockId, Vec<bastion_core::AppRule>)> {
+        let local = self.clock.effective_local();
+        self.blocks
+            .values()
+            .filter(|block| {
+                block.is_active(local) && block.settings.allowance.is_some() && !block.settings.app_rules.is_empty()
+            })
+            .map(|block| (block.id, block.settings.app_rules.clone()))
+            .collect()
+    }
+
+    pub fn should_run_proc_allowance_fallback(&self, max_external_age: Duration) -> bool {
+        let external_stale = self.last_external_window_report.is_none_or(|ts| ts.elapsed() > max_external_age);
+        external_stale && !self.active_allowance_app_blocks().is_empty()
+    }
+
     pub fn policy_snapshot(&self) -> PolicySnapshot {
         let ctx = self.now_context();
         let blocks: Vec<Block> = self.blocks.values().cloned().collect();
@@ -371,8 +402,8 @@ impl DaemonState {
             Request::CheckLogin { username, uid, service } => {
                 Ok((self.handle_check_login(&username, uid, service.as_deref()), false))
             }
-            Request::ReportUsage { kind, target, duration_secs } => {
-                self.handle_report_usage(kind, &target, duration_secs)
+            Request::ReportUsage { kind, target, url, duration_secs } => {
+                self.handle_report_usage(kind, &target, url.as_deref(), duration_secs)
             }
             Request::ReportWindowUsage { window, duration_secs } => {
                 self.handle_report_window_usage(&window, duration_secs)
@@ -638,7 +669,72 @@ impl DaemonState {
             appimage_path,
             desktop_id: app_id,
         };
-        self.record_usage_internal(UsageKind::App, &normalized_target, Some(&identity), duration_secs, &today, local)
+        self.record_usage_internal(
+            UsageKind::App,
+            &normalized_target,
+            None,
+            Some(&identity),
+            duration_secs,
+            &today,
+            local,
+        )
+    }
+
+    pub fn record_scanned_allowance_usage(
+        &mut self,
+        identities: &[AppIdentity<'_>],
+        resolved_rules: &HashMap<BlockId, Vec<bastion_core::AppRule>>,
+        duration_secs: u32,
+    ) -> Result<Vec<BlockId>, ApiError> {
+        validate_usage_duration(duration_secs)?;
+        let today = self.ensure_current_allowance_date();
+        let local = self.clock.effective_local();
+
+        let mut matching_blocks: Vec<(BlockId, u32)> = Vec::new();
+        let mut matched_targets = std::collections::BTreeSet::new();
+
+        for block in self.blocks.values() {
+            if !block.is_active(local) || block.settings.app_rules.is_empty() {
+                continue;
+            }
+            let Some(allowance) = block.settings.allowance else {
+                continue;
+            };
+            let extra_rules = resolved_rules.get(&block.id).map_or(&[][..], Vec::as_slice);
+            let mut block_matched = false;
+            for id in identities {
+                if block.settings.blocks_app_identity(id) || extra_rules.iter().any(|rule| rule.matches_identity(id)) {
+                    block_matched = true;
+                    if let Ok(target) = normalize_app_target(id.comm) {
+                        matched_targets.insert(target);
+                    }
+                }
+            }
+            if block_matched {
+                matching_blocks.push((block.id, allowance.daily_limit_secs));
+            }
+        }
+        matching_blocks.sort_by_key(|(id, _)| *id);
+
+        for target in matched_targets {
+            self.store
+                .add_usage(&today, UsageKind::App, &target, duration_secs)
+                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        }
+
+        let mut triggered_blocks = Vec::new();
+        for (block_id, daily_limit_secs) in matching_blocks {
+            let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
+            let new_used = self
+                .store
+                .add_allowance_usage(block_id, &today, duration_secs)
+                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.allowance_usage.insert(block_id, new_used);
+            if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
+                triggered_blocks.push(block_id);
+            }
+        }
+        Ok(triggered_blocks)
     }
 
     fn handle_report_window_usage(
@@ -646,6 +742,7 @@ impl DaemonState {
         window: &ActiveWindow,
         duration_secs: u32,
     ) -> Result<(Response, bool), ApiError> {
+        self.last_external_window_report = Some(Instant::now());
         let triggered_blocks = self.record_active_window_usage(window, duration_secs)?;
         let mutated = !triggered_blocks.is_empty();
         Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
@@ -655,6 +752,7 @@ impl DaemonState {
         &mut self,
         kind: UsageKind,
         target: &str,
+        url: Option<&str>,
         duration_secs: u32,
     ) -> Result<(Response, bool), ApiError> {
         validate_usage_duration(duration_secs)?;
@@ -662,6 +760,7 @@ impl DaemonState {
             UsageKind::Site => normalize_site_target(target)?,
             UsageKind::App => normalize_app_target(target)?,
         };
+        let normalized_url = non_empty_trimmed(url);
         let today = self.ensure_current_allowance_date();
         let local = self.clock.effective_local();
 
@@ -681,18 +780,20 @@ impl DaemonState {
                 appimage_path,
                 desktop_id: Some(normalized_target.as_str()),
             };
-            self.record_usage_internal(kind, &normalized_target, Some(&identity), duration_secs, &today, local)?
+            self.record_usage_internal(kind, &normalized_target, None, Some(&identity), duration_secs, &today, local)?
         } else {
-            self.record_usage_internal(kind, &normalized_target, None, duration_secs, &today, local)?
+            self.record_usage_internal(kind, &normalized_target, normalized_url, None, duration_secs, &today, local)?
         };
         let mutated = !triggered_blocks.is_empty();
         Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal helper shared by site, app, and window usage reporting")]
     fn record_usage_internal(
         &mut self,
         kind: UsageKind,
         normalized_target: &str,
+        url: Option<&str>,
         app_identity: Option<&AppIdentity<'_>>,
         duration_secs: u32,
         today: &str,
@@ -711,7 +812,10 @@ impl DaemonState {
                 continue;
             };
             let matches = match kind {
-                UsageKind::Site => block.settings.blocks_domain(normalized_target),
+                UsageKind::Site => match url {
+                    Some(u) => block.settings.blocks_url(u),
+                    None => block.settings.blocks_domain(normalized_target),
+                },
                 UsageKind::App => app_identity.is_some_and(|id| block.settings.blocks_app_identity(id)),
             };
             if matches {
@@ -1604,5 +1708,164 @@ mod tests {
             handle_req(&mut state, Request::ReportWindowUsage { window: empty_window, duration_secs: 10 });
         assert!(!mutated);
         assert!(matches!(err_resp, Response::Error { error: ApiError::Stats { .. } }));
+    }
+
+    #[test]
+    fn needs_browser_policy_true_for_active_web_allowance_with_remaining_budget() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-browser-policy.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock = Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-bp".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-bp".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        assert!(!state.needs_browser_policy());
+
+        let mut settings = BlockSettings::new("youtube-allowance");
+        settings.web_rules = vec!["youtube.com".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 600 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
+        assert!(matches!(resp, Response::Block(_)));
+
+        // Remaining allowance keeps policy_snapshot().has_active_web_blocks() false,
+        // yet browser policy must still be active so the extension can track usage.
+        assert!(!state.policy_snapshot().has_active_web_blocks());
+        assert!(state.needs_browser_policy());
+    }
+
+    #[test]
+    fn report_usage_matches_full_url_for_path_rule_allowance() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-url-allowance.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock = Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-url".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-url".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut settings = BlockSettings::new("shorts-limit");
+        settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
+        let Response::Block(shorts_block) = resp else {
+            panic!("expected shorts block");
+        };
+
+        // Regular watch URL must NOT consume the youtube.com/shorts path-rule allowance.
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/watch?v=1".to_owned()),
+                duration_secs: 30,
+            },
+        );
+        assert!(!mutated);
+        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![] });
+        assert!(
+            !state
+                .policy_snapshot()
+                .blocking_blocks_for_url("https://youtube.com/shorts/abc")
+                .iter()
+                .any(|b| b.id == shorts_block.id)
+        );
+
+        // Matching /shorts URL consumes allowance and triggers enforcement when exhausted.
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/shorts/abc".to_owned()),
+                duration_secs: 30,
+            },
+        );
+        assert!(mutated);
+        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![shorts_block.id] });
+        assert!(
+            state
+                .policy_snapshot()
+                .blocking_blocks_for_url("https://youtube.com/shorts/abc")
+                .iter()
+                .any(|b| b.id == shorts_block.id)
+        );
+    }
+
+    #[test]
+    fn record_active_window_usage_matches_capitalized_app_id_case_insensitively() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-case-win.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-case".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-case".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut settings = BlockSettings::new("firefox-limit");
+        settings.app_rules = vec!["firefox".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 20 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
+        let Response::Block(block) = resp else {
+            panic!("expected block");
+        };
+
+        let window = ActiveWindow {
+            app_id: "Firefox".to_owned(),
+            process_name: None,
+            exe_path: None,
+            title: Some("Home".to_owned()),
+        };
+        let triggered = state.record_active_window_usage(&window, 20).expect("record window usage");
+        assert_eq!(triggered, vec![block.id]);
+    }
+
+    #[test]
+    fn record_scanned_allowance_usage_deduplicates_per_block_and_triggers_on_exhaustion() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state-scan-dedup.db");
+        let store = Store::open(&db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(1_800_000_000, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-scan".to_owned(), None));
+        let mut state =
+            DaemonState::load_with_config(store, "boot-scan".to_owned(), clock, HeartbeatConfig::default(), false)
+                .expect("load state");
+
+        let mut settings = BlockSettings::new("steam-limit");
+        settings.app_rules = vec!["steam".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 10 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
+        let Response::Block(block) = resp else {
+            panic!("expected block");
+        };
+
+        let identities = [
+            AppIdentity { comm: "Steam", ..AppIdentity::default() },
+            AppIdentity { comm: "steam", ..AppIdentity::default() },
+            AppIdentity { comm: "STEAM", ..AppIdentity::default() },
+        ];
+        let resolved = HashMap::new();
+
+        // Three worker processes must only credit 5s once per tick, not 15s.
+        let triggered = state.record_scanned_allowance_usage(&identities, &resolved, 5).expect("first scan");
+        assert_eq!(triggered, [] as [BlockId; 0]);
+        assert_eq!(state.allowance_usage.get(&block.id).copied(), Some(5));
+
+        // Second tick crosses 10s limit and triggers enforcement.
+        let triggered = state.record_scanned_allowance_usage(&identities, &resolved, 5).expect("second scan");
+        assert_eq!(triggered, vec![block.id]);
+        assert_eq!(state.allowance_usage.get(&block.id).copied(), Some(10));
+
+        // Before any external window report arrives, the /proc fallback is active.
+        assert!(state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
+        let window = ActiveWindow { app_id: "other".to_owned(), process_name: None, exe_path: None, title: None };
+        let _ = handle_req(&mut state, Request::ReportWindowUsage { window, duration_secs: 5 });
+        assert!(!state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
     }
 }
