@@ -1,4 +1,4 @@
-//! Linux browser managed policy and native messaging host installation.
+//! Linux browser native messaging host installation and legacy managed policy cleanup.
 
 use std::fs;
 use std::io::Write as _;
@@ -65,7 +65,8 @@ impl Default for BrowserPolicyConfig {
     }
 }
 
-/// Linux [`BrowserPolicyEnforcer`] managing Chromium-family and Firefox policy and NMH files.
+/// Linux [`BrowserPolicyEnforcer`] managing Chromium-family and Firefox NMH manifests
+/// and cleaning up legacy Bastion enterprise managed policy files.
 #[derive(Debug)]
 pub struct LinuxBrowserPolicyEnforcer {
     config: BrowserPolicyConfig,
@@ -113,25 +114,22 @@ impl LinuxBrowserPolicyEnforcer {
                 for nmh_path in firefox_nmh_paths(&self.config.root_dir, &nmh_filename) {
                     write_json_atomically(&nmh_path, &nmh_value)?;
                 }
-                let policy_path = firefox_policy_path(&self.config.root_dir);
-                self.merge_firefox_policy(&policy_path)?;
-            } else {
-                if let Some(nmh_value) = self.render_chromium_nmh() {
-                    let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
-                    write_json_atomically(&nmh_path, &nmh_value)?;
-                }
-                let policy_path = chromium_policy_path(&self.config.root_dir, browser);
-                let policy_value = self.render_chromium_policy();
-                write_json_atomically(&policy_path, &policy_value)?;
+            } else if let Some(nmh_value) = self.render_chromium_nmh() {
+                let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
+                write_json_atomically(&nmh_path, &nmh_value)?;
             }
         }
+
+        // Remove any legacy Bastion enterprise managed policy files so upgrading users
+        // immediately drop "Managed by your organization" banners and policy locks.
+        self.cleanup_legacy_policies()?;
 
         *self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner) = targets;
         self.active.store(true, Ordering::Release);
         Ok(())
     }
 
-    fn remove_policies(&self) -> Result<(), PlatformError> {
+    fn cleanup_legacy_policies(&self) -> Result<(), PlatformError> {
         for browser in ALL_BROWSERS {
             if browser == BrowserKind::Firefox {
                 let policy_path = firefox_policy_path(&self.config.root_dir);
@@ -141,6 +139,11 @@ impl LinuxBrowserPolicyEnforcer {
                 remove_file_if_exists(&policy_path)?;
             }
         }
+        Ok(())
+    }
+
+    fn remove_policies(&self) -> Result<(), PlatformError> {
+        self.cleanup_legacy_policies()?;
 
         self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.active.store(false, Ordering::Release);
@@ -168,113 +171,30 @@ impl LinuxBrowserPolicyEnforcer {
         })
     }
 
-    fn render_chromium_policy(&self) -> Value {
-        let mut root = Map::new();
-        root.insert("DnsOverHttpsMode".to_owned(), Value::String("off".to_owned()));
-        root.insert("IncognitoModeAvailability".to_owned(), json!(1));
-        root.insert("URLBlocklist".to_owned(), json!(["chrome://extensions"]));
-
-        if let Some(ext_id) = self.config.chromium_extension_id.as_deref() {
-            let mut ext_settings = Map::new();
-            if let Some(update_url) = self.config.chromium_update_url.as_deref() {
-                root.insert("ExtensionInstallForcelist".to_owned(), json!([format!("{ext_id};{update_url}")]));
-                ext_settings.insert(
-                    ext_id.to_owned(),
-                    json!({
-                        "installation_mode": "force_installed",
-                        "update_url": update_url,
-                    }),
-                );
+    fn has_legacy_policy(&self) -> bool {
+        ALL_BROWSERS.iter().any(|&browser| {
+            if browser == BrowserKind::Firefox {
+                self.firefox_has_legacy_bastion_keys(&firefox_policy_path(&self.config.root_dir))
             } else {
-                ext_settings.insert(
-                    ext_id.to_owned(),
-                    json!({
-                        "installation_mode": "normal_installed",
-                    }),
-                );
+                chromium_policy_path(&self.config.root_dir, browser).exists()
             }
-            root.insert("ExtensionSettings".to_owned(), Value::Object(ext_settings));
-        }
-
-        Value::Object(root)
+        })
     }
 
-    fn merge_firefox_policy(&self, path: &Path) -> Result<(), PlatformError> {
-        let mut root = match read_json_object_if_exists(path)? {
-            Some(map) => map,
-            None => Map::new(),
+    fn firefox_has_legacy_bastion_keys(&self, path: &Path) -> bool {
+        let Ok(Some(root)) = read_json_object_if_exists(path) else {
+            return false;
+        };
+        let Some(policies) = root.get("policies").and_then(Value::as_object) else {
+            return false;
         };
 
-        let policies_val = root.entry("policies".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-        let policies = policies_val
-            .as_object_mut()
-            .ok_or_else(|| invalid_json_error(path, "expected `policies` field to be a JSON object"))?;
-
-        policies.insert("DNSOverHTTPS".to_owned(), json!({ "Enabled": false, "Locked": true }));
-        policies.insert("BlockAboutAddons".to_owned(), Value::Bool(true));
-
-        let ext_settings_val =
-            policies.entry("ExtensionSettings".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-        let ext_settings = ext_settings_val
-            .as_object_mut()
-            .ok_or_else(|| invalid_json_error(path, "expected `policies.ExtensionSettings` to be a JSON object"))?;
-
-        let ext_entry = self.expected_firefox_extension_entry();
-        ext_settings.insert(self.config.firefox_extension_id.clone(), ext_entry);
-
-        write_json_atomically(path, &Value::Object(root))
-    }
-
-    fn expected_firefox_extension_entry(&self) -> Value {
-        match self.config.firefox_install_url.as_deref() {
-            Some(url) => json!({
-                "installation_mode": "force_installed",
-                "install_url": url,
-                "private_browsing": true,
-            }),
-            None => json!({
-                "private_browsing": true,
-            }),
-        }
-    }
-
-    fn chromium_policy_needs_repair(&self, path: &Path) -> bool {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return true;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&contents) else {
-            return true;
-        };
-        value != self.render_chromium_policy()
-    }
-
-    fn firefox_policy_needs_repair(&self, path: &Path) -> (bool, bool) {
-        let root = match read_json_object_if_exists(path) {
-            Ok(Some(map)) => map,
-            Ok(None) => return (true, false),
-            Err(_) => return (true, true),
-        };
-
-        let Some(policies_val) = root.get("policies") else {
-            return (true, false);
-        };
-        let Some(policies) = policies_val.as_object() else {
-            return (true, true);
-        };
-
-        let doh_ok = policies.get("DNSOverHTTPS") == Some(&json!({ "Enabled": false, "Locked": true }));
-        let addons_ok = policies.get("BlockAboutAddons") == Some(&Value::Bool(true));
-
-        let Some(ext_settings_val) = policies.get("ExtensionSettings") else {
-            return (true, false);
-        };
-        let Some(ext_settings) = ext_settings_val.as_object() else {
-            return (true, true);
-        };
-        let ext_ok =
-            ext_settings.get(&self.config.firefox_extension_id) == Some(&self.expected_firefox_extension_entry());
-
-        (!(doh_ok && addons_ok && ext_ok), false)
+        policies.contains_key("DNSOverHTTPS")
+            || policies.contains_key("BlockAboutAddons")
+            || policies
+                .get("ExtensionSettings")
+                .and_then(Value::as_object)
+                .is_some_and(|ext_settings| ext_settings.contains_key(&self.config.firefox_extension_id))
     }
 
     fn unmerge_firefox_policy(&self, path: &Path) -> Result<(), PlatformError> {
@@ -359,22 +279,29 @@ impl BrowserPolicyEnforcer for LinuxBrowserPolicyEnforcer {
 
         let _guard = self.op_lock.lock().expect("browser policy enforcer op lock poisoned");
         let targets = self.resolve_targets();
-        let mut needs_repair = false;
+        let nmh_filename = format!("{}.json", self.config.nmh_host_name);
+        let mut needs_repair = self.has_legacy_policy();
 
-        for browser in targets {
-            if browser == BrowserKind::Firefox {
-                let policy_path = firefox_policy_path(&self.config.root_dir);
-                let (repair_ff, corrupt_ff) = self.firefox_policy_needs_repair(&policy_path);
-                if corrupt_ff {
-                    remove_file_if_exists(&policy_path)?;
+        if !needs_repair {
+            let chromium_nmh = self.render_chromium_nmh();
+            let firefox_nmh = self.render_firefox_nmh();
+
+            for browser in targets {
+                if browser == BrowserKind::Firefox {
+                    for nmh_path in firefox_nmh_paths(&self.config.root_dir, &nmh_filename) {
+                        if !json_file_matches(&nmh_path, &firefox_nmh) {
+                            needs_repair = true;
+                            break;
+                        }
+                    }
+                } else if let Some(ref expected) = chromium_nmh {
+                    let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
+                    if !json_file_matches(&nmh_path, expected) {
+                        needs_repair = true;
+                    }
                 }
-                if repair_ff {
-                    needs_repair = true;
-                }
-            } else {
-                let policy_path = chromium_policy_path(&self.config.root_dir, browser);
-                if self.chromium_policy_needs_repair(&policy_path) {
-                    needs_repair = true;
+                if needs_repair {
+                    break;
                 }
             }
         }
@@ -391,17 +318,17 @@ impl BrowserPolicyEnforcer for LinuxBrowserPolicyEnforcer {
         if !self.active.load(Ordering::Acquire) {
             return Vec::new();
         }
+        let nmh_filename = format!("{}.json", self.config.nmh_host_name);
         let browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner);
-        browsers
-            .iter()
-            .map(|&browser| {
-                if browser == BrowserKind::Firefox {
-                    firefox_policy_path(&self.config.root_dir)
-                } else {
-                    chromium_policy_path(&self.config.root_dir, browser)
-                }
-            })
-            .collect()
+        let mut paths = Vec::new();
+        for &browser in browsers.iter() {
+            if browser == BrowserKind::Firefox {
+                paths.extend(firefox_nmh_paths(&self.config.root_dir, &nmh_filename));
+            } else if self.config.chromium_extension_id.is_some() {
+                paths.push(chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename));
+            }
+        }
+        paths
     }
 
     fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
@@ -467,6 +394,16 @@ fn is_browser_present(root_dir: &Path, browser: BrowserKind) -> bool {
     }) || opt_paths.iter().any(|subpath| root_dir.join(subpath).exists())
 }
 
+fn json_file_matches(path: &Path, expected: &Value) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+        return false;
+    };
+    value == *expected
+}
+
 fn read_json_object_if_exists(path: &Path) -> Result<Option<Map<String, Value>>, PlatformError> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
@@ -530,38 +467,26 @@ mod tests {
     }
 
     #[test]
-    fn chromium_policy_and_nmh_generation_and_cleanup() {
+    fn apply_installs_nmh_only_without_managed_policy_files() {
         let dir = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(dir.path().join("usr/lib64")).expect("create lib64");
         let mut config = test_config(dir.path());
         config.chromium_update_url = Some("https://clients2.google.com/service/update2/crx".to_owned());
 
         let enforcer = LinuxBrowserPolicyEnforcer::new(config);
-        enforcer.apply(true).expect("apply policies");
+        enforcer.apply(true).expect("apply nmh manifests");
 
         let status = enforcer.status();
         assert!(status.active);
         assert_eq!(status.managed_browsers, ALL_BROWSERS.to_vec());
 
-        let chrome_policy_path = dir.path().join("etc/opt/chrome/policies/managed/bastion.json");
-        let chrome_policy: Value =
-            serde_json::from_str(&fs::read_to_string(&chrome_policy_path).expect("read policy")).expect("parse policy");
-        assert_eq!(
-            chrome_policy,
-            json!({
-                "DnsOverHttpsMode": "off",
-                "IncognitoModeAvailability": 1,
-                "URLBlocklist": ["chrome://extensions"],
-                "ExtensionInstallForcelist": [
-                    format!("{DEFAULT_CHROMIUM_EXTENSION_ID};https://clients2.google.com/service/update2/crx")
-                ],
-                "ExtensionSettings": {
-                    DEFAULT_CHROMIUM_EXTENSION_ID: {
-                        "installation_mode": "force_installed",
-                        "update_url": "https://clients2.google.com/service/update2/crx",
-                    }
-                }
-            })
-        );
+        // No Chromium managed policies or Firefox policies.json are created.
+        for browser in
+            [BrowserKind::Chrome, BrowserKind::Chromium, BrowserKind::Brave, BrowserKind::Edge, BrowserKind::Vivaldi]
+        {
+            assert!(!chromium_policy_path(dir.path(), browser).exists());
+        }
+        assert!(!firefox_policy_path(dir.path()).exists());
 
         let brave_nmh_path = dir.path().join("etc/brave/native-messaging-hosts/com.bastion.nmh.json");
         let brave_nmh: Value =
@@ -577,74 +502,50 @@ mod tests {
             })
         );
 
+        let ff_nmh_lib = dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
+        let ff_nmh_lib64 = dir.path().join("usr/lib64/mozilla/native-messaging-hosts/com.bastion.nmh.json");
+        let ff_nmh: Value =
+            serde_json::from_str(&fs::read_to_string(&ff_nmh_lib).expect("read ff nmh")).expect("parse ff nmh");
+        assert_eq!(
+            ff_nmh,
+            json!({
+                "name": DEFAULT_NMH_HOST_NAME,
+                "description": "Bastion native messaging host",
+                "path": DEFAULT_NMH_BINARY_PATH,
+                "type": "stdio",
+                "allowed_extensions": [DEFAULT_FIREFOX_EXTENSION_ID],
+            })
+        );
+        assert!(ff_nmh_lib64.exists());
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&chrome_policy_path).expect("metadata").permissions().mode() & 0o777;
+            let mode = fs::metadata(&brave_nmh_path).expect("metadata").permissions().mode() & 0o777;
             assert_eq!(mode, 0o644);
         }
 
-        // Shutdown removes Chromium bastion.json files while preserving NMH manifests.
+        // Shutdown clears active state while preserving NMH manifests.
         enforcer.shutdown().expect("shutdown");
         assert!(!enforcer.status().active);
         assert_eq!(enforcer.status().managed_browsers, Vec::new());
-        assert!(!chrome_policy_path.exists());
-        assert!(!dir.path().join("etc/chromium/policies/managed/bastion.json").exists());
-        assert!(!dir.path().join("etc/brave/policies/managed/bastion.json").exists());
-        assert!(!dir.path().join("etc/opt/edge/policies/managed/bastion.json").exists());
-        assert!(!dir.path().join("etc/vivaldi/policies/managed/bastion.json").exists());
         assert!(brave_nmh_path.exists());
+        assert!(ff_nmh_lib.exists());
+        assert!(ff_nmh_lib64.exists());
     }
 
     #[test]
-    fn chromium_normal_installed_when_no_update_url() {
+    fn apply_cleans_up_legacy_chromium_and_firefox_policies_preserving_third_party_keys() {
         let dir = TempDir::new().expect("create temp dir");
-        let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
-        enforcer.apply(true).expect("apply");
+        let chrome_policy_path = chromium_policy_path(dir.path(), BrowserKind::Chrome);
+        fs::create_dir_all(chrome_policy_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&chrome_policy_path, "{ \"DnsOverHttpsMode\": \"off\" }\n").expect("seed chrome policy");
 
-        let policy: Value = serde_json::from_str(
-            &fs::read_to_string(dir.path().join("etc/chromium/policies/managed/bastion.json")).expect("read"),
-        )
-        .expect("parse");
-        assert!(policy.get("ExtensionInstallForcelist").is_none());
-        assert_eq!(
-            policy["ExtensionSettings"][DEFAULT_CHROMIUM_EXTENSION_ID],
-            json!({ "installation_mode": "normal_installed" })
-        );
-    }
-
-    #[test]
-    fn firefox_policy_merge_and_clean_removal_preserves_unrelated_entries() {
-        let dir = TempDir::new().expect("create temp dir");
-        fs::create_dir_all(dir.path().join("usr/lib64")).expect("create lib64");
-        let policy_path = dir.path().join("etc/firefox/policies/policies.json");
-        fs::create_dir_all(policy_path.parent().expect("parent")).expect("mkdir");
+        let ff_policy_path = firefox_policy_path(dir.path());
+        fs::create_dir_all(ff_policy_path.parent().expect("parent")).expect("mkdir");
         fs::write(
-            &policy_path,
+            &ff_policy_path,
             serde_json::to_string_pretty(&json!({
-                "_admin_note": "do not delete",
-                "policies": {
-                    "DisableTelemetry": true,
-                    "ExtensionSettings": {
-                        "ublock0@rayhill.net": {
-                            "installation_mode": "force_installed"
-                        }
-                    }
-                }
-            }))
-            .expect("serialize seed"),
-        )
-        .expect("seed policies.json");
-
-        let mut config = test_config(dir.path());
-        config.firefox_install_url = Some("file:///usr/share/bastion/bastion.xpi".to_owned());
-        let enforcer = LinuxBrowserPolicyEnforcer::new(config);
-        enforcer.apply(true).expect("apply firefox merge");
-
-        let merged: Value = serde_json::from_str(&fs::read_to_string(&policy_path).expect("read")).expect("parse");
-        assert_eq!(
-            merged,
-            json!({
                 "_admin_note": "do not delete",
                 "policies": {
                     "DisableTelemetry": true,
@@ -661,17 +562,20 @@ mod tests {
                         }
                     }
                 }
-            })
-        );
+            }))
+            .expect("serialize seed"),
+        )
+        .expect("seed policies.json");
 
-        let nmh_lib = dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
-        let nmh_lib64 = dir.path().join("usr/lib64/mozilla/native-messaging-hosts/com.bastion.nmh.json");
-        assert!(nmh_lib.exists());
-        assert!(nmh_lib64.exists());
+        let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
+        enforcer.apply(true).expect("apply cleans legacy policies");
 
-        enforcer.apply(false).expect("remove bastion policies");
+        // Legacy Chromium bastion.json is removed.
+        assert!(!chrome_policy_path.exists());
+
+        // Bastion keys are unmerged from Firefox policies.json while unrelated entries stay intact.
         let cleaned: Value =
-            serde_json::from_str(&fs::read_to_string(&policy_path).expect("read cleaned")).expect("parse");
+            serde_json::from_str(&fs::read_to_string(&ff_policy_path).expect("read cleaned")).expect("parse");
         assert_eq!(
             cleaned,
             json!({
@@ -686,33 +590,41 @@ mod tests {
                 }
             })
         );
-        assert!(nmh_lib.exists());
-        assert!(nmh_lib64.exists());
+
+        // NMH manifests are still installed.
+        assert!(dir.path().join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json").exists());
     }
 
     #[test]
-    fn firefox_policy_file_removed_when_policies_become_empty() {
+    fn firefox_policy_file_removed_when_only_legacy_bastion_keys_present() {
         let dir = TempDir::new().expect("create temp dir");
+        let policy_path = firefox_policy_path(dir.path());
+        fs::create_dir_all(policy_path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &policy_path,
+            serde_json::to_string_pretty(&json!({
+                "policies": {
+                    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+                    "BlockAboutAddons": true,
+                    "ExtensionSettings": {
+                        DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true }
+                    }
+                }
+            }))
+            .expect("serialize"),
+        )
+        .expect("seed legacy firefox policy");
+
         let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
-        let policy_path = dir.path().join("etc/firefox/policies/policies.json");
-
-        enforcer.apply(true).expect("apply");
-        assert!(policy_path.exists());
-
-        let installed: Value = serde_json::from_str(&fs::read_to_string(&policy_path).expect("read")).expect("parse");
-        assert_eq!(
-            installed["policies"]["ExtensionSettings"][DEFAULT_FIREFOX_EXTENSION_ID],
-            json!({ "private_browsing": true })
-        );
-
-        enforcer.apply(false).expect("unapply");
+        enforcer.apply(true).expect("apply removes empty legacy policies.json");
         assert!(!policy_path.exists());
     }
 
     #[test]
     fn firefox_invalid_existing_policies_json_returns_error_without_clobbering() {
         let dir = TempDir::new().expect("create temp dir");
-        let policy_path = dir.path().join("etc/firefox/policies/policies.json");
+        let policy_path = firefox_policy_path(dir.path());
         fs::create_dir_all(policy_path.parent().expect("parent")).expect("mkdir");
         fs::write(&policy_path, "{ not valid json").expect("write invalid");
 
@@ -758,89 +670,111 @@ mod tests {
             enforcer.status().managed_browsers,
             vec![BrowserKind::Brave, BrowserKind::Vivaldi, BrowserKind::Firefox]
         );
-        assert!(dir.path().join("etc/brave/policies/managed/bastion.json").exists());
-        assert!(dir.path().join("etc/vivaldi/policies/managed/bastion.json").exists());
-        assert!(dir.path().join("etc/firefox/policies/policies.json").exists());
-        assert!(!dir.path().join("etc/opt/chrome/policies/managed/bastion.json").exists());
-        assert!(!dir.path().join("etc/chromium/policies/managed/bastion.json").exists());
-        assert!(!dir.path().join("etc/opt/edge/policies/managed/bastion.json").exists());
+        assert!(dir.path().join("etc/brave/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(dir.path().join("etc/vivaldi/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(!dir.path().join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(!dir.path().join("etc/chromium/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(!dir.path().join("etc/opt/edge/native-messaging-hosts/com.bastion.nmh.json").exists());
+        assert!(!dir.path().join("etc/brave/policies/managed/bastion.json").exists());
+        assert!(!dir.path().join("etc/vivaldi/policies/managed/bastion.json").exists());
+        assert!(!dir.path().join("etc/firefox/policies/policies.json").exists());
     }
 
     #[test]
-    fn repair_restores_deleted_and_corrupted_chromium_and_firefox_policies() {
+    fn repair_restores_deleted_and_tampered_nmh_and_cleans_legacy_policies() {
         let dir = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(dir.path().join("usr/lib64")).expect("create lib64");
         let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
 
         enforcer.apply(true).expect("initial apply");
         let paths = enforcer.managed_paths();
-        assert_eq!(paths.len(), ALL_BROWSERS.len());
+        // 5 Chromium browsers + 2 Firefox NMH dirs (usr/lib + usr/lib64).
+        assert_eq!(paths.len(), 7);
+        assert!(paths.iter().all(|p| p.ends_with("com.bastion.nmh.json")));
         assert!(!enforcer.repair(false).expect("repair disabled"));
         assert!(!enforcer.repair(true).expect("repair intact"));
 
-        // Delete a Chromium policy file and verify repair restores it.
-        let chrome_policy_path = dir.path().join("etc/opt/chrome/policies/managed/bastion.json");
-        fs::remove_file(&chrome_policy_path).expect("delete chrome policy");
-        assert!(enforcer.repair(true).expect("repair deleted chrome policy"));
-        assert!(chrome_policy_path.exists());
+        // Delete a Chromium NMH manifest and verify repair restores it.
+        let chrome_nmh_path = dir.path().join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json");
+        fs::remove_file(&chrome_nmh_path).expect("delete chrome nmh");
+        assert!(enforcer.repair(true).expect("repair deleted chrome nmh"));
+        assert!(chrome_nmh_path.exists());
         assert!(!enforcer.repair(true).expect("no repair after restore"));
 
-        // Tamper a Chromium policy value and verify repair restores it.
-        let brave_policy_path = dir.path().join("etc/brave/policies/managed/bastion.json");
-        fs::write(&brave_policy_path, "{ \"DnsOverHttpsMode\": \"automatic\" }\n").expect("tamper brave policy");
-        assert!(enforcer.repair(true).expect("repair tampered brave policy"));
+        // Tamper a Chromium NMH manifest and verify repair restores it.
+        let brave_nmh_path = dir.path().join("etc/brave/native-messaging-hosts/com.bastion.nmh.json");
+        fs::write(&brave_nmh_path, "{ \"path\": \"/bin/false\" }\n").expect("tamper brave nmh");
+        assert!(enforcer.repair(true).expect("repair tampered brave nmh"));
         let repaired_brave: Value =
-            serde_json::from_str(&fs::read_to_string(&brave_policy_path).expect("read brave")).expect("parse brave");
-        assert_eq!(repaired_brave["DnsOverHttpsMode"], json!("off"));
+            serde_json::from_str(&fs::read_to_string(&brave_nmh_path).expect("read brave")).expect("parse brave");
+        assert_eq!(repaired_brave["path"], json!(DEFAULT_NMH_BINARY_PATH));
 
-        // Tamper Firefox policies.json by removing BlockAboutAddons while keeping unrelated keys.
-        let ff_policy_path = dir.path().join("etc/firefox/policies/policies.json");
+        // Corrupt a Firefox NMH manifest and verify repair recovers it.
+        let ff_nmh_path = dir.path().join("usr/lib64/mozilla/native-messaging-hosts/com.bastion.nmh.json");
+        fs::write(&ff_nmh_path, "{ corrupt json").expect("corrupt firefox nmh");
+        assert!(enforcer.repair(true).expect("repair corrupt firefox nmh"));
+        let recovered_ff: Value =
+            serde_json::from_str(&fs::read_to_string(&ff_nmh_path).expect("read recovered ff")).expect("parse");
+        assert_eq!(recovered_ff["allowed_extensions"], json!([DEFAULT_FIREFOX_EXTENSION_ID]));
+        assert!(!enforcer.repair(true).expect("intact after recovery"));
+
+        // Re-introducing a legacy Chromium bastion.json is cleaned up by repair.
+        let chrome_policy_path = chromium_policy_path(dir.path(), BrowserKind::Chrome);
+        fs::create_dir_all(chrome_policy_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&chrome_policy_path, "{}").expect("re-create legacy policy");
+        assert!(enforcer.repair(true).expect("repair removes legacy chrome policy"));
+        assert!(!chrome_policy_path.exists());
+        assert!(!enforcer.repair(true).expect("intact after legacy cleanup"));
+
+        // Re-introducing legacy Bastion keys in Firefox policies.json is cleaned up while preserving admin keys.
+        let ff_policy_path = firefox_policy_path(dir.path());
+        fs::create_dir_all(ff_policy_path.parent().expect("parent")).expect("mkdir");
         fs::write(
             &ff_policy_path,
             serde_json::to_string_pretty(&json!({
                 "_admin_note": "keep me",
                 "policies": {
-                    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
-                    "ExtensionSettings": {
-                        DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true }
-                    }
+                    "BlockAboutAddons": true,
+                    "DisableTelemetry": true
                 }
             }))
             .expect("serialize"),
         )
-        .expect("tamper firefox");
-        assert!(enforcer.repair(true).expect("repair tampered firefox"));
-        let repaired_ff: Value =
+        .expect("re-create legacy ff policy");
+        assert!(enforcer.repair(true).expect("repair cleans legacy firefox policy"));
+        let cleaned_ff: Value =
             serde_json::from_str(&fs::read_to_string(&ff_policy_path).expect("read ff")).expect("parse ff");
-        assert_eq!(repaired_ff["_admin_note"], json!("keep me"));
-        assert_eq!(repaired_ff["policies"]["BlockAboutAddons"], json!(true));
-
-        // Corrupt Firefox policies.json with invalid JSON and verify repair recovers.
-        fs::write(&ff_policy_path, "{ corrupt json").expect("corrupt firefox");
-        assert!(enforcer.repair(true).expect("repair corrupt firefox"));
-        let recovered_ff: Value =
-            serde_json::from_str(&fs::read_to_string(&ff_policy_path).expect("read recovered ff")).expect("parse");
-        assert_eq!(recovered_ff["policies"]["BlockAboutAddons"], json!(true));
-        assert!(!enforcer.repair(true).expect("intact after recovery"));
+        assert_eq!(
+            cleaned_ff,
+            json!({
+                "_admin_note": "keep me",
+                "policies": {
+                    "DisableTelemetry": true
+                }
+            })
+        );
+        assert!(!enforcer.repair(true).expect("intact after ff legacy cleanup"));
     }
 
     #[test]
-    fn shutdown_preserving_files_clears_state_without_deleting_policies() {
+    fn shutdown_preserving_files_clears_state_without_deleting_nmh() {
         let dir = TempDir::new().expect("create temp dir");
         let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
         enforcer.apply(true).expect("apply");
 
-        let chrome_policy_path = dir.path().join("etc/opt/chrome/policies/managed/bastion.json");
-        let ff_policy_path = dir.path().join("etc/firefox/policies/policies.json");
-        assert!(chrome_policy_path.exists());
-        assert!(ff_policy_path.exists());
+        let chrome_nmh_path = dir.path().join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json");
+        let ff_nmh_path = dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
+        assert!(chrome_nmh_path.exists());
+        assert!(ff_nmh_path.exists());
 
         enforcer.shutdown_preserving_files().expect("shutdown preserving files");
         let status = enforcer.status();
         assert!(!status.active);
         assert_eq!(status.managed_browsers, Vec::new());
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
-        assert!(chrome_policy_path.exists());
-        assert!(ff_policy_path.exists());
+        assert!(chrome_nmh_path.exists());
+        assert!(ff_nmh_path.exists());
     }
 }

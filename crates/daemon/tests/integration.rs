@@ -662,7 +662,7 @@ async fn nmh_binary_bridges_heartbeats_url_checks_and_status() {
 }
 
 #[tokio::test]
-async fn browser_enforcer_writes_and_cleans_up_policy_files() {
+async fn browser_enforcer_installs_nmh_manifests_without_managed_policies() {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("bastiond.sock");
     let db = tmp.path().join("state.db");
@@ -684,18 +684,24 @@ async fn browser_enforcer_writes_and_cleans_up_policy_files() {
     .await;
     let mut client = Client::connect(&socket).await.unwrap();
 
+    let chrome_nmh = policy_root.join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json");
+    let firefox_nmh = policy_root.join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
     let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
     let firefox_policy = policy_root.join("etc/firefox/policies/policies.json");
+    assert!(!chrome_nmh.exists());
+    assert!(!firefox_nmh.exists());
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
 
-    // Creating an active web block writes Chromium and Firefox policy files.
+    // Creating an active web block installs NMH manifests without writing managed policy files.
     let mut settings = BlockSettings::new("web-block");
     settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
     let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
 
-    assert!(chrome_policy.exists());
-    assert!(firefox_policy.exists());
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
 
     let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
         panic!("expected daemon status");
@@ -705,25 +711,31 @@ async fn browser_enforcer_writes_and_cleans_up_policy_files() {
     assert!(status.browser_enforcer.managed_browsers.contains(&BrowserKind::Chrome));
     assert!(status.browser_enforcer.managed_browsers.contains(&BrowserKind::Firefox));
 
-    // Deleting the block removes the policy files.
+    // Deleting the block preserves NMH manifests and leaves no managed policy files.
     let Response::Deleted { id } =
         client.call(&Request::DeleteBlock { id: created.id, proof: ClientProof::None }).await.unwrap()
     else {
         panic!("expected Deleted");
     };
     assert_eq!(id, created.id);
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
 
-    // Re-creating a web block writes them again, and daemon shutdown removes them.
+    // Re-creating a web block keeps NMH manifests intact, and daemon shutdown preserves them.
     let mut settings2 = BlockSettings::new("web-block-2");
     settings2.web_rules = vec!["reddit.com".parse().unwrap()];
     expect_block(client.call(&Request::CreateBlock { settings: settings2, lock: None }).await.unwrap());
-    assert!(chrome_policy.exists());
-    assert!(firefox_policy.exists());
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
 
     drop(client);
     daemon.stop_gracefully().await;
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
 }
@@ -1014,27 +1026,31 @@ async fn tamper_repair_loop_restores_hosts_and_browser_policy_files() {
     settings.web_rules = vec!["reddit.com".parse().unwrap()];
     expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
 
+    let chrome_nmh = policy_root.join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json");
+    let firefox_nmh = policy_root.join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
     let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
     let firefox_policy = policy_root.join("etc/firefox/policies/policies.json");
     assert!(std::fs::read_to_string(&hosts_file).unwrap().contains("0.0.0.0 reddit.com"));
-    assert!(chrome_policy.exists());
-    assert!(firefox_policy.exists());
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
+    assert!(!chrome_policy.exists());
+    assert!(!firefox_policy.exists());
 
-    // Simulate external tampering with hosts, Chrome policy, and Firefox policy files.
+    // Simulate external tampering with hosts, Chrome NMH, and Firefox NMH manifest files.
     std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
-    std::fs::remove_file(&chrome_policy).unwrap();
-    std::fs::remove_file(&firefox_policy).unwrap();
+    std::fs::remove_file(&chrome_nmh).unwrap();
+    std::fs::remove_file(&firefox_nmh).unwrap();
 
     let mut repaired = false;
     for _ in 0..40 {
         let hosts_ok = std::fs::read_to_string(&hosts_file).unwrap_or_default().contains("0.0.0.0 reddit.com");
-        if hosts_ok && chrome_policy.exists() && firefox_policy.exists() {
+        if hosts_ok && chrome_nmh.exists() && firefox_nmh.exists() {
             repaired = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(repaired, "tamper loop did not repair hosts and browser policy files in time");
+    assert!(repaired, "tamper loop did not repair hosts and NMH manifest files in time");
 
     let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
         panic!("expected status response");
@@ -1181,18 +1197,21 @@ async fn locked_shutdown_preserves_managed_files_on_disk() {
             .unwrap(),
     );
 
+    let chrome_nmh = policy_root.join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json");
     let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
     assert!(std::fs::read_to_string(&hosts_file).unwrap().contains("0.0.0.0 reddit.com"));
-    assert!(chrome_policy.exists());
+    assert!(chrome_nmh.exists());
+    assert!(!chrome_policy.exists());
 
     drop(client);
     daemon.stop_gracefully().await;
 
-    // Locked blocks must preserve hosts and browser policy files on daemon shutdown.
+    // Locked blocks must preserve hosts and NMH manifest files on daemon shutdown.
     let hosts_after = std::fs::read_to_string(&hosts_file).unwrap();
     assert!(hosts_after.contains("0.0.0.0 reddit.com"));
     assert!(hosts_after.contains(BEGIN_MARKER));
-    assert!(chrome_policy.exists());
+    assert!(chrome_nmh.exists());
+    assert!(!chrome_policy.exists());
 }
 
 #[tokio::test]

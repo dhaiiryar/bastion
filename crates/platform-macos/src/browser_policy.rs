@@ -1,6 +1,5 @@
-//! macOS browser managed preferences (`.plist`), Firefox `policies.json`, and NMH manifest installation.
+//! macOS browser Native Messaging Host (NMH) manifest installation and legacy policy cleanup.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -80,7 +79,7 @@ pub fn xml_escape(input: &str) -> String {
     out
 }
 
-/// macOS [`BrowserPolicyEnforcer`] managing Managed Preferences `.plist` files, Firefox policies, and NMH manifests.
+/// macOS [`BrowserPolicyEnforcer`] installing Native Messaging Host manifests and cleaning up legacy managed policies.
 #[derive(Debug)]
 pub struct MacosBrowserPolicyEnforcer {
     config: MacosBrowserPolicyConfig,
@@ -122,26 +121,16 @@ impl MacosBrowserPolicyEnforcer {
         let targets = self.resolve_targets();
         let nmh_filename = format!("{}.json", self.config.nmh_host_name);
 
+        self.cleanup_legacy_policies()?;
+
         for &browser in &targets {
             if browser == BrowserKind::Firefox {
                 let nmh_value = self.render_firefox_nmh();
                 let nmh_path = firefox_nmh_path(&self.config.root_dir, &nmh_filename);
                 write_json_atomically(&nmh_path, &nmh_value)?;
-
-                let policies_json_path = firefox_policies_json_path(&self.config.root_dir);
-                self.merge_firefox_policy(&policies_json_path)?;
-
-                let plist_path = firefox_plist_path(&self.config.root_dir);
-                let plist = self.render_firefox_plist();
-                write_bytes_atomically(&plist_path, plist.as_bytes())?;
-            } else {
-                if let Some(nmh_value) = self.render_chromium_nmh() {
-                    let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
-                    write_json_atomically(&nmh_path, &nmh_value)?;
-                }
-                let policy_path = chromium_plist_path(&self.config.root_dir, browser);
-                let plist = self.render_chromium_plist();
-                write_bytes_atomically(&policy_path, plist.as_bytes())?;
+            } else if let Some(nmh_value) = self.render_chromium_nmh() {
+                let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
+                write_json_atomically(&nmh_path, &nmh_value)?;
             }
         }
 
@@ -150,19 +139,30 @@ impl MacosBrowserPolicyEnforcer {
         Ok(())
     }
 
-    fn remove_policies(&self) -> Result<(), PlatformError> {
+    fn cleanup_legacy_policies(&self) -> Result<bool, PlatformError> {
+        let mut cleaned = false;
         for browser in ALL_BROWSERS {
             if browser == BrowserKind::Firefox {
                 let policies_json_path = firefox_policies_json_path(&self.config.root_dir);
-                self.unmerge_firefox_policy(&policies_json_path)?;
+                if self.unmerge_firefox_policy(&policies_json_path)? {
+                    cleaned = true;
+                }
                 let plist_path = firefox_plist_path(&self.config.root_dir);
-                remove_file_if_exists(&plist_path)?;
+                if remove_file_if_exists(&plist_path)? {
+                    cleaned = true;
+                }
             } else {
                 let plist_path = chromium_plist_path(&self.config.root_dir, browser);
-                remove_file_if_exists(&plist_path)?;
+                if remove_file_if_exists(&plist_path)? {
+                    cleaned = true;
+                }
             }
         }
+        Ok(cleaned)
+    }
 
+    fn remove_policies(&self) -> Result<(), PlatformError> {
+        self.cleanup_legacy_policies()?;
         self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.active.store(false, Ordering::Release);
         Ok(())
@@ -189,170 +189,9 @@ impl MacosBrowserPolicyEnforcer {
         })
     }
 
-    fn render_chromium_plist(&self) -> String {
-        let mut out = String::new();
-        push_plist_header(&mut out);
-        let _ = writeln!(out, "  <key>DnsOverHttpsMode</key>");
-        let _ = writeln!(out, "  <string>off</string>");
-        let _ = writeln!(out, "  <key>IncognitoModeAvailability</key>");
-        let _ = writeln!(out, "  <integer>1</integer>");
-        let _ = writeln!(out, "  <key>URLBlocklist</key>");
-        let _ = writeln!(out, "  <array>");
-        let _ = writeln!(out, "    <string>chrome://extensions</string>");
-        let _ = writeln!(out, "  </array>");
-
-        if let Some(ext_id) = self.config.chromium_extension_id.as_deref() {
-            let escaped_id = xml_escape(ext_id);
-            if let Some(update_url) = self.config.chromium_update_url.as_deref() {
-                let escaped_url = xml_escape(update_url);
-                let _ = writeln!(out, "  <key>ExtensionInstallForcelist</key>");
-                let _ = writeln!(out, "  <array>");
-                let _ = writeln!(out, "    <string>{escaped_id};{escaped_url}</string>");
-                let _ = writeln!(out, "  </array>");
-                let _ = writeln!(out, "  <key>ExtensionSettings</key>");
-                let _ = writeln!(out, "  <dict>");
-                let _ = writeln!(out, "    <key>{escaped_id}</key>");
-                let _ = writeln!(out, "    <dict>");
-                let _ = writeln!(out, "      <key>installation_mode</key>");
-                let _ = writeln!(out, "      <string>force_installed</string>");
-                let _ = writeln!(out, "      <key>update_url</key>");
-                let _ = writeln!(out, "      <string>{escaped_url}</string>");
-                let _ = writeln!(out, "    </dict>");
-                let _ = writeln!(out, "  </dict>");
-            } else {
-                let _ = writeln!(out, "  <key>ExtensionSettings</key>");
-                let _ = writeln!(out, "  <dict>");
-                let _ = writeln!(out, "    <key>{escaped_id}</key>");
-                let _ = writeln!(out, "    <dict>");
-                let _ = writeln!(out, "      <key>installation_mode</key>");
-                let _ = writeln!(out, "      <string>normal_installed</string>");
-                let _ = writeln!(out, "    </dict>");
-                let _ = writeln!(out, "  </dict>");
-            }
-        }
-
-        push_plist_footer(&mut out);
-        out
-    }
-
-    fn render_firefox_plist(&self) -> String {
-        let mut out = String::new();
-        let escaped_id = xml_escape(&self.config.firefox_extension_id);
-
-        push_plist_header(&mut out);
-        let _ = writeln!(out, "  <key>EnterprisePoliciesEnabled</key>");
-        let _ = writeln!(out, "  <true/>");
-        let _ = writeln!(out, "  <key>DNSOverHTTPS</key>");
-        let _ = writeln!(out, "  <dict>");
-        let _ = writeln!(out, "    <key>Enabled</key>");
-        let _ = writeln!(out, "    <false/>");
-        let _ = writeln!(out, "    <key>Locked</key>");
-        let _ = writeln!(out, "    <true/>");
-        let _ = writeln!(out, "  </dict>");
-        let _ = writeln!(out, "  <key>BlockAboutAddons</key>");
-        let _ = writeln!(out, "  <true/>");
-        let _ = writeln!(out, "  <key>ExtensionSettings</key>");
-        let _ = writeln!(out, "  <dict>");
-        let _ = writeln!(out, "    <key>{escaped_id}</key>");
-        let _ = writeln!(out, "    <dict>");
-        if let Some(install_url) = self.config.firefox_install_url.as_deref() {
-            let escaped_url = xml_escape(install_url);
-            let _ = writeln!(out, "      <key>installation_mode</key>");
-            let _ = writeln!(out, "      <string>force_installed</string>");
-            let _ = writeln!(out, "      <key>install_url</key>");
-            let _ = writeln!(out, "      <string>{escaped_url}</string>");
-        }
-        let _ = writeln!(out, "      <key>private_browsing</key>");
-        let _ = writeln!(out, "      <true/>");
-        let _ = writeln!(out, "    </dict>");
-        let _ = writeln!(out, "  </dict>");
-        push_plist_footer(&mut out);
-        out
-    }
-
-    fn merge_firefox_policy(&self, path: &Path) -> Result<(), PlatformError> {
-        let mut root = match read_json_object_if_exists(path)? {
-            Some(map) => map,
-            None => Map::new(),
-        };
-
-        let policies_val = root.entry("policies".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-        let policies = policies_val
-            .as_object_mut()
-            .ok_or_else(|| invalid_json_error(path, "expected `policies` field to be a JSON object"))?;
-
-        policies.insert("DNSOverHTTPS".to_owned(), json!({ "Enabled": false, "Locked": true }));
-        policies.insert("BlockAboutAddons".to_owned(), Value::Bool(true));
-
-        let ext_settings_val =
-            policies.entry("ExtensionSettings".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-        let ext_settings = ext_settings_val
-            .as_object_mut()
-            .ok_or_else(|| invalid_json_error(path, "expected `policies.ExtensionSettings` to be a JSON object"))?;
-
-        ext_settings.insert(self.config.firefox_extension_id.clone(), self.expected_firefox_extension_entry());
-        write_json_atomically(path, &Value::Object(root))
-    }
-
-    fn expected_firefox_extension_entry(&self) -> Value {
-        match self.config.firefox_install_url.as_deref() {
-            Some(url) => json!({
-                "installation_mode": "force_installed",
-                "install_url": url,
-                "private_browsing": true,
-            }),
-            None => json!({
-                "private_browsing": true,
-            }),
-        }
-    }
-
-    fn chromium_plist_needs_repair(&self, path: &Path) -> bool {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return true;
-        };
-        contents != self.render_chromium_plist()
-    }
-
-    fn firefox_plist_needs_repair(&self, path: &Path) -> bool {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return true;
-        };
-        contents != self.render_firefox_plist()
-    }
-
-    fn firefox_policy_needs_repair(&self, path: &Path) -> (bool, bool) {
-        let root = match read_json_object_if_exists(path) {
-            Ok(Some(map)) => map,
-            Ok(None) => return (true, false),
-            Err(_) => return (true, true),
-        };
-
-        let Some(policies_val) = root.get("policies") else {
-            return (true, false);
-        };
-        let Some(policies) = policies_val.as_object() else {
-            return (true, true);
-        };
-
-        let doh_ok = policies.get("DNSOverHTTPS") == Some(&json!({ "Enabled": false, "Locked": true }));
-        let addons_ok = policies.get("BlockAboutAddons") == Some(&Value::Bool(true));
-
-        let Some(ext_settings_val) = policies.get("ExtensionSettings") else {
-            return (true, false);
-        };
-        let Some(ext_settings) = ext_settings_val.as_object() else {
-            return (true, true);
-        };
-        let ext_ok =
-            ext_settings.get(&self.config.firefox_extension_id) == Some(&self.expected_firefox_extension_entry());
-
-        (!(doh_ok && addons_ok && ext_ok), false)
-    }
-
-    fn unmerge_firefox_policy(&self, path: &Path) -> Result<(), PlatformError> {
+    fn unmerge_firefox_policy(&self, path: &Path) -> Result<bool, PlatformError> {
         let Some(mut root) = read_json_object_if_exists(path)? else {
-            return Ok(());
+            return Ok(false);
         };
 
         let mut modified = false;
@@ -404,7 +243,7 @@ impl MacosBrowserPolicyEnforcer {
         if modified {
             write_json_atomically(path, &Value::Object(root))?;
         }
-        Ok(())
+        Ok(modified)
     }
 }
 
@@ -431,22 +270,20 @@ impl BrowserPolicyEnforcer for MacosBrowserPolicyEnforcer {
         }
 
         let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let cleaned_legacy = self.cleanup_legacy_policies()?;
         let targets = self.resolve_targets();
+        let nmh_filename = format!("{}.json", self.config.nmh_host_name);
         let mut needs_repair = false;
 
         for browser in targets {
             if browser == BrowserKind::Firefox {
-                let policy_path = firefox_policies_json_path(&self.config.root_dir);
-                let (repair_ff, corrupt_ff) = self.firefox_policy_needs_repair(&policy_path);
-                if corrupt_ff {
-                    remove_file_if_exists(&policy_path)?;
-                }
-                if repair_ff || self.firefox_plist_needs_repair(&firefox_plist_path(&self.config.root_dir)) {
+                let nmh_path = firefox_nmh_path(&self.config.root_dir, &nmh_filename);
+                if !json_file_matches(&nmh_path, &self.render_firefox_nmh()) {
                     needs_repair = true;
                 }
-            } else {
-                let plist_path = chromium_plist_path(&self.config.root_dir, browser);
-                if self.chromium_plist_needs_repair(&plist_path) {
+            } else if let Some(expected_nmh) = self.render_chromium_nmh() {
+                let nmh_path = chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename);
+                if !json_file_matches(&nmh_path, &expected_nmh) {
                     needs_repair = true;
                 }
             }
@@ -456,7 +293,7 @@ impl BrowserPolicyEnforcer for MacosBrowserPolicyEnforcer {
             self.install_policies()?;
             Ok(true)
         } else {
-            Ok(false)
+            Ok(cleaned_legacy)
         }
     }
 
@@ -464,14 +301,14 @@ impl BrowserPolicyEnforcer for MacosBrowserPolicyEnforcer {
         if !self.active.load(Ordering::Acquire) {
             return Vec::new();
         }
+        let nmh_filename = format!("{}.json", self.config.nmh_host_name);
         let browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut paths = Vec::new();
         for &browser in browsers.iter() {
             if browser == BrowserKind::Firefox {
-                paths.push(firefox_policies_json_path(&self.config.root_dir));
-                paths.push(firefox_plist_path(&self.config.root_dir));
-            } else {
-                paths.push(chromium_plist_path(&self.config.root_dir, browser));
+                paths.push(firefox_nmh_path(&self.config.root_dir, &nmh_filename));
+            } else if self.config.chromium_extension_id.is_some() {
+                paths.push(chromium_nmh_path(&self.config.root_dir, browser, &nmh_filename));
             }
         }
         paths
@@ -483,21 +320,6 @@ impl BrowserPolicyEnforcer for MacosBrowserPolicyEnforcer {
         self.active.store(false, Ordering::Release);
         Ok(())
     }
-}
-
-fn push_plist_header(out: &mut String) {
-    let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    let _ = writeln!(
-        out,
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
-    );
-    let _ = writeln!(out, "<plist version=\"1.0\">");
-    let _ = writeln!(out, "<dict>");
-}
-
-fn push_plist_footer(out: &mut String) {
-    let _ = writeln!(out, "</dict>");
-    let _ = writeln!(out, "</plist>");
 }
 
 fn chromium_plist_filename(browser: BrowserKind) -> &'static str {
@@ -579,11 +401,21 @@ fn invalid_json_error(path: &Path, message: &str) -> PlatformError {
     PlatformError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {message}", path.display())))
 }
 
-fn remove_file_if_exists(path: &Path) -> Result<(), PlatformError> {
+fn json_file_matches(path: &Path, expected: &Value) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&contents) else {
+        return false;
+    };
+    &parsed == expected
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool, PlatformError> {
     crate::tamper::clear_immutable_best_effort(path);
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(PlatformError::Io(err)),
     }
 }
@@ -635,11 +467,16 @@ mod tests {
     }
 
     #[test]
-    fn chromium_plist_and_nmh_generation_escapes_xml_and_cleans_up_on_shutdown() {
+    fn apply_installs_nmh_only_without_writing_chromium_plists_and_cleans_legacy() {
         let dir = TempDir::new().expect("tempdir");
+        let chrome_plist_path = dir.path().join("Library/Managed Preferences/com.google.Chrome.plist");
+        let brave_plist_path = dir.path().join("Library/Managed Preferences/com.brave.Browser.plist");
+        fs::create_dir_all(chrome_plist_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&chrome_plist_path, "<plist/>").expect("seed legacy chrome plist");
+        fs::write(&brave_plist_path, "<plist/>").expect("seed legacy brave plist");
+
         let mut config = test_config(dir.path());
         config.chromium_extension_id = Some("ext&<id>\"'".to_owned());
-        config.chromium_update_url = Some("https://example.com/update?a=1&b=2".to_owned());
 
         let enforcer = MacosBrowserPolicyEnforcer::new(config);
         enforcer.apply(true).expect("apply");
@@ -648,13 +485,12 @@ mod tests {
         assert!(status.active);
         assert_eq!(status.managed_browsers, ALL_BROWSERS.to_vec());
 
-        let chrome_plist_path = dir.path().join("Library/Managed Preferences/com.google.Chrome.plist");
-        let chrome_plist = fs::read_to_string(&chrome_plist_path).expect("read plist");
-        assert!(chrome_plist.contains("<key>DnsOverHttpsMode</key>\n  <string>off</string>"));
-        assert!(chrome_plist.contains("<key>IncognitoModeAvailability</key>\n  <integer>1</integer>"));
-        assert!(chrome_plist.contains("<string>chrome://extensions</string>"));
-        assert!(chrome_plist.contains("ext&amp;&lt;id&gt;&quot;&apos;;https://example.com/update?a=1&amp;b=2"));
-        assert!(chrome_plist.contains("<string>force_installed</string>"));
+        // Legacy Chromium managed plists are removed and not recreated.
+        assert!(!chrome_plist_path.exists());
+        assert!(!brave_plist_path.exists());
+        assert!(!dir.path().join("Library/Managed Preferences/org.chromium.Chromium.plist").exists());
+        assert!(!dir.path().join("Library/Managed Preferences/com.microsoft.Edge.plist").exists());
+        assert!(!dir.path().join("Library/Managed Preferences/com.vivaldi.Vivaldi.plist").exists());
 
         let brave_nmh_path = dir
             .path()
@@ -671,19 +507,16 @@ mod tests {
             dir.path().join("Library/Application Support/Vivaldi/NativeMessagingHosts/com.bastion.nmh.json");
         assert!(vivaldi_nmh_path.exists());
 
+        // Re-appear a legacy plist and verify shutdown cleans it while preserving NMH manifests.
+        fs::write(&chrome_plist_path, "<plist/>").expect("re-seed legacy chrome plist");
         enforcer.shutdown().expect("shutdown");
         assert!(!enforcer.status().active);
         assert!(!chrome_plist_path.exists());
-        assert!(!dir.path().join("Library/Managed Preferences/org.chromium.Chromium.plist").exists());
-        assert!(!dir.path().join("Library/Managed Preferences/com.brave.Browser.plist").exists());
-        assert!(!dir.path().join("Library/Managed Preferences/com.microsoft.Edge.plist").exists());
-        assert!(!dir.path().join("Library/Managed Preferences/com.vivaldi.Vivaldi.plist").exists());
-        // NMH manifests are preserved.
         assert!(brave_nmh_path.exists());
     }
 
     #[test]
-    fn firefox_policy_merge_plist_and_clean_removal_preserves_unrelated_entries() {
+    fn apply_cleans_legacy_firefox_policies_preserving_unrelated_entries() {
         let dir = TempDir::new().expect("tempdir");
         let policies_path = dir.path().join("Applications/Firefox.app/Contents/Resources/distribution/policies.json");
         fs::create_dir_all(policies_path.parent().expect("parent")).expect("mkdir");
@@ -693,8 +526,11 @@ mod tests {
                 "_admin_note": "keep me",
                 "policies": {
                     "DisableTelemetry": true,
+                    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+                    "BlockAboutAddons": true,
                     "ExtensionSettings": {
-                        "ublock0@rayhill.net": { "installation_mode": "force_installed" }
+                        "ublock0@rayhill.net": { "installation_mode": "force_installed" },
+                        DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true }
                     }
                 }
             }))
@@ -702,35 +538,13 @@ mod tests {
         )
         .expect("seed");
 
-        let mut config = test_config(dir.path());
-        config.firefox_install_url = Some("https://example.com/bastion.xpi?v=1&x=2".to_owned());
-        let enforcer = MacosBrowserPolicyEnforcer::new(config);
+        let ff_plist_path = dir.path().join("Library/Preferences/org.mozilla.firefox.plist");
+        fs::create_dir_all(ff_plist_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&ff_plist_path, "<plist/>").expect("seed legacy ff plist");
+
+        let enforcer = MacosBrowserPolicyEnforcer::new(test_config(dir.path()));
         enforcer.apply(true).expect("apply");
 
-        let merged: Value = serde_json::from_str(&fs::read_to_string(&policies_path).expect("read")).expect("parse");
-        assert_eq!(merged["_admin_note"], json!("keep me"));
-        assert_eq!(merged["policies"]["DisableTelemetry"], json!(true));
-        assert_eq!(merged["policies"]["BlockAboutAddons"], json!(true));
-        assert_eq!(merged["policies"]["DNSOverHTTPS"], json!({ "Enabled": false, "Locked": true }));
-        assert_eq!(
-            merged["policies"]["ExtensionSettings"][DEFAULT_FIREFOX_EXTENSION_ID],
-            json!({
-                "installation_mode": "force_installed",
-                "install_url": "https://example.com/bastion.xpi?v=1&x=2",
-                "private_browsing": true,
-            })
-        );
-
-        let ff_plist_path = dir.path().join("Library/Preferences/org.mozilla.firefox.plist");
-        let ff_plist = fs::read_to_string(&ff_plist_path).expect("read ff plist");
-        assert!(ff_plist.contains("<key>EnterprisePoliciesEnabled</key>\n  <true/>"));
-        assert!(ff_plist.contains("https://example.com/bastion.xpi?v=1&amp;x=2"));
-
-        let ff_nmh_path =
-            dir.path().join("Library/Application Support/Mozilla/NativeMessagingHosts/com.bastion.nmh.json");
-        assert!(ff_nmh_path.exists());
-
-        enforcer.apply(false).expect("unapply");
         assert!(!ff_plist_path.exists());
         let cleaned: Value = serde_json::from_str(&fs::read_to_string(&policies_path).expect("read")).expect("parse");
         assert_eq!(
@@ -745,6 +559,12 @@ mod tests {
                 }
             })
         );
+
+        let ff_nmh_path =
+            dir.path().join("Library/Application Support/Mozilla/NativeMessagingHosts/com.bastion.nmh.json");
+        assert!(ff_nmh_path.exists());
+
+        enforcer.apply(false).expect("unapply");
         assert!(ff_nmh_path.exists());
     }
 
@@ -764,25 +584,35 @@ mod tests {
 
         enforcer.apply(true).expect("apply");
         assert_eq!(enforcer.status().managed_browsers, vec![BrowserKind::Chrome, BrowserKind::Firefox]);
-        assert_eq!(enforcer.managed_paths().len(), 3);
+
+        let chrome_nmh = dir.path().join("Library/Google/Chrome/NativeMessagingHosts/com.bastion.nmh.json");
+        let ff_nmh = dir.path().join("Library/Application Support/Mozilla/NativeMessagingHosts/com.bastion.nmh.json");
+        assert_eq!(enforcer.managed_paths(), vec![chrome_nmh.clone(), ff_nmh.clone()]);
         assert!(!enforcer.repair(false).expect("repair disabled"));
         assert!(!enforcer.repair(true).expect("repair intact"));
 
-        let chrome_plist = dir.path().join("Library/Managed Preferences/com.google.Chrome.plist");
-        fs::write(&chrome_plist, "<plist/>").expect("tamper chrome plist");
-        assert!(enforcer.repair(true).expect("repair tampered chrome plist"));
+        // Tamper Chrome NMH manifest -> repair restores it.
+        fs::write(&chrome_nmh, "{}").expect("tamper chrome nmh");
+        assert!(enforcer.repair(true).expect("repair tampered chrome nmh"));
         assert!(!enforcer.repair(true).expect("intact after repair"));
 
-        let ff_plist = dir.path().join("Library/Preferences/org.mozilla.firefox.plist");
-        fs::remove_file(&ff_plist).expect("remove ff plist");
-        assert!(enforcer.repair(true).expect("repair missing ff plist"));
-        assert!(ff_plist.exists());
+        // Remove Firefox NMH manifest -> repair restores it.
+        fs::remove_file(&ff_nmh).expect("remove ff nmh");
+        assert!(enforcer.repair(true).expect("repair missing ff nmh"));
+        assert!(ff_nmh.exists());
+
+        // Re-appear legacy Chrome plist -> repair removes it.
+        let chrome_plist = dir.path().join("Library/Managed Preferences/com.google.Chrome.plist");
+        fs::create_dir_all(chrome_plist.parent().expect("parent")).expect("mkdir");
+        fs::write(&chrome_plist, "<plist/>").expect("re-seed legacy plist");
+        assert!(enforcer.repair(true).expect("repair cleans legacy plist"));
+        assert!(!chrome_plist.exists());
 
         enforcer.shutdown_preserving_files().expect("shutdown preserving files");
         assert!(!enforcer.status().active);
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
-        assert!(chrome_plist.exists());
-        assert!(ff_plist.exists());
+        assert!(chrome_nmh.exists());
+        assert!(ff_nmh.exists());
     }
 
     #[test]
@@ -799,14 +629,38 @@ mod tests {
     }
 
     #[test]
-    fn firefox_policy_file_removed_when_policies_become_empty() {
+    fn legacy_firefox_policy_file_removed_when_policies_become_empty() {
         let dir = TempDir::new().expect("tempdir");
-        let enforcer = MacosBrowserPolicyEnforcer::new(test_config(dir.path()));
         let policies_path = dir.path().join("Applications/Firefox.app/Contents/Resources/distribution/policies.json");
+        fs::create_dir_all(policies_path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &policies_path,
+            serde_json::to_string_pretty(&json!({
+                "policies": {
+                    "DNSOverHTTPS": { "Enabled": false, "Locked": true },
+                    "BlockAboutAddons": true,
+                    "ExtensionSettings": {
+                        DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true }
+                    }
+                }
+            }))
+            .expect("serialize"),
+        )
+        .expect("seed legacy firefox policy");
 
+        let enforcer = MacosBrowserPolicyEnforcer::new(test_config(dir.path()));
         enforcer.apply(true).expect("apply");
-        assert!(policies_path.exists());
+        assert!(!policies_path.exists());
 
+        // Also works on apply(false).
+        fs::write(
+            &policies_path,
+            serde_json::to_string_pretty(&json!({
+                "policies": { "BlockAboutAddons": true }
+            }))
+            .expect("serialize"),
+        )
+        .expect("re-seed legacy firefox policy");
         enforcer.apply(false).expect("unapply");
         assert!(!policies_path.exists());
     }
