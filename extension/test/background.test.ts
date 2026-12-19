@@ -5,7 +5,7 @@ type NativeRequestPayload =
   | { id: number; type: "heartbeat" }
   | { id: number; type: "status" }
   | { id: number; type: "check_url"; url: string }
-  | { id: number; type: "report_usage"; domain: string; duration_secs: number };
+  | { id: number; type: "report_usage"; domain: string; duration_secs: number; url?: string };
 
 interface TestHarness {
   bg: typeof import("../src/background.js");
@@ -18,6 +18,19 @@ interface TestHarness {
   setBlockedUrls: (urls: Record<string, string[]>) => void;
   setHeartbeatAck: (ack: Partial<{ active_web_blocks: boolean; next_heartbeat_secs: number }>) => void;
   setTriggeredBlocks: (blocks: string[]) => void;
+  setFailNextReportUsage: (fail: boolean) => void;
+  emitBeforeNavigate: (details: { tabId: number; url: string; frameId: number }) => void;
+  emitCommitted: (details: { tabId: number; url: string; frameId: number }) => void;
+  emitTabUpdated: (
+    tabId: number,
+    changeInfo: { url?: string },
+    tab: { id: number; active: boolean; windowId: number; url?: string },
+  ) => void;
+  emitTabRemoved: (tabId: number) => void;
+  sendRuntimeMessage: (
+    message: unknown,
+    sender: { tab?: { id?: number } },
+  ) => Promise<unknown>;
   resetRecordedCalls: () => void;
 }
 
@@ -38,6 +51,25 @@ async function setupBackgroundHarness(options?: {
   let blockedUrls: Record<string, string[]> = {};
   let heartbeatAck = { active_web_blocks: false, next_heartbeat_secs: 5 };
   let triggeredBlocks: string[] = [];
+  let failNextReportUsage = false;
+
+  const beforeNavigateListeners: Array<(details: { tabId: number; url: string; frameId: number }) => void> = [];
+  const committedListeners: Array<(details: { tabId: number; url: string; frameId: number }) => void> = [];
+  const tabUpdatedListeners: Array<
+    (
+      tabId: number,
+      changeInfo: { url?: string },
+      tab: { id: number; active: boolean; windowId: number; url?: string },
+    ) => void
+  > = [];
+  const tabRemovedListeners: Array<(tabId: number) => void> = [];
+  const runtimeMessageListeners: Array<
+    (
+      message: unknown,
+      sender: { tab?: { id?: number } },
+      sendResponse: (response: unknown) => void,
+    ) => boolean
+  > = [];
 
   const tabsGet = vi.fn();
   const tabsQuery = vi.fn(async () => []);
@@ -87,12 +119,22 @@ async function setupBackgroundHarness(options?: {
               locked_block_count: 0,
             };
           } else if (req.type === "report_usage") {
-            response = {
-              id: req.id,
-              type: "usage_ack",
-              recorded_secs: req.duration_secs,
-              triggered_blocks: triggeredBlocks,
-            };
+            if (failNextReportUsage) {
+              failNextReportUsage = false;
+              response = {
+                id: req.id,
+                type: "error",
+                code: "daemon_unavailable",
+                message: "Temporary disconnect",
+              };
+            } else {
+              response = {
+                id: req.id,
+                type: "usage_ack",
+                recorded_secs: req.duration_secs,
+                triggered_blocks: triggeredBlocks,
+              };
+            }
           } else if (req.type === "check_url") {
             const matchedNames = blockedUrls[req.url] ?? [];
             response = {
@@ -127,7 +169,17 @@ async function setupBackgroundHarness(options?: {
       connectNative: vi.fn(() => createMockPort()),
       onInstalled: noopListener,
       onStartup: noopListener,
-      onMessage: noopListener,
+      onMessage: {
+        addListener: (
+          cb: (
+            message: unknown,
+            sender: { tab?: { id?: number } },
+            sendResponse: (response: unknown) => void,
+          ) => boolean,
+        ) => {
+          runtimeMessageListeners.push(cb);
+        },
+      },
       lastError: undefined,
     },
     storage: {
@@ -169,10 +221,34 @@ async function setupBackgroundHarness(options?: {
       query: tabsQuery,
       update: tabsUpdate,
       onActivated: noopListener,
-      onUpdated: noopListener,
+      onUpdated: {
+        addListener: (
+          cb: (
+            tabId: number,
+            changeInfo: { url?: string },
+            tab: { id: number; active: boolean; windowId: number; url?: string },
+          ) => void,
+        ) => {
+          tabUpdatedListeners.push(cb);
+        },
+      },
+      onRemoved: {
+        addListener: (cb: (tabId: number) => void) => {
+          tabRemovedListeners.push(cb);
+        },
+      },
     },
     webNavigation: {
-      onBeforeNavigate: noopListener,
+      onBeforeNavigate: {
+        addListener: (cb: (details: { tabId: number; url: string; frameId: number }) => void) => {
+          beforeNavigateListeners.push(cb);
+        },
+      },
+      onCommitted: {
+        addListener: (cb: (details: { tabId: number; url: string; frameId: number }) => void) => {
+          committedListeners.push(cb);
+        },
+      },
       onHistoryStateUpdated: noopListener,
     },
   };
@@ -212,6 +288,37 @@ async function setupBackgroundHarness(options?: {
     setTriggeredBlocks: (blocks) => {
       triggeredBlocks = blocks;
     },
+    setFailNextReportUsage: (fail) => {
+      failNextReportUsage = fail;
+    },
+    emitBeforeNavigate: (details) => {
+      for (const listener of beforeNavigateListeners) {
+        listener(details);
+      }
+    },
+    emitCommitted: (details) => {
+      for (const listener of committedListeners) {
+        listener(details);
+      }
+    },
+    emitTabUpdated: (tabId, changeInfo, tab) => {
+      for (const listener of tabUpdatedListeners) {
+        listener(tabId, changeInfo, tab);
+      }
+    },
+    emitTabRemoved: (tabId) => {
+      for (const listener of tabRemovedListeners) {
+        listener(tabId);
+      }
+    },
+    sendRuntimeMessage: (message, sender) =>
+      new Promise((resolve) => {
+        for (const listener of runtimeMessageListeners) {
+          listener(message, sender, (response) => {
+            resolve(response);
+          });
+        }
+      }),
     resetRecordedCalls,
   };
 }
@@ -352,15 +459,23 @@ describe("background enforcement", () => {
     vi.setSystemTime(new Date("2026-12-18T16:00:10Z"));
     await harness.bg.runHeartbeat(false);
 
-    expect(harness.sentRequests.some((r) => r.type === "report_usage" && r.domain === "youtube.com")).toBe(true);
+    expect(
+      harness.sentRequests.some(
+        (r) =>
+          r.type === "report_usage" &&
+          r.domain === "youtube.com" &&
+          r.url === "https://youtube.com/",
+      ),
+    ).toBe(true);
     expect(harness.tabsQuery).toHaveBeenCalledTimes(1);
+    expect(harness.tabsQuery).toHaveBeenCalledWith({});
     expect(harness.tabsUpdate).toHaveBeenCalledTimes(1);
     expect(harness.tabsUpdate).toHaveBeenCalledWith(5, {
       url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fyoutube.com%2F&blocks=Allowance",
     });
   });
 
-  it("runHeartbeat rechecks active tabs only once when both triggeredBlocks and active_web_blocks are truthy", async () => {
+  it("runHeartbeat rechecks ALL tabs across windows once when both triggeredBlocks and active_web_blocks are truthy", async () => {
     const harness = await setupBackgroundHarness({
       initialActiveTab: { id: 5, url: "https://youtube.com/", active: true, windowId: 1 },
       initialWindowFocused: true,
@@ -370,13 +485,21 @@ describe("background enforcement", () => {
     harness.setTriggeredBlocks(["blk-allow-1"]);
     harness.tabsQuery.mockResolvedValue([
       { id: 5, windowId: 1, active: true, url: "https://youtube.com/" },
+      { id: 9, windowId: 1, active: false, url: "https://youtube.com/" },
     ]);
 
     vi.setSystemTime(new Date("2026-12-18T16:00:10Z"));
     await harness.bg.runHeartbeat(false);
 
     expect(harness.tabsQuery).toHaveBeenCalledTimes(1);
-    expect(harness.tabsUpdate).toHaveBeenCalledTimes(1);
+    expect(harness.tabsQuery).toHaveBeenCalledWith({});
+    expect(harness.tabsUpdate).toHaveBeenCalledTimes(2);
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(5, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fyoutube.com%2F&blocks=Allowance",
+    });
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(9, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fyoutube.com%2F&blocks=Allowance",
+    });
   });
 
   it("runHeartbeat does not recheck active tabs when active_web_blocks is false and no blocks triggered", async () => {
@@ -392,5 +515,151 @@ describe("background enforcement", () => {
 
     expect(harness.tabsQuery).not.toHaveBeenCalled();
     expect(harness.tabsUpdate).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates concurrent onBeforeNavigate and tabs.onUpdated checks for the same tab and url", async () => {
+    const harness = await setupBackgroundHarness();
+    harness.setBlockedUrls({ "https://reddit.com/r/rust": ["Focus"] });
+
+    harness.emitBeforeNavigate({
+      tabId: 12,
+      url: "https://reddit.com/r/rust",
+      frameId: 0,
+    });
+    harness.emitTabUpdated(
+      12,
+      { url: "https://reddit.com/r/rust" },
+      { id: 12, active: true, windowId: 1, url: "https://reddit.com/r/rust" },
+    );
+
+    await flushMicrotasks();
+
+    const checkRequests = harness.sentRequests.filter((r) => r.type === "check_url");
+    expect(checkRequests).toHaveLength(1);
+    expect(harness.tabsUpdate).toHaveBeenCalledTimes(1);
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(12, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Freddit.com%2Fr%2Frust&blocks=Focus",
+    });
+  });
+
+  it("returns to last safe url in one click via go_back message and sets committed=1 when committed", async () => {
+    const harness = await setupBackgroundHarness();
+    harness.setBlockedUrls({ "https://x.com/": ["Social"] });
+
+    await harness.bg.checkAndEnforceTab(20, "https://docs.rs/");
+    harness.emitCommitted({ tabId: 20, url: "https://x.com/", frameId: 0 });
+    await harness.bg.checkAndEnforceTab(20, "https://x.com/");
+
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(20, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fx.com%2F&blocks=Social&committed=1",
+    });
+
+    harness.tabsUpdate.mockClear();
+
+    const res = await harness.sendRuntimeMessage(
+      { type: "go_back", blockedUrl: "https://x.com/" },
+      { tab: { id: 20 } },
+    );
+    expect(res).toEqual({ handled: true });
+    expect(harness.tabsUpdate).toHaveBeenCalledTimes(1);
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(20, { url: "https://docs.rs/" });
+
+    harness.emitTabRemoved(20);
+    const afterClose = await harness.sendRuntimeMessage(
+      { type: "go_back", blockedUrl: "https://x.com/" },
+      { tab: { id: 20 } },
+    );
+    expect(afterClose).toEqual({ handled: false });
+  });
+
+  it("clears committedUrlByTab after redirecting so a subsequent pre-commit block omits committed=1", async () => {
+    const harness = await setupBackgroundHarness();
+    harness.setBlockedUrls({ "https://x.com/": ["Social"] });
+
+    harness.emitCommitted({ tabId: 21, url: "https://x.com/", frameId: 0 });
+    await harness.bg.checkAndEnforceTab(21, "https://x.com/");
+
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(21, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fx.com%2F&blocks=Social&committed=1",
+    });
+
+    harness.tabsUpdate.mockClear();
+
+    harness.emitBeforeNavigate({ tabId: 21, url: "https://x.com/", frameId: 0 });
+    await flushMicrotasks();
+
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(21, {
+      url: "chrome-extension://test-ext-id/blocked.html?url=https%3A%2F%2Fx.com%2F&blocks=Social",
+    });
+  });
+
+  it("flushes previous url chunk when path changes on the same domain", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 15_000);
+    await harness.bg.handleActiveTabUrlUpdated(1, "https://youtube.com/shorts/abc");
+
+    const usageReports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(usageReports).toHaveLength(1);
+    expect(usageReports[0]).toMatchObject({
+      type: "report_usage",
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 15,
+    });
+
+    vi.setSystemTime(baseMs + 25_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const updatedReports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(updatedReports).toHaveLength(2);
+    expect(updatedReports[1]).toMatchObject({
+      type: "report_usage",
+      domain: "youtube.com",
+      url: "https://youtube.com/shorts/abc",
+      duration_secs: 10,
+    });
+  });
+
+  it("preserves elapsed usage time when report_usage transiently fails on the same url", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/shorts/abc",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+
+    const baseMs = Date.now();
+    harness.setFailNextReportUsage(true);
+    vi.setSystemTime(baseMs + 12_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    vi.setSystemTime(baseMs + 20_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const usageReports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(usageReports).toHaveLength(2);
+    expect(usageReports[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/shorts/abc",
+      duration_secs: 12,
+    });
+    expect(usageReports[1]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/shorts/abc",
+      duration_secs: 20,
+    });
   });
 });

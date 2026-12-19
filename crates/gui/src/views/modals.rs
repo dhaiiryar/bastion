@@ -28,7 +28,7 @@ pub fn view_lock_dialog(dialog: &LockDialogState) -> Element<'_, Message> {
         ]
         .align_y(Alignment::Center),
         rule::horizontal(1),
-        kinds_row,
+        kinds_row.wrap().vertical_spacing(8),
         params,
     ]
     .spacing(14);
@@ -55,7 +55,12 @@ pub fn view_lock_dialog(dialog: &LockDialogState) -> Element<'_, Message> {
         .spacing(10),
     );
 
-    container(card).width(540).padding(22).style(theme::modal_card_style).into()
+    container(scrollable(card).height(Length::Shrink))
+        .width(Length::Fill)
+        .max_width(540)
+        .padding(22)
+        .style(theme::modal_card_style)
+        .into()
 }
 
 fn view_lock_params(dialog: &LockDialogState) -> Element<'_, Message> {
@@ -202,7 +207,12 @@ pub fn view_proof_dialog(dialog: &ProofDialogState) -> Element<'_, Message> {
         .spacing(10),
     );
 
-    container(card).width(560).padding(22).style(theme::modal_card_style).into()
+    container(scrollable(card).height(Length::Shrink))
+        .width(Length::Fill)
+        .max_width(560)
+        .padding(22)
+        .style(theme::modal_card_style)
+        .into()
 }
 
 fn view_proof_body(dialog: &ProofDialogState) -> Element<'_, Message> {

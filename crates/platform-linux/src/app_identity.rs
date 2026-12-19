@@ -181,6 +181,54 @@ pub fn sweep_blocked_processes_in(
     terminated_pids
 }
 
+/// Scans running non-kernel processes under `proc_root` and returns their [`OwnedAppIdentity`]
+/// entries (skipping PID 0-2, `self_pid`, kernel threads, and zombies).
+pub fn scan_running_processes_in(
+    proc_root: &Path,
+    self_pid: u32,
+    hash_cache: Option<&Mutex<Sha256Cache>>,
+) -> Vec<OwnedAppIdentity> {
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+
+    let mut identities = Vec::new();
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 2 || pid == self_pid {
+            continue;
+        }
+
+        let proc_dir = proc_root.join(pid_str);
+        if is_kernel_thread(&proc_dir) {
+            continue;
+        }
+
+        let Some(identity) = inspect_process_in(proc_root, pid, None, None, hash_cache) else {
+            continue;
+        };
+
+        // Kernel threads and zombies have neither an executable link nor command-line arguments.
+        if identity.exe.is_none() && fs::read(proc_dir.join("cmdline")).is_ok_and(|bytes| bytes.is_empty()) {
+            continue;
+        }
+
+        identities.push(identity);
+    }
+
+    identities
+}
+
 fn is_kernel_thread(proc_dir: &Path) -> bool {
     let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
         return false;

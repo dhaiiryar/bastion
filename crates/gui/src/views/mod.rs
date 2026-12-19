@@ -107,13 +107,18 @@ fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
     let socket_caption =
         text(app.socket_path.display().to_string()).size(11).font(Font::MONOSPACE).color(theme::TEXT_MUTED);
 
+    let sidebar_middle = scrollable(
+        column![column![nav_dashboard, nav_blocks, nav_stats, nav_frozen, nav_tester].spacing(6), new_block_btn,]
+            .spacing(12)
+            .width(Length::Fill),
+    )
+    .height(Length::Fill);
+
     let content = column![
         brand,
         status_pill,
         rule::horizontal(1),
-        column![nav_dashboard, nav_blocks, nav_stats, nav_frozen, nav_tester].spacing(6),
-        new_block_btn,
-        space::vertical(),
+        sidebar_middle,
         rule::horizontal(1),
         socket_caption,
         refresh_btn,
@@ -170,7 +175,7 @@ pub(super) fn pill_badge<'a>(label: impl Into<String>, color: Color) -> Element<
 
 /// Renders a page header with title and optional muted subtitle.
 pub(super) fn page_header(title: &str, subtitle: Option<String>) -> Element<'_, Message> {
-    let mut col = column![text(title).size(24).color(theme::TEXT_PRIMARY)].spacing(4);
+    let mut col = column![text(title).size(24).color(theme::TEXT_PRIMARY)].spacing(4).width(Length::Fill);
     if let Some(sub) = subtitle {
         col = col.push(text(sub).size(13).color(theme::TEXT_MUTED));
     }

@@ -156,7 +156,7 @@ describe("NativeHostClient", () => {
     });
   });
 
-  it("sends report_usage requests and resolves usage_ack responses", async () => {
+  it("sends report_usage requests with optional url and resolves usage_ack responses", async () => {
     const port = new MockPort();
     const client = new NativeHostClient({ connectFn: () => port, timeoutMs: 1000 });
 
@@ -167,10 +167,12 @@ describe("NativeHostClient", () => {
       type: string;
       domain: string;
       duration_secs: number;
+      url?: string;
     };
     expect(req.type).toBe("report_usage");
     expect(req.domain).toBe("youtube.com");
     expect(req.duration_secs).toBe(45);
+    expect("url" in req).toBe(false);
 
     port.emitMessage({
       id: req.id,
@@ -185,6 +187,39 @@ describe("NativeHostClient", () => {
       type: "usage_ack",
       recorded_secs: 45,
       triggered_blocks: ["blk-allow-1"],
+    });
+
+    const promiseWithUrl = client.reportUsage(
+      "youtube.com",
+      30,
+      "https://youtube.com/shorts/abc123",
+    );
+    expect(port.posted).toHaveLength(2);
+    const reqWithUrl = port.posted[1] as {
+      id: number;
+      type: string;
+      domain: string;
+      duration_secs: number;
+      url?: string;
+    };
+    expect(reqWithUrl.type).toBe("report_usage");
+    expect(reqWithUrl.domain).toBe("youtube.com");
+    expect(reqWithUrl.duration_secs).toBe(30);
+    expect(reqWithUrl.url).toBe("https://youtube.com/shorts/abc123");
+
+    port.emitMessage({
+      id: reqWithUrl.id,
+      type: "usage_ack",
+      recorded_secs: 30,
+      triggered_blocks: [],
+    });
+
+    const ackWithUrl = await promiseWithUrl;
+    expect(ackWithUrl).toEqual({
+      id: reqWithUrl.id,
+      type: "usage_ack",
+      recorded_secs: 30,
+      triggered_blocks: [],
     });
   });
 });

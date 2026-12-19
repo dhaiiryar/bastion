@@ -148,7 +148,6 @@ fn view_frozen_and_session_locker<'a>(
     let mut body = column![
         row![
             text("Frozen Turkey & Session Locker").size(16).color(theme::TEXT_PRIMARY),
-            space::horizontal(),
             frozen_badge,
             button(text("Manage Frozen Turkey").size(12))
                 .padding([5, 12])
@@ -156,7 +155,9 @@ fn view_frozen_and_session_locker<'a>(
                 .on_press(Message::Navigate(Page::Frozen)),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6),
         kv_row("Frozen State", if frozen.active { "Active" } else { "Inactive" }),
         kv_row("Frozen Mode", mode_text),
         kv_row("Remaining", remaining_text),

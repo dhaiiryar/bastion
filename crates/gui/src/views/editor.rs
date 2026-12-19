@@ -2,7 +2,7 @@
 
 use bastion_core::Mode;
 use bastion_core::schedule::Weekday;
-use iced::widget::{button, checkbox, column, container, radio, row, rule, space, text, text_input};
+use iced::widget::{button, checkbox, column, container, radio, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Font, Length};
 
 use super::{page_header, pill_badge};
@@ -77,7 +77,9 @@ fn view_general_section(editor: &EditorState) -> Element<'_, Message> {
         radio("Blocklist (block listed sites)", Mode::Blocklist, Some(editor.mode), Message::EditorModeChanged),
         radio("Allowlist (allow only listed sites)", Mode::Allowlist, Some(editor.mode), Message::EditorModeChanged),
     ]
-    .spacing(20);
+    .spacing(20)
+    .wrap()
+    .vertical_spacing(8);
 
     let enabled_cb = checkbox(editor.enabled).label("Enabled").on_toggle(Message::EditorEnabledToggled);
     let sched_lock_cb = checkbox(editor.schedule_lock)
@@ -89,7 +91,7 @@ fn view_general_section(editor: &EditorState) -> Element<'_, Message> {
             text("General").size(16).color(theme::TEXT_PRIMARY),
             column![text("Block Name").size(13).color(theme::TEXT_MUTED), name_input].spacing(6),
             column![text("Website Mode").size(13).color(theme::TEXT_MUTED), mode_row].spacing(6),
-            row![enabled_cb, sched_lock_cb].spacing(24),
+            row![enabled_cb, sched_lock_cb].spacing(24).wrap().vertical_spacing(8),
         ]
         .spacing(12),
     )
@@ -247,7 +249,9 @@ fn view_schedule_section(editor: &EditorState) -> Element<'_, Message> {
             Message::EditorScheduleKindChanged
         ),
     ]
-    .spacing(20);
+    .spacing(20)
+    .wrap()
+    .vertical_spacing(8);
 
     let mut col = column![text("Schedule").size(16).color(theme::TEXT_PRIMARY), kind_row].spacing(12);
 
@@ -266,39 +270,9 @@ fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
         preset_button("All", SchedulePreset::AllDay),
         preset_button("Clear", SchedulePreset::Clear),
     ]
-    .spacing(8);
-
-    let mut hour_header = row![space::horizontal().width(48)].spacing(2);
-    for hour in 0..24 {
-        hour_header = hour_header.push(
-            container(text(format!("{hour:02}")).size(10).color(theme::TEXT_MUTED))
-                .width(Length::Fill)
-                .center_x(Length::Fill),
-        );
-    }
-
-    let mut grid_rows = column![hour_header].spacing(3);
-    for (day_idx, day) in Weekday::ALL.iter().enumerate() {
-        let day_full = editor.schedule_grid.is_day_full(day_idx);
-        let day_btn = button(text(day.to_string().to_uppercase()).size(11))
-            .width(48)
-            .padding([4, 6])
-            .style(theme::nav_button_style(day_full))
-            .on_press(Message::EditorToggleScheduleDay(day_idx));
-
-        let mut cells = row![day_btn].spacing(2).align_y(Alignment::Center);
-        for hour in 0..24 {
-            let active = editor.schedule_grid.cells[day_idx][hour];
-            cells = cells.push(
-                button(text(""))
-                    .width(Length::Fill)
-                    .height(22)
-                    .style(theme::grid_cell_style(active))
-                    .on_press(Message::EditorToggleScheduleCell(day_idx, hour)),
-            );
-        }
-        grid_rows = grid_rows.push(cells);
-    }
+    .spacing(8)
+    .wrap()
+    .vertical_spacing(6);
 
     let custom_slot_row = row![
         text_input("mon-fri 09:30-17:15", &editor.custom_slot_input)
@@ -314,9 +288,11 @@ fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
     ]
     .spacing(10);
 
+    let grid_scroll = view_schedule_grid(editor);
+
     let mut col = column![
         presets,
-        grid_rows,
+        grid_scroll,
         rule::horizontal(1),
         text("Custom or sub-hour slot (e.g. `mon-fri 09:30-17:15`):").size(12).color(theme::TEXT_MUTED),
         custom_slot_row,
@@ -368,6 +344,45 @@ fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
     );
 
     col.into()
+}
+
+fn view_schedule_grid(editor: &EditorState) -> Element<'_, Message> {
+    let mut hour_header = row![space::horizontal().width(48)].spacing(2);
+    for hour in 0..24 {
+        hour_header = hour_header.push(
+            container(text(format!("{hour:02}")).size(10).color(theme::TEXT_MUTED))
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+        );
+    }
+
+    let mut grid_rows = column![hour_header].spacing(3);
+    for (day_idx, day) in Weekday::ALL.iter().enumerate() {
+        let day_full = editor.schedule_grid.is_day_full(day_idx);
+        let day_btn = button(text(day.to_string().to_uppercase()).size(11))
+            .width(48)
+            .padding([4, 6])
+            .style(theme::nav_button_style(day_full))
+            .on_press(Message::EditorToggleScheduleDay(day_idx));
+
+        let mut cells = row![day_btn].spacing(2).align_y(Alignment::Center);
+        for hour in 0..24 {
+            let active = editor.schedule_grid.cells[day_idx][hour];
+            cells = cells.push(
+                button(text(""))
+                    .width(Length::Fill)
+                    .height(22)
+                    .style(theme::grid_cell_style(active))
+                    .on_press(Message::EditorToggleScheduleCell(day_idx, hour)),
+            );
+        }
+        grid_rows = grid_rows.push(cells);
+    }
+
+    scrollable(grid_rows.width(Length::Fixed(720.0)))
+        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default()))
+        .width(Length::Fill)
+        .into()
 }
 
 fn preset_button(label: &str, preset: SchedulePreset) -> Element<'_, Message> {
@@ -424,7 +439,9 @@ fn view_allowance_and_breaks_section(editor: &EditorState) -> Element<'_, Messag
             .spacing(4)
             .width(180),
         ]
-        .spacing(14),
+        .spacing(14)
+        .wrap()
+        .vertical_spacing(8),
     ]
     .spacing(8);
 

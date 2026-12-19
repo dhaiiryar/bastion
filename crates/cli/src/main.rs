@@ -481,7 +481,7 @@ fn build_stats_request(action: StatsAction) -> Result<Request> {
         StatsAction::Record { kind, target, duration } => {
             let kind = UsageKind::from_str(&kind)?;
             let duration_secs = parse_duration_u32(&duration)?;
-            Ok(Request::ReportUsage { kind, target, duration_secs })
+            Ok(Request::ReportUsage { kind, target, url: None, duration_secs })
         }
     }
 }
@@ -1603,7 +1603,12 @@ mod tests {
         let Command::Stats(args) = record.command else { panic!("expected stats") };
         assert_eq!(
             build_stats_request(args.action).unwrap(),
-            Request::ReportUsage { kind: UsageKind::Site, target: "reddit.com".to_owned(), duration_secs: 300 }
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 300,
+            }
         );
 
         let record_app = Cli::try_parse_from([
@@ -1621,7 +1626,7 @@ mod tests {
         let Command::Stats(args) = record_app.command else { panic!("expected stats") };
         assert_eq!(
             build_stats_request(args.action).unwrap(),
-            Request::ReportUsage { kind: UsageKind::App, target: "steam".to_owned(), duration_secs: 90 }
+            Request::ReportUsage { kind: UsageKind::App, target: "steam".to_owned(), url: None, duration_secs: 90 }
         );
 
         let bad_kind = Cli::try_parse_from([

@@ -221,16 +221,24 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
     let (state, clock_tracker) = load_daemon_state(args, db_path, Arc::clone(&clock_jump_notify))?;
 
     let initial_snapshot = state.policy_snapshot();
+    let initial_needs_browser_policy = state.needs_browser_policy();
     let initial_frozen = state.active_frozen().cloned();
     let tamper_notify = Arc::new(Notify::new());
-    let (enforcers, browser_controller) =
-        match init_all_enforcers(args, &initial_snapshot, initial_frozen.as_ref(), Arc::clone(&tamper_notify)).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = clock_tracker.shutdown();
-                return Err(err);
-            }
-        };
+    let (enforcers, browser_controller) = match init_all_enforcers(
+        args,
+        &initial_snapshot,
+        initial_needs_browser_policy,
+        initial_frozen.as_ref(),
+        Arc::clone(&tamper_notify),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = clock_tracker.shutdown();
+            return Err(err);
+        }
+    };
     let initial_managed_paths =
         server::collect_managed_paths(enforcers.web.as_ref(), enforcers.browser_policy.as_ref());
     if let Err(err) = enforcers.tamper.update_targets(&initial_managed_paths, state.has_active_protections()) {
@@ -346,7 +354,7 @@ fn spawn_background_tasks(
             ),
         ),
     ];
-    if enforcers.window_tracker.status().active && args.stats_poll_secs > 0 {
+    if args.stats_poll_secs > 0 {
         tasks.push((
             "window-tracker",
             spawn_window_tracker_loop(
@@ -411,18 +419,18 @@ fn load_daemon_state(
 async fn init_all_enforcers(
     args: &Args,
     initial_snapshot: &PolicySnapshot,
+    initial_needs_browser_policy: bool,
     initial_frozen: Option<&FrozenSession>,
     tamper_notify: Arc<Notify>,
 ) -> Result<(Enforcers, Arc<dyn BrowserProcessController>)> {
     let web_enforcer = init_web_enforcer(args, initial_snapshot).await?;
-    let (browser_policy, browser_controller) =
-        match init_browser_enforcers(args, initial_snapshot.has_active_web_blocks()).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                shutdown_web_enforcer(web_enforcer).await;
-                return Err(err);
-            }
-        };
+    let (browser_policy, browser_controller) = match init_browser_enforcers(args, initial_needs_browser_policy).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            shutdown_web_enforcer(web_enforcer).await;
+            return Err(err);
+        }
+    };
     let app_enforcer = match init_app_enforcer(args, initial_snapshot).await {
         Ok(enforcer) => enforcer,
         Err(err) => {
@@ -638,44 +646,126 @@ fn spawn_window_tracker_loop(
                     }
                 }
                 () = tokio::time::sleep(poll_interval) => {
-                    let tracker = Arc::clone(&enforcers.window_tracker);
-                    let window_res = tokio::task::spawn_blocking(move || tracker.active_window()).await;
-                    match window_res {
-                        Ok(Ok(Some(win))) => {
-                            let triggered = {
-                                let mut guard = state.lock().expect("daemon state mutex poisoned");
-                                guard.record_active_window_usage(&win, poll_secs_u32)
-                            };
-                            match triggered {
-                                Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
-                                    info!(
-                                        ?triggered_blocks,
-                                        app_id = %win.app_id,
-                                        "daily allowance exhausted via active window tracking"
-                                    );
-                                    if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
-                                        error!(error = %err, "failed to apply policy after allowance exhaustion");
-                                    }
-                                    schedule_notify.notify_one();
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    warn!(error = %err, "failed to record active window usage");
-                                }
+                    let window_opt = if enforcers.window_tracker.status().active {
+                        let tracker = Arc::clone(&enforcers.window_tracker);
+                        match tokio::task::spawn_blocking(move || tracker.active_window()).await {
+                            Ok(Ok(win)) => win,
+                            Ok(Err(err)) => {
+                                warn!(error = %err, "active window poll failed");
+                                None
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "active window poll task panicked");
+                                None
                             }
                         }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(err)) => {
-                            warn!(error = %err, "active window poll failed");
+                    } else {
+                        None
+                    };
+
+                    if let Some(win) = window_opt {
+                        let triggered = {
+                            let mut guard = state.lock().expect("daemon state mutex poisoned");
+                            guard.record_active_window_usage(&win, poll_secs_u32)
+                        };
+                        match triggered {
+                            Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
+                                info!(
+                                    ?triggered_blocks,
+                                    app_id = %win.app_id,
+                                    "daily allowance exhausted via active window tracking"
+                                );
+                                if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
+                                    error!(error = %err, "failed to apply policy after allowance exhaustion");
+                                }
+                                schedule_notify.notify_one();
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, "failed to record active window usage");
+                            }
                         }
-                        Err(err) => {
-                            warn!(error = %err, "active window poll task panicked");
-                        }
+                        continue;
                     }
+
+                    let max_external_age = Duration::from_secs(clamped_secs.saturating_mul(2));
+                    run_proc_allowance_fallback(
+                        &state,
+                        &enforcers,
+                        &apply_lock,
+                        &schedule_notify,
+                        max_external_age,
+                        poll_secs_u32,
+                    )
+                    .await;
                 }
             }
         }
     })
+}
+
+async fn run_proc_allowance_fallback(
+    state: &Arc<Mutex<DaemonState>>,
+    enforcers: &Enforcers,
+    apply_lock: &Arc<AsyncMutex<()>>,
+    schedule_notify: &Arc<Notify>,
+    max_external_age: Duration,
+    poll_secs_u32: u32,
+) {
+    let fallback_blocks = {
+        let guard = state.lock().expect("daemon state mutex poisoned");
+        if guard.should_run_proc_allowance_fallback(max_external_age) {
+            guard.active_allowance_app_blocks()
+        } else {
+            Vec::new()
+        }
+    };
+    if fallback_blocks.is_empty() {
+        return;
+    }
+
+    let needs_sha256 =
+        fallback_blocks.iter().any(|(_, rules)| rules.iter().any(|r| matches!(r, bastion_core::AppRule::Sha256(_))));
+    let scan_res = tokio::task::spawn_blocking(move || {
+        let identities = crate::platform::scan_running_app_identities(needs_sha256);
+        let mut resolved = std::collections::HashMap::new();
+        for (block_id, rules) in fallback_blocks {
+            let expanded = crate::platform::resolve_desktop_app_rules(&rules);
+            if !expanded.is_empty() {
+                resolved.insert(block_id, expanded);
+            }
+        }
+        (identities, resolved)
+    })
+    .await;
+
+    match scan_res {
+        Ok((identities, resolved)) if !identities.is_empty() => {
+            let triggered = {
+                let borrowed: Vec<_> =
+                    identities.iter().map(crate::platform::ScannedAppIdentity::as_identity).collect();
+                let mut guard = state.lock().expect("daemon state mutex poisoned");
+                guard.record_scanned_allowance_usage(&borrowed, &resolved, poll_secs_u32)
+            };
+            match triggered {
+                Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
+                    info!(?triggered_blocks, "daily allowance exhausted via /proc fallback tracking");
+                    if let Err(err) = server::sync_policy(state, enforcers, apply_lock).await {
+                        error!(error = %err, "failed to apply policy after allowance exhaustion");
+                    }
+                    schedule_notify.notify_one();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to record /proc fallback app usage");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, "/proc fallback allowance scan task panicked");
+        }
+    }
 }
 
 fn spawn_heartbeat_loop(

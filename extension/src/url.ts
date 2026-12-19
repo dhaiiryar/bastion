@@ -26,10 +26,17 @@ export function extractHostname(rawUrl: string): string | null {
   }
 }
 
+export interface BlockedPageParams {
+  url: string;
+  blocks: string[];
+  committed: boolean;
+}
+
 export function buildBlockedPageUrl(
   extensionBaseUrl: string,
   blockedUrl: string,
   blockNames: string[],
+  committed = false,
 ): string {
   const normalizedBase = extensionBaseUrl.endsWith("/")
     ? extensionBaseUrl
@@ -37,5 +44,20 @@ export function buildBlockedPageUrl(
   const target = new URL("blocked.html", normalizedBase);
   target.searchParams.set("url", blockedUrl);
   target.searchParams.set("blocks", blockNames.join(","));
+  if (committed) {
+    target.searchParams.set("committed", "1");
+  }
   return target.toString();
+}
+
+export function parseBlockedPageParams(search: string): BlockedPageParams {
+  const params = new URLSearchParams(search);
+  const url = params.get("url") ?? "";
+  const rawBlocks = params.get("blocks") ?? "";
+  const blocks = rawBlocks
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  const committed = params.get("committed") === "1";
+  return { url, blocks, committed };
 }

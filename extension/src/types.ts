@@ -22,6 +22,7 @@ export interface ReportUsageRequest {
   type: "report_usage";
   domain: string;
   duration_secs: number;
+  url?: string;
 }
 
 export type NativeRequest =
@@ -93,3 +94,12 @@ export type PopupMessage = { type: "get_state" } | { type: "ping_daemon" };
 export type PopupResponse =
   | { ok: true; state: ExtensionState }
   | { ok: false; error: string; state: ExtensionState };
+
+export interface GoBackMessage {
+  type: "go_back";
+  blockedUrl?: string;
+}
+
+export interface GoBackResponse {
+  handled: boolean;
+}

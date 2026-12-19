@@ -276,6 +276,8 @@ pub enum Request {
     ReportUsage {
         kind: UsageKind,
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
         duration_secs: u32,
     },
     ReportWindowUsage {
