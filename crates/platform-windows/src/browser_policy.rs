@@ -1,4 +1,4 @@
-//! Windows registry browser policy and Native Messaging Host enforcement.
+//! Windows Native Messaging Host (NMH) enforcement and legacy registry policy cleanup.
 
 use std::fmt;
 use std::fs;
@@ -228,7 +228,7 @@ impl Default for WindowsBrowserPolicyConfig {
     }
 }
 
-/// Windows [`BrowserPolicyEnforcer`] managing HKLM policy keys and Native Messaging Host manifests.
+/// Windows [`BrowserPolicyEnforcer`] managing HKLM Native Messaging Host registration, NMH manifests, and legacy policy cleanup.
 #[derive(Debug)]
 pub struct WindowsBrowserPolicyEnforcer<R: RegistryRunner = SystemRegistryRunner> {
     config: WindowsBrowserPolicyConfig,
@@ -318,45 +318,9 @@ impl<R: RegistryRunner> WindowsBrowserPolicyEnforcer<R> {
         })
     }
 
-    fn expected_chromium_extension_settings(&self) -> Option<String> {
-        let ext_id = self.config.chromium_extension_id.as_deref()?;
-        let entry = match self.config.chromium_update_url.as_deref() {
-            Some(update_url) => json!({
-                ext_id: {
-                    "installation_mode": "force_installed",
-                    "update_url": update_url,
-                }
-            }),
-            None => json!({
-                ext_id: {
-                    "installation_mode": "normal_installed",
-                }
-            }),
-        };
-        serde_json::to_string(&entry).ok()
-    }
-
-    fn expected_firefox_extension_settings(&self) -> Vec<String> {
-        let entry = match self.config.firefox_install_url.as_deref() {
-            Some(url) => json!({
-                self.config.firefox_extension_id.clone(): {
-                    "installation_mode": "force_installed",
-                    "install_url": url,
-                    "private_browsing": true,
-                }
-            }),
-            None => json!({
-                self.config.firefox_extension_id.clone(): {
-                    "private_browsing": true,
-                }
-            }),
-        };
-        let rendered = serde_json::to_string_pretty(&entry).unwrap_or_else(|_| "{}".to_owned());
-        rendered.lines().map(ToOwned::to_owned).collect()
-    }
-
     fn install_policies(&self) -> Result<(), PlatformError> {
         let targets = self.resolve_targets()?;
+        self.cleanup_legacy_policies()?;
 
         for &browser in &targets {
             let nmh_path = self.nmh_manifest_path(browser);
@@ -369,17 +333,13 @@ impl<R: RegistryRunner> WindowsBrowserPolicyEnforcer<R> {
                     None,
                     &RegistryValue::Sz(nmh_path.to_string_lossy().into_owned()),
                 )?;
-                self.install_firefox_registry_policies()?;
-            } else {
-                if let Some(nmh_value) = self.render_chromium_nmh() {
-                    write_json_atomically(&nmh_path, &nmh_value)?;
-                    self.runner.set_value(
-                        &nmh_reg_key,
-                        None,
-                        &RegistryValue::Sz(nmh_path.to_string_lossy().into_owned()),
-                    )?;
-                }
-                self.install_chromium_registry_policies(browser)?;
+            } else if let Some(nmh_value) = self.render_chromium_nmh() {
+                write_json_atomically(&nmh_path, &nmh_value)?;
+                self.runner.set_value(
+                    &nmh_reg_key,
+                    None,
+                    &RegistryValue::Sz(nmh_path.to_string_lossy().into_owned()),
+                )?;
             }
         }
 
@@ -388,62 +348,84 @@ impl<R: RegistryRunner> WindowsBrowserPolicyEnforcer<R> {
         Ok(())
     }
 
-    fn install_chromium_registry_policies(&self, browser: BrowserKind) -> Result<(), PlatformError> {
-        let base_key = policy_registry_base(browser);
-        self.runner.set_value(base_key, Some("DnsOverHttpsMode"), &RegistryValue::Sz("off".to_owned()))?;
-        self.runner.set_value(base_key, Some("IncognitoModeAvailability"), &RegistryValue::Dword(1))?;
-
-        let url_blocklist_key = format!(r"{base_key}\URLBlocklist");
-        self.runner.set_value(&url_blocklist_key, Some("1"), &RegistryValue::Sz("chrome://extensions".to_owned()))?;
-
-        let forcelist_key = format!(r"{base_key}\ExtensionInstallForcelist");
-        if let (Some(ext_id), Some(update_url)) =
-            (self.config.chromium_extension_id.as_deref(), self.config.chromium_update_url.as_deref())
-        {
-            self.runner.set_value(&forcelist_key, Some("1"), &RegistryValue::Sz(format!("{ext_id};{update_url}")))?;
+    fn delete_key_if_exists(&self, key: &str) -> Result<bool, PlatformError> {
+        if self.runner.key_exists(key)? {
+            self.runner.delete_key(key)?;
+            Ok(true)
         } else {
-            self.runner.delete_key(&forcelist_key)?;
+            Ok(false)
         }
+    }
 
-        if let Some(ext_settings) = self.expected_chromium_extension_settings() {
-            self.runner.set_value(base_key, Some("ExtensionSettings"), &RegistryValue::Sz(ext_settings))?;
+    fn delete_value_if_exists(&self, key: &str, name: &str) -> Result<bool, PlatformError> {
+        if self.runner.get_value(key, Some(name))?.is_some() {
+            self.runner.delete_value(key, Some(name))?;
+            Ok(true)
         } else {
+            Ok(false)
+        }
+    }
+
+    fn cleanup_extension_settings(
+        &self,
+        base_key: &str,
+        extension_id: &str,
+        is_firefox: bool,
+    ) -> Result<bool, PlatformError> {
+        let Some(existing) = self.runner.get_value(base_key, Some("ExtensionSettings"))? else {
+            return Ok(false);
+        };
+        let raw_json = match existing {
+            RegistryValue::Sz(s) => s,
+            RegistryValue::MultiSz(lines) => lines.join("\n"),
+            RegistryValue::Dword(_) => return Ok(false),
+        };
+        let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw_json) else {
+            return Ok(false);
+        };
+        if map.remove(extension_id).is_none() {
+            return Ok(false);
+        }
+        if map.is_empty() {
             self.runner.delete_value(base_key, Some("ExtensionSettings"))?;
+            return Ok(true);
         }
-
-        Ok(())
+        let updated = if is_firefox {
+            let rendered = serde_json::to_string_pretty(&Value::Object(map))
+                .map_err(|err| PlatformError::Io(std::io::Error::other(format!("JSON serialization failed: {err}"))))?;
+            RegistryValue::MultiSz(rendered.lines().map(ToOwned::to_owned).collect())
+        } else {
+            let rendered = serde_json::to_string(&Value::Object(map))
+                .map_err(|err| PlatformError::Io(std::io::Error::other(format!("JSON serialization failed: {err}"))))?;
+            RegistryValue::Sz(rendered)
+        };
+        self.runner.set_value(base_key, Some("ExtensionSettings"), &updated)?;
+        Ok(true)
     }
 
-    fn install_firefox_registry_policies(&self) -> Result<(), PlatformError> {
-        let base_key = policy_registry_base(BrowserKind::Firefox);
-        let doh_key = format!(r"{base_key}\DNSOverHTTPS");
-        self.runner.set_value(&doh_key, Some("Enabled"), &RegistryValue::Dword(0))?;
-        self.runner.set_value(&doh_key, Some("Locked"), &RegistryValue::Dword(1))?;
-        self.runner.set_value(base_key, Some("BlockAboutAddons"), &RegistryValue::Dword(1))?;
-        self.runner.set_value(
-            base_key,
-            Some("ExtensionSettings"),
-            &RegistryValue::MultiSz(self.expected_firefox_extension_settings()),
-        )?;
-        Ok(())
-    }
-
-    fn remove_policies(&self) -> Result<(), PlatformError> {
+    fn cleanup_legacy_policies(&self) -> Result<bool, PlatformError> {
+        let mut cleaned = false;
         for browser in ALL_BROWSERS {
             let base_key = policy_registry_base(browser);
             if browser == BrowserKind::Firefox {
-                self.runner.delete_key(&format!(r"{base_key}\DNSOverHTTPS"))?;
-                self.runner.delete_value(base_key, Some("BlockAboutAddons"))?;
-                self.runner.delete_value(base_key, Some("ExtensionSettings"))?;
+                cleaned |= self.delete_key_if_exists(&format!(r"{base_key}\DNSOverHTTPS"))?;
+                cleaned |= self.delete_value_if_exists(base_key, "BlockAboutAddons")?;
+                cleaned |= self.cleanup_extension_settings(base_key, &self.config.firefox_extension_id, true)?;
             } else {
-                self.runner.delete_value(base_key, Some("DnsOverHttpsMode"))?;
-                self.runner.delete_value(base_key, Some("IncognitoModeAvailability"))?;
-                self.runner.delete_value(base_key, Some("ExtensionSettings"))?;
-                self.runner.delete_key(&format!(r"{base_key}\URLBlocklist"))?;
-                self.runner.delete_key(&format!(r"{base_key}\ExtensionInstallForcelist"))?;
+                cleaned |= self.delete_value_if_exists(base_key, "DnsOverHttpsMode")?;
+                cleaned |= self.delete_value_if_exists(base_key, "IncognitoModeAvailability")?;
+                if let Some(ext_id) = self.config.chromium_extension_id.as_deref() {
+                    cleaned |= self.cleanup_extension_settings(base_key, ext_id, false)?;
+                }
+                cleaned |= self.delete_key_if_exists(&format!(r"{base_key}\URLBlocklist"))?;
+                cleaned |= self.delete_key_if_exists(&format!(r"{base_key}\ExtensionInstallForcelist"))?;
             }
         }
+        Ok(cleaned)
+    }
 
+    fn remove_policies(&self) -> Result<(), PlatformError> {
+        self.cleanup_legacy_policies()?;
         self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.active.store(false, Ordering::Release);
         Ok(())
@@ -458,20 +440,7 @@ impl<R: RegistryRunner> WindowsBrowserPolicyEnforcer<R> {
             if !json_file_matches(&nmh_path, &self.render_firefox_nmh()) {
                 return Ok(true);
             }
-            if self.runner.get_value(&nmh_reg_key, None)? != Some(expected_nmh_reg) {
-                return Ok(true);
-            }
-            let base_key = policy_registry_base(BrowserKind::Firefox);
-            let doh_key = format!(r"{base_key}\DNSOverHTTPS");
-            if self.runner.get_value(&doh_key, Some("Enabled"))? != Some(RegistryValue::Dword(0))
-                || self.runner.get_value(&doh_key, Some("Locked"))? != Some(RegistryValue::Dword(1))
-                || self.runner.get_value(base_key, Some("BlockAboutAddons"))? != Some(RegistryValue::Dword(1))
-                || self.runner.get_value(base_key, Some("ExtensionSettings"))?
-                    != Some(RegistryValue::MultiSz(self.expected_firefox_extension_settings()))
-            {
-                return Ok(true);
-            }
-            return Ok(false);
+            return Ok(self.runner.get_value(&nmh_reg_key, None)? != Some(expected_nmh_reg));
         }
 
         if let Some(expected_nmh) = self.render_chromium_nmh() {
@@ -481,29 +450,6 @@ impl<R: RegistryRunner> WindowsBrowserPolicyEnforcer<R> {
             if self.runner.get_value(&nmh_reg_key, None)? != Some(expected_nmh_reg) {
                 return Ok(true);
             }
-        }
-
-        let base_key = policy_registry_base(browser);
-        if self.runner.get_value(base_key, Some("DnsOverHttpsMode"))? != Some(RegistryValue::Sz("off".to_owned()))
-            || self.runner.get_value(base_key, Some("IncognitoModeAvailability"))? != Some(RegistryValue::Dword(1))
-            || self.runner.get_value(&format!(r"{base_key}\URLBlocklist"), Some("1"))?
-                != Some(RegistryValue::Sz("chrome://extensions".to_owned()))
-        {
-            return Ok(true);
-        }
-
-        if let (Some(ext_id), Some(update_url)) =
-            (self.config.chromium_extension_id.as_deref(), self.config.chromium_update_url.as_deref())
-            && self.runner.get_value(&format!(r"{base_key}\ExtensionInstallForcelist"), Some("1"))?
-                != Some(RegistryValue::Sz(format!("{ext_id};{update_url}")))
-        {
-            return Ok(true);
-        }
-
-        if let Some(expected_settings) = self.expected_chromium_extension_settings()
-            && self.runner.get_value(base_key, Some("ExtensionSettings"))? != Some(RegistryValue::Sz(expected_settings))
-        {
-            return Ok(true);
         }
 
         Ok(false)
@@ -524,7 +470,7 @@ impl<R: RegistryRunner> BrowserPolicyEnforcer for WindowsBrowserPolicyEnforcer<R
     fn status(&self) -> BrowserPolicyStatus {
         let active = self.active.load(Ordering::Acquire);
         let managed_browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        BrowserPolicyStatus { active, managed_browsers, detail: Some("Windows HKLM policies + NMH".to_owned()) }
+        BrowserPolicyStatus { active, managed_browsers, detail: Some("Windows NMH".to_owned()) }
     }
 
     fn repair(&self, enforce: bool) -> Result<bool, PlatformError> {
@@ -533,6 +479,7 @@ impl<R: RegistryRunner> BrowserPolicyEnforcer for WindowsBrowserPolicyEnforcer<R
         }
 
         let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let cleaned_legacy = self.cleanup_legacy_policies()?;
         let targets = self.resolve_targets()?;
         let mut needs_repair = false;
         for browser in targets {
@@ -546,7 +493,7 @@ impl<R: RegistryRunner> BrowserPolicyEnforcer for WindowsBrowserPolicyEnforcer<R
             self.install_policies()?;
             Ok(true)
         } else {
-            Ok(false)
+            Ok(cleaned_legacy)
         }
     }
 
@@ -555,7 +502,11 @@ impl<R: RegistryRunner> BrowserPolicyEnforcer for WindowsBrowserPolicyEnforcer<R
             return Vec::new();
         }
         let browsers = self.managed_browsers.lock().unwrap_or_else(PoisonError::into_inner);
-        browsers.iter().map(|&browser| self.nmh_manifest_path(browser)).collect()
+        browsers
+            .iter()
+            .filter(|&&browser| browser == BrowserKind::Firefox || self.config.chromium_extension_id.is_some())
+            .map(|&browser| self.nmh_manifest_path(browser))
+            .collect()
     }
 
     fn shutdown_preserving_files(&self) -> Result<(), PlatformError> {
@@ -739,87 +690,210 @@ mod tests {
         );
     }
 
+    fn seed_legacy_policies(runner: &MockRegistryRunner) {
+        let chrome = r"HKLM\SOFTWARE\Policies\Google\Chrome";
+        let firefox = r"HKLM\SOFTWARE\Policies\Mozilla\Firefox";
+        for (key, name, val) in [
+            (chrome, "DnsOverHttpsMode", RegistryValue::Sz("off".to_owned())),
+            (chrome, "IncognitoModeAvailability", RegistryValue::Dword(1)),
+            (
+                r"HKLM\SOFTWARE\Policies\Google\Chrome\URLBlocklist",
+                "1",
+                RegistryValue::Sz("chrome://extensions".to_owned()),
+            ),
+            (
+                r"HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist",
+                "1",
+                RegistryValue::Sz(format!("{DEFAULT_CHROMIUM_EXTENSION_ID};https://example.com/crx")),
+            ),
+            (
+                chrome,
+                "ExtensionSettings",
+                RegistryValue::Sz(
+                    json!({ DEFAULT_CHROMIUM_EXTENSION_ID: { "installation_mode": "normal_installed" } }).to_string(),
+                ),
+            ),
+            (chrome, "HomepageLocation", RegistryValue::Sz("https://corp.example".to_owned())),
+            (r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", "Enabled", RegistryValue::Dword(0)),
+            (r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", "Locked", RegistryValue::Dword(1)),
+            (firefox, "BlockAboutAddons", RegistryValue::Dword(1)),
+            (
+                firefox,
+                "ExtensionSettings",
+                RegistryValue::MultiSz(
+                    serde_json::to_string_pretty(
+                        &json!({ DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true } }),
+                    )
+                    .expect("json")
+                    .lines()
+                    .map(ToOwned::to_owned)
+                    .collect(),
+                ),
+            ),
+            (firefox, "DisableTelemetry", RegistryValue::Dword(1)),
+        ] {
+            runner.set_value(key, Some(name), &val).expect("seed");
+        }
+    }
+
     #[test]
-    fn apply_writes_registry_policies_nmh_manifests_and_cleans_up_on_shutdown() {
+    fn apply_installs_nmh_only_and_cleans_legacy_policies_preserving_unrelated_keys() {
         let dir = TempDir::new().expect("tempdir");
         let runner = MockRegistryRunner::default();
-        let mut config = test_config(dir.path());
-        config.chromium_update_url = Some("https://clients2.google.com/service/update2/crx".to_owned());
-        config.firefox_install_url = Some("https://addons.mozilla.org/bastion.xpi".to_owned());
+        seed_legacy_policies(&runner);
 
-        let enforcer = WindowsBrowserPolicyEnforcer::with_runner(config, runner.clone());
-        enforcer.apply(true).expect("apply policies");
+        let enforcer = WindowsBrowserPolicyEnforcer::with_runner(test_config(dir.path()), runner.clone());
+        enforcer.apply(true).expect("apply");
 
         let status = enforcer.status();
         assert!(status.active);
         assert_eq!(status.managed_browsers, ALL_BROWSERS.to_vec());
         assert_eq!(enforcer.managed_paths().len(), ALL_BROWSERS.len());
 
-        // Verify Chrome registry policies.
+        // Legacy Chrome policy keys/values are removed and not recreated; unrelated policy is preserved.
+        for (key, name) in [
+            (r"HKLM\SOFTWARE\Policies\Google\Chrome", "DnsOverHttpsMode"),
+            (r"HKLM\SOFTWARE\Policies\Google\Chrome", "IncognitoModeAvailability"),
+            (r"HKLM\SOFTWARE\Policies\Google\Chrome\URLBlocklist", "1"),
+            (r"HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist", "1"),
+            (r"HKLM\SOFTWARE\Policies\Google\Chrome", "ExtensionSettings"),
+            (r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", "Enabled"),
+            (r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", "BlockAboutAddons"),
+            (r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", "ExtensionSettings"),
+        ] {
+            assert_eq!(runner.get_value(key, Some(name)).expect("get"), None, "expected {key}\\{name} removed");
+        }
         assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("DnsOverHttpsMode")).expect("get"),
-            Some(RegistryValue::Sz("off".to_owned()))
+            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("HomepageLocation")).expect("get"),
+            Some(RegistryValue::Sz("https://corp.example".to_owned()))
         );
         assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("IncognitoModeAvailability")).expect("get"),
+            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("DisableTelemetry")).expect("get"),
             Some(RegistryValue::Dword(1))
         );
-        assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome\URLBlocklist", Some("1")).expect("get"),
-            Some(RegistryValue::Sz("chrome://extensions".to_owned()))
-        );
-        assert_eq!(
-            runner
-                .get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist", Some("1"))
-                .expect("get"),
-            Some(RegistryValue::Sz(format!(
-                "{DEFAULT_CHROMIUM_EXTENSION_ID};https://clients2.google.com/service/update2/crx"
-            )))
-        );
 
-        // Verify NMH manifest on disk and its registry pointer.
+        // NMH manifests on disk and their HKLM NativeMessagingHosts registry pointers are installed.
         let chrome_nmh = dir.path().join("NativeMessagingHosts/chrome/com.bastion.nmh.json");
         assert!(chrome_nmh.exists());
         let nmh_json: Value = serde_json::from_str(&fs::read_to_string(&chrome_nmh).expect("read nmh")).expect("json");
         assert_eq!(nmh_json["name"], DEFAULT_NMH_HOST_NAME);
+        let expected_nmh_reg = Some(RegistryValue::Sz(chrome_nmh.to_string_lossy().into_owned()));
         assert_eq!(
             runner
                 .get_value(r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.bastion.nmh", None)
                 .expect("get nmh reg"),
-            Some(RegistryValue::Sz(chrome_nmh.to_string_lossy().into_owned()))
+            expected_nmh_reg
         );
 
-        // Verify Firefox registry policies.
-        assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", Some("Enabled")).expect("get"),
-            Some(RegistryValue::Dword(0))
-        );
-        assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS", Some("Locked")).expect("get"),
-            Some(RegistryValue::Dword(1))
-        );
-        assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("BlockAboutAddons")).expect("get"),
-            Some(RegistryValue::Dword(1))
-        );
-        assert!(matches!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("ExtensionSettings")).expect("get"),
-            Some(RegistryValue::MultiSz(_))
-        ));
-
-        // Shutdown removes policy keys/values while preserving NMH manifests.
+        // Re-appear a legacy policy value and verify shutdown removes it while preserving NMH manifests and registration.
+        runner
+            .set_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("BlockAboutAddons"), &RegistryValue::Dword(1))
+            .expect("re-seed");
         enforcer.shutdown().expect("shutdown");
         assert!(!enforcer.status().active);
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
         assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("DnsOverHttpsMode")).expect("get"),
-            None
-        );
-        assert_eq!(
             runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("BlockAboutAddons")).expect("get"),
             None
         );
+        assert_eq!(
+            runner.get_value(r"HKLM\SOFTWARE\Policies\Mozilla\Firefox", Some("DisableTelemetry")).expect("get"),
+            Some(RegistryValue::Dword(1))
+        );
         assert!(chrome_nmh.exists());
+        assert_eq!(
+            runner
+                .get_value(r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.bastion.nmh", None)
+                .expect("get nmh reg"),
+            expected_nmh_reg
+        );
+    }
+
+    #[test]
+    fn cleanup_extension_settings_preserves_third_party_entries_and_avoids_repair_loop() {
+        let dir = TempDir::new().expect("tempdir");
+        let runner = MockRegistryRunner::default();
+        let chrome = r"HKLM\SOFTWARE\Policies\Google\Chrome";
+        let firefox = r"HKLM\SOFTWARE\Policies\Mozilla\Firefox";
+
+        // Mixed Chromium ExtensionSettings: Bastion + third-party.
+        let mixed_chrome = json!({
+            DEFAULT_CHROMIUM_EXTENSION_ID: { "installation_mode": "normal_installed" },
+            "thirdpartyext": { "installation_mode": "force_installed" }
+        });
+        runner
+            .set_value(chrome, Some("ExtensionSettings"), &RegistryValue::Sz(mixed_chrome.to_string()))
+            .expect("seed chrome");
+
+        // Mixed Firefox ExtensionSettings: Bastion + third-party (REG_MULTI_SZ).
+        let mixed_ff = json!({
+            DEFAULT_FIREFOX_EXTENSION_ID: { "private_browsing": true },
+            "ublock0@rayhill.net": { "installation_mode": "force_installed" }
+        });
+        let mixed_ff_lines =
+            serde_json::to_string_pretty(&mixed_ff).expect("json").lines().map(ToOwned::to_owned).collect();
+        runner.set_value(firefox, Some("ExtensionSettings"), &RegistryValue::MultiSz(mixed_ff_lines)).expect("seed ff");
+
+        // Third-party-only Edge ExtensionSettings: untouched.
+        let edge = r"HKLM\SOFTWARE\Policies\Microsoft\Edge";
+        let edge_only = json!({ "corpext": { "installation_mode": "force_installed" } }).to_string();
+        runner.set_value(edge, Some("ExtensionSettings"), &RegistryValue::Sz(edge_only.clone())).expect("seed edge");
+
+        // Empty-object Brave ExtensionSettings: untouched.
+        let brave = r"HKLM\SOFTWARE\Policies\BraveSoftware\Brave";
+        runner.set_value(brave, Some("ExtensionSettings"), &RegistryValue::Sz("{}".to_owned())).expect("seed brave");
+
+        let enforcer = WindowsBrowserPolicyEnforcer::with_runner(test_config(dir.path()), runner.clone());
+        enforcer.apply(true).expect("apply");
+
+        // Chrome keeps only thirdpartyext.
+        let Some(RegistryValue::Sz(cleaned_chrome)) =
+            runner.get_value(chrome, Some("ExtensionSettings")).expect("get chrome")
+        else {
+            panic!("expected REG_SZ for Chrome ExtensionSettings");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleaned_chrome).expect("parse"),
+            json!({ "thirdpartyext": { "installation_mode": "force_installed" } })
+        );
+
+        // Firefox keeps only ublock0@rayhill.net as REG_MULTI_SZ.
+        let Some(RegistryValue::MultiSz(cleaned_ff)) =
+            runner.get_value(firefox, Some("ExtensionSettings")).expect("get ff")
+        else {
+            panic!("expected REG_MULTI_SZ for Firefox ExtensionSettings");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&cleaned_ff.join("\n")).expect("parse"),
+            json!({ "ublock0@rayhill.net": { "installation_mode": "force_installed" } })
+        );
+
+        // Edge and Brave are untouched.
+        assert_eq!(
+            runner.get_value(edge, Some("ExtensionSettings")).expect("get edge"),
+            Some(RegistryValue::Sz(edge_only))
+        );
+        assert_eq!(
+            runner.get_value(brave, Some("ExtensionSettings")).expect("get brave"),
+            Some(RegistryValue::Sz("{}".to_owned()))
+        );
+
+        // Calling repair(true) must NOT loop reporting true for unrelated third-party/empty ExtensionSettings.
+        assert!(!enforcer.repair(true).expect("repair after cleanup"));
+
+        // Non-JSON ExtensionSettings is also left untouched without looping.
+        runner
+            .set_value(
+                r"HKLM\SOFTWARE\Policies\Vivaldi",
+                Some("ExtensionSettings"),
+                &RegistryValue::Sz("not-json".to_owned()),
+            )
+            .expect("seed invalid");
+        assert!(!enforcer.repair(true).expect("repair ignores invalid json"));
+        assert_eq!(
+            runner.get_value(r"HKLM\SOFTWARE\Policies\Vivaldi", Some("ExtensionSettings")).expect("get vivaldi"),
+            Some(RegistryValue::Sz("not-json".to_owned()))
+        );
     }
 
     #[test]
@@ -838,38 +912,55 @@ mod tests {
         enforcer.apply(true).expect("apply detected");
         assert_eq!(enforcer.status().managed_browsers, vec![BrowserKind::Chrome, BrowserKind::Firefox]);
 
-        // Intact policies need no repair.
+        let chrome_nmh = dir.path().join("NativeMessagingHosts/chrome/com.bastion.nmh.json");
+        let ff_nmh = dir.path().join("NativeMessagingHosts/firefox/com.bastion.nmh.json");
+        assert_eq!(enforcer.managed_paths(), vec![chrome_nmh.clone(), ff_nmh.clone()]);
+
+        // Intact NMH manifests and registration need no repair.
         assert!(!enforcer.repair(false).expect("repair false"));
         assert!(!enforcer.repair(true).expect("repair intact"));
 
-        // Tamper Chrome DoH registry value -> repair restores it.
+        // Re-appear legacy Chrome DoH registry value -> repair removes it.
         runner
             .set_value(
                 r"HKLM\SOFTWARE\Policies\Google\Chrome",
                 Some("DnsOverHttpsMode"),
-                &RegistryValue::Sz("automatic".to_owned()),
+                &RegistryValue::Sz("off".to_owned()),
             )
-            .expect("tamper");
-        assert!(enforcer.repair(true).expect("repair tampered reg"));
+            .expect("seed legacy");
+        assert!(enforcer.repair(true).expect("repair cleans legacy reg"));
         assert_eq!(
             runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("DnsOverHttpsMode")).expect("get"),
-            Some(RegistryValue::Sz("off".to_owned()))
+            None
+        );
+
+        // Tamper Chrome NMH registry pointer -> repair restores it.
+        runner
+            .set_value(
+                r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.bastion.nmh",
+                None,
+                &RegistryValue::Sz(r"C:\wrong\path.json".to_owned()),
+            )
+            .expect("tamper nmh reg");
+        assert!(enforcer.repair(true).expect("repair tampered nmh reg"));
+        assert_eq!(
+            runner.get_value(r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.bastion.nmh", None).expect("get"),
+            Some(RegistryValue::Sz(chrome_nmh.to_string_lossy().into_owned()))
         );
 
         // Delete Firefox NMH manifest -> repair restores it.
-        let ff_nmh = dir.path().join("NativeMessagingHosts/firefox/com.bastion.nmh.json");
         fs::remove_file(&ff_nmh).expect("delete ff nmh");
         assert!(enforcer.repair(true).expect("repair missing nmh"));
         assert!(ff_nmh.exists());
 
-        // shutdown_preserving_files keeps registry policies and NMH manifests intact.
+        // shutdown_preserving_files keeps NMH manifests and HKLM NativeMessagingHosts registration intact.
         enforcer.shutdown_preserving_files().expect("shutdown preserving");
         assert!(!enforcer.status().active);
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
         assert!(ff_nmh.exists());
         assert_eq!(
-            runner.get_value(r"HKLM\SOFTWARE\Policies\Google\Chrome", Some("DnsOverHttpsMode")).expect("get"),
-            Some(RegistryValue::Sz("off".to_owned()))
+            runner.get_value(r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.bastion.nmh", None).expect("get"),
+            Some(RegistryValue::Sz(chrome_nmh.to_string_lossy().into_owned()))
         );
     }
 
