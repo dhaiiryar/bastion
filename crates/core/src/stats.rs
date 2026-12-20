@@ -12,6 +12,8 @@ use crate::rules::extract_url_host;
 
 /// Maximum duration in seconds for a daily allowance or break phase (24 hours).
 pub const MAX_DAILY_SECS: u32 = 86_400;
+/// Maximum duration in seconds for a weekly or rolling allowance window (7 days).
+pub const MAX_WEEKLY_SECS: u32 = 7 * MAX_DAILY_SECS;
 /// Maximum duration in seconds accepted for a single usage report chunk (1 hour).
 pub const MAX_USAGE_CHUNK_SECS: u32 = 3_600;
 /// Maximum length of a normalized site target (DNS host limit).
@@ -91,18 +93,85 @@ pub struct DailyReport {
     pub apps: Vec<UsageEntry>,
 }
 
-/// Daily time allowance permitting a block's targets before enforcement engages.
+/// Window over which a block's time allowance refills.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RefillPeriod {
+    /// Resets at local midnight each day.
+    #[default]
+    Daily,
+    /// Resets at local midnight each Monday.
+    Weekly,
+    /// Slides continuously over the trailing `window_secs` seconds.
+    RollingWindow { window_secs: u32 },
+    /// Resets when a new block session begins.
+    PerBlockSession,
+}
+
+impl RefillPeriod {
+    /// Maximum allowed budget limit in seconds for this refill period.
+    pub const fn max_limit_secs(self) -> u32 {
+        match self {
+            Self::Daily => MAX_DAILY_SECS,
+            Self::Weekly | Self::PerBlockSession => MAX_WEEKLY_SECS,
+            Self::RollingWindow { window_secs } => window_secs,
+        }
+    }
+
+    /// Validates that the refill period's parameters are within supported bounds.
+    pub fn validate(self) -> Result<(), StatsError> {
+        match self {
+            Self::RollingWindow { window_secs } if !(1..=MAX_WEEKLY_SECS).contains(&window_secs) => {
+                Err(StatsError::InvalidDuration(window_secs))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns `true` if replacing `other` (old) with `self` (new) does not weaken enforcement.
+    ///
+    /// Rolling-to-calendar transitions are always rejected because calendar windows wipe usage
+    /// at fixed wall-clock boundaries regardless of how recently it was recorded, allowing early
+    /// resets on locked blocks near those boundaries.
+    pub fn is_at_least_as_strict_as(self, other: Self) -> bool {
+        match (other, self) {
+            (Self::Daily, Self::Daily | Self::Weekly)
+            | (Self::Weekly, Self::Weekly)
+            | (Self::PerBlockSession, Self::PerBlockSession) => true,
+            (Self::Daily, Self::RollingWindow { window_secs }) => window_secs >= MAX_DAILY_SECS,
+            (Self::Weekly, Self::RollingWindow { window_secs }) => window_secs >= MAX_WEEKLY_SECS,
+            (Self::RollingWindow { window_secs: old_w }, Self::RollingWindow { window_secs: new_w }) => new_w >= old_w,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for RefillPeriod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Daily => f.write_str("daily"),
+            Self::Weekly => f.write_str("weekly"),
+            Self::RollingWindow { window_secs } => write!(f, "rolling:{window_secs}s"),
+            Self::PerBlockSession => f.write_str("per_block_session"),
+        }
+    }
+}
+
+/// Time allowance permitting a block's targets before enforcement engages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyAllowance {
     pub daily_limit_secs: u32,
     #[serde(default)]
     pub count_background: bool,
+    #[serde(default)]
+    pub refill_period: RefillPeriod,
 }
 
 impl DailyAllowance {
-    /// Validates that `daily_limit_secs` is within `1..=86_400`.
+    /// Validates the refill period and ensures `daily_limit_secs` is within `1..=refill_period.max_limit_secs()`.
     pub fn validate(&self) -> Result<(), StatsError> {
-        if (1..=MAX_DAILY_SECS).contains(&self.daily_limit_secs) {
+        self.refill_period.validate()?;
+        if (1..=self.refill_period.max_limit_secs()).contains(&self.daily_limit_secs) {
             Ok(())
         } else {
             Err(StatsError::InvalidDuration(self.daily_limit_secs))
@@ -110,7 +179,7 @@ impl DailyAllowance {
     }
 }
 
-/// Current daily allowance consumption snapshot for a block.
+/// Current allowance consumption snapshot for a block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowanceStatus {
     pub block_id: BlockId,
@@ -122,6 +191,8 @@ pub struct AllowanceStatus {
     pub exhausted: bool,
     #[serde(default)]
     pub count_background: bool,
+    #[serde(default)]
+    pub refill_period: RefillPeriod,
 }
 
 /// Configuration for recurring work/break intervals on a block.
@@ -187,6 +258,18 @@ pub fn validate_date(date: &str) -> Result<Date, StatsError> {
 /// Formats a local civil [`DateTime`] as `YYYY-MM-DD`.
 pub fn format_local_date(dt: DateTime) -> String {
     format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day())
+}
+
+/// Formats the local Monday-anchored week key for `dt` as `week:YYYY-MM-DD`.
+pub fn format_local_week_key(dt: DateTime) -> String {
+    let offset = i64::from(dt.weekday().to_monday_zero_offset());
+    let monday = dt.date().checked_sub(jiff::Span::new().days(offset)).unwrap_or(dt.date());
+    format!("week:{:04}-{:02}-{:02}", monday.year(), monday.month(), monday.day())
+}
+
+/// Formats a per-block session key from its start timestamp as `session:<unix_secs>`.
+pub fn format_session_key(started_at: Timestamp) -> String {
+    format!("session:{}", started_at.as_second())
 }
 
 /// Extracts and normalizes a site host from a domain or URL, rejecting empty or over-long targets.
@@ -259,16 +342,49 @@ mod tests {
 
     #[test]
     fn daily_allowance_and_break_config_validation() {
-        assert_eq!(
-            DailyAllowance { daily_limit_secs: 0, count_background: false }.validate(),
-            Err(StatsError::InvalidDuration(0))
-        );
-        assert_eq!(
-            DailyAllowance { daily_limit_secs: 86_401, count_background: false }.validate(),
-            Err(StatsError::InvalidDuration(86_401))
-        );
-        assert_eq!(DailyAllowance { daily_limit_secs: 1, count_background: false }.validate(), Ok(()));
-        assert_eq!(DailyAllowance { daily_limit_secs: 86_400, count_background: false }.validate(), Ok(()));
+        let daily = |secs| DailyAllowance {
+            daily_limit_secs: secs,
+            count_background: false,
+            refill_period: RefillPeriod::Daily,
+        };
+        let weekly = |secs| DailyAllowance {
+            daily_limit_secs: secs,
+            count_background: false,
+            refill_period: RefillPeriod::Weekly,
+        };
+        let rolling = |secs, window_secs| DailyAllowance {
+            daily_limit_secs: secs,
+            count_background: false,
+            refill_period: RefillPeriod::RollingWindow { window_secs },
+        };
+        let session = |secs| DailyAllowance {
+            daily_limit_secs: secs,
+            count_background: false,
+            refill_period: RefillPeriod::PerBlockSession,
+        };
+
+        assert_eq!(daily(0).validate(), Err(StatsError::InvalidDuration(0)));
+        assert_eq!(daily(86_401).validate(), Err(StatsError::InvalidDuration(86_401)));
+        assert_eq!(daily(1).validate(), Ok(()));
+        assert_eq!(daily(86_400).validate(), Ok(()));
+
+        assert_eq!(weekly(0).validate(), Err(StatsError::InvalidDuration(0)));
+        assert_eq!(weekly(1).validate(), Ok(()));
+        assert_eq!(weekly(MAX_WEEKLY_SECS).validate(), Ok(()));
+        assert_eq!(weekly(MAX_WEEKLY_SECS + 1).validate(), Err(StatsError::InvalidDuration(MAX_WEEKLY_SECS + 1)));
+
+        assert_eq!(rolling(1, 0).validate(), Err(StatsError::InvalidDuration(0)));
+        assert_eq!(rolling(1, MAX_WEEKLY_SECS + 1).validate(), Err(StatsError::InvalidDuration(MAX_WEEKLY_SECS + 1)));
+        assert_eq!(rolling(0, 3_600).validate(), Err(StatsError::InvalidDuration(0)));
+        assert_eq!(rolling(3_601, 3_600).validate(), Err(StatsError::InvalidDuration(3_601)));
+        assert_eq!(rolling(1, 3_600).validate(), Ok(()));
+        assert_eq!(rolling(3_600, 3_600).validate(), Ok(()));
+        assert_eq!(rolling(MAX_WEEKLY_SECS, MAX_WEEKLY_SECS).validate(), Ok(()));
+
+        assert_eq!(session(0).validate(), Err(StatsError::InvalidDuration(0)));
+        assert_eq!(session(1).validate(), Ok(()));
+        assert_eq!(session(MAX_WEEKLY_SECS).validate(), Ok(()));
+        assert_eq!(session(MAX_WEEKLY_SECS + 1).validate(), Err(StatsError::InvalidDuration(MAX_WEEKLY_SECS + 1)));
 
         assert_eq!(BreakConfig { work_secs: 0, break_secs: 300 }.validate(), Err(StatsError::InvalidDuration(0)));
         assert_eq!(BreakConfig { work_secs: 1500, break_secs: 0 }.validate(), Err(StatsError::InvalidDuration(0)));
@@ -350,11 +466,17 @@ mod tests {
     #[test]
     fn allowance_count_background_serde_defaults_and_round_trip() {
         let legacy: DailyAllowance = serde_json::from_str(r#"{"daily_limit_secs": 1800}"#).unwrap();
-        assert_eq!(legacy, DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        assert_eq!(
+            legacy,
+            DailyAllowance { daily_limit_secs: 1800, count_background: false, refill_period: RefillPeriod::Daily }
+        );
 
         let with_bg: DailyAllowance =
             serde_json::from_str(r#"{"daily_limit_secs": 1800, "count_background": true}"#).unwrap();
-        assert_eq!(with_bg, DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        assert_eq!(
+            with_bg,
+            DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: RefillPeriod::Daily }
+        );
         let serialized = serde_json::to_string(&with_bg).unwrap();
         assert_eq!(serde_json::from_str::<DailyAllowance>(&serialized).unwrap(), with_bg);
 
@@ -370,9 +492,38 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy_status.count_background);
+        assert_eq!(legacy_status.refill_period, RefillPeriod::Daily);
 
-        let bg_status = AllowanceStatus { count_background: true, ..legacy_status };
-        let status_json = serde_json::to_string(&bg_status).unwrap();
-        assert_eq!(serde_json::from_str::<AllowanceStatus>(&status_json).unwrap(), bg_status);
+        for (period, expected_display) in [
+            (RefillPeriod::Daily, "daily"),
+            (RefillPeriod::Weekly, "weekly"),
+            (RefillPeriod::RollingWindow { window_secs: 7_200 }, "rolling:7200s"),
+            (RefillPeriod::PerBlockSession, "per_block_session"),
+        ] {
+            assert_eq!(period.to_string(), expected_display);
+
+            let allowance = DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: period };
+            let allowance_json = serde_json::to_string(&allowance).unwrap();
+            assert_eq!(serde_json::from_str::<DailyAllowance>(&allowance_json).unwrap(), allowance);
+
+            let status = AllowanceStatus { count_background: true, refill_period: period, ..legacy_status.clone() };
+            let status_json = serde_json::to_string(&status).unwrap();
+            assert_eq!(serde_json::from_str::<AllowanceStatus>(&status_json).unwrap(), status);
+        }
+    }
+
+    #[test]
+    fn format_week_and_session_keys() {
+        // 2026-12-14 is Monday; 2026-12-20 is Sunday.
+        assert_eq!(format_local_week_key(date(2026, 12, 14).at(0, 0, 0, 0)), "week:2026-12-14");
+        assert_eq!(format_local_week_key(date(2026, 12, 20).at(23, 59, 59, 0)), "week:2026-12-14");
+        // Year boundary: 2027-01-01 (Friday) belongs to the week starting Monday 2026-12-28.
+        assert_eq!(format_local_week_key(date(2027, 1, 1).at(12, 0, 0, 0)), "week:2026-12-28");
+        // Leap year: 2024-02-29 (Thursday) belongs to the week starting Monday 2024-02-26.
+        assert_eq!(format_local_week_key(date(2024, 2, 29).at(9, 0, 0, 0)), "week:2024-02-26");
+        assert_eq!(format_local_week_key(date(2024, 3, 3).at(23, 0, 0, 0)), "week:2024-02-26");
+
+        let ts = Timestamp::from_second(1_800_000_000).unwrap();
+        assert_eq!(format_session_key(ts), "session:1800000000");
     }
 }

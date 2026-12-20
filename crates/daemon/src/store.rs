@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use bastion_core::{Block, BlockId, DailyReport, FrozenSession, UsageEntry, UsageKind};
+use bastion_core::{Block, BlockId, DailyReport, FrozenSession, MAX_WEEKLY_SECS, UsageEntry, UsageKind};
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const SCHEMA_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS blocks (
         id TEXT PRIMARY KEY,
@@ -43,6 +43,18 @@ const SCHEMA_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS break_anchors (
         block_id TEXT PRIMARY KEY,
         anchor_secs INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS allowance_usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        block_id TEXT NOT NULL,
+        recorded_at_secs INTEGER NOT NULL,
+        duration_secs INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_allowance_usage_events_block_time
+        ON allowance_usage_events (block_id, recorded_at_secs);
+    CREATE TABLE IF NOT EXISTS allowance_sessions (
+        block_id TEXT PRIMARY KEY,
+        session_start_secs INTEGER NOT NULL
     );
 ";
 
@@ -79,7 +91,7 @@ impl Store {
 
         let version = read_schema_version(&conn)?;
         match version {
-            0..=3 => {
+            0..=4 => {
                 conn.execute_batch(&format!(
                     "{SCHEMA_TABLES_SQL}
                     PRAGMA user_version = {SCHEMA_VERSION};"
@@ -104,8 +116,10 @@ impl Store {
             .with_context(|| format!("failed to open SQLite database `{}` read-only", path.display()))?;
         let version = read_schema_version(&conn)?;
         match version {
-            1 | 2 | 3 | SCHEMA_VERSION => Ok(Some(Self { conn })),
-            other => bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, {SCHEMA_VERSION})"),
+            1 | 2 | 3 | 4 | SCHEMA_VERSION => Ok(Some(Self { conn })),
+            other => {
+                bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, 4, {SCHEMA_VERSION})")
+            }
         }
     }
 
@@ -348,6 +362,161 @@ impl Store {
             )
             .context("failed to persist allowance usage")?;
         Ok(u32::try_from(used_raw.max(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn load_allowance_usage_for_block(&self, block_id: BlockId, period_key: &str) -> Result<u32> {
+        if self.schema_version()? < 4 {
+            return Ok(0);
+        }
+        let used_raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT used_secs FROM allowance_usage WHERE block_id = ?1 AND date = ?2",
+                params![block_id.to_string(), period_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to query allowance usage for block")?;
+        Ok(used_raw.map_or(0, |v| u32::try_from(v.max(0)).unwrap_or(u32::MAX)))
+    }
+
+    pub fn record_rolling_allowance_usage(
+        &self,
+        block_id: BlockId,
+        recorded_at: Timestamp,
+        duration_secs: u32,
+        window_secs: u32,
+    ) -> Result<u32> {
+        let id_str = block_id.to_string();
+        let now_secs = recorded_at.as_second();
+        let prune_before = now_secs.saturating_sub(i64::from(MAX_WEEKLY_SECS));
+        let window_start = now_secs.saturating_sub(i64::from(window_secs));
+
+        self.conn
+            .execute(
+                "INSERT INTO allowance_usage_events (block_id, recorded_at_secs, duration_secs)
+                 VALUES (?1, ?2, ?3)",
+                params![id_str, now_secs, i64::from(duration_secs)],
+            )
+            .context("failed to insert rolling allowance usage event")?;
+        self.conn
+            .execute(
+                "DELETE FROM allowance_usage_events WHERE block_id = ?1 AND recorded_at_secs <= ?2",
+                params![id_str, prune_before],
+            )
+            .context("failed to prune expired rolling allowance usage events")?;
+        let sum_raw: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(duration_secs), 0)
+                 FROM allowance_usage_events
+                 WHERE block_id = ?1 AND recorded_at_secs > ?2",
+                params![id_str, window_start],
+                |row| row.get(0),
+            )
+            .context("failed to sum rolling allowance usage events")?;
+        Ok(u32::try_from(sum_raw.max(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn load_rolling_allowance_usage(&self, block_id: BlockId, now: Timestamp, window_secs: u32) -> Result<u32> {
+        if self.schema_version()? < 5 {
+            return Ok(0);
+        }
+        let window_start = now.as_second().saturating_sub(i64::from(window_secs));
+        let sum_raw: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(duration_secs), 0)
+                 FROM allowance_usage_events
+                 WHERE block_id = ?1 AND recorded_at_secs > ?2",
+                params![block_id.to_string(), window_start],
+                |row| row.get(0),
+            )
+            .context("failed to load rolling allowance usage")?;
+        Ok(u32::try_from(sum_raw.max(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn next_rolling_allowance_expiry(
+        &self,
+        block_id: BlockId,
+        now: Timestamp,
+        window_secs: u32,
+    ) -> Result<Option<Timestamp>> {
+        if self.schema_version()? < 5 {
+            return Ok(None);
+        }
+        let now_secs = now.as_second();
+        let window_start = now_secs.saturating_sub(i64::from(window_secs));
+        let oldest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MIN(recorded_at_secs)
+                 FROM allowance_usage_events
+                 WHERE block_id = ?1 AND recorded_at_secs > ?2 AND recorded_at_secs <= ?3",
+                params![block_id.to_string(), window_start, now_secs],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("failed to query oldest rolling allowance event")?
+            .flatten();
+        match oldest {
+            Some(ts) => {
+                let expiry_secs = ts.saturating_add(i64::from(window_secs));
+                let expiry =
+                    Timestamp::from_second(expiry_secs).context("invalid rolling allowance expiry timestamp")?;
+                Ok(Some(expiry))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn load_allowance_sessions(&self) -> Result<HashMap<BlockId, Timestamp>> {
+        if self.schema_version()? < 5 {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT block_id, session_start_secs FROM allowance_sessions")
+            .context("failed to prepare allowance sessions query")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .context("failed to query allowance sessions")?;
+
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id_raw, secs_raw) = row.context("failed to read allowance session row")?;
+            let block_id: BlockId = id_raw.parse().context("invalid block_id in allowance_sessions")?;
+            let started_at =
+                Timestamp::from_second(secs_raw).context("invalid session_start_secs in allowance_sessions")?;
+            out.insert(block_id, started_at);
+        }
+        Ok(out)
+    }
+
+    pub fn save_allowance_session(&self, block_id: BlockId, started_at: Timestamp) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO allowance_sessions (block_id, session_start_secs)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(block_id) DO UPDATE SET session_start_secs = excluded.session_start_secs",
+                params![block_id.to_string(), started_at.as_second()],
+            )
+            .context("failed to persist allowance session")?;
+        Ok(())
+    }
+
+    pub fn delete_allowance_session(&self, block_id: BlockId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM allowance_sessions WHERE block_id = ?1", params![block_id.to_string()])
+            .context("failed to delete allowance session")?;
+        Ok(())
+    }
+
+    pub fn delete_rolling_allowance_events(&self, block_id: BlockId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM allowance_usage_events WHERE block_id = ?1", params![block_id.to_string()])
+            .context("failed to delete rolling allowance usage events")?;
+        Ok(())
     }
 
     pub fn load_break_anchors(&self) -> Result<HashMap<BlockId, Timestamp>> {
@@ -686,6 +855,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "tests read-only compatibility across v3, v4, and v5 fixtures")]
     fn open_read_only_handles_v3_and_v4_without_mutating() {
         let tmp = TempDir::new().unwrap();
         let block = sample_block(8, "v3-block");
@@ -754,18 +924,97 @@ mod tests {
         drop(ro_v3);
 
         let v4_db = tmp.path().join("v4.db");
-        let rw = Store::open(&v4_db).unwrap();
+        let conn = Connection::open(&v4_db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE blocks (
+                id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE clock_anchor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                boot_id TEXT NOT NULL,
+                wall_anchor_secs INTEGER NOT NULL,
+                boottime_anchor_secs INTEGER NOT NULL,
+                high_water_wall_secs INTEGER NOT NULL
+            );
+            CREATE TABLE frozen_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE usage_daily (
+                date TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                total_secs INTEGER NOT NULL,
+                PRIMARY KEY (date, kind, target)
+            );
+            CREATE TABLE allowance_usage (
+                block_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                used_secs INTEGER NOT NULL,
+                PRIMARY KEY (block_id, date)
+            );
+            CREATE TABLE break_anchors (
+                block_id TEXT PRIMARY KEY,
+                anchor_secs INTEGER NOT NULL
+            );
+            PRAGMA user_version = 4;
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+            params![block.id.to_string(), serde_json::to_string(&block).unwrap(), 1_700_000_000i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO clock_anchor (id, boot_id, wall_anchor_secs, boottime_anchor_secs, high_water_wall_secs)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![anchor.boot_id, anchor.wall_anchor_secs, anchor.boottime_anchor_secs, anchor.high_water_wall_secs],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO frozen_session (id, data, updated_at) VALUES (1, ?1, ?2)",
+            params![serde_json::to_string(&frozen).unwrap(), 1_800_000_000i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ro_v4 = Store::open_read_only(&v4_db).unwrap().expect("v4 db exists");
+        assert_eq!(ro_v4.load_all().unwrap(), vec![block.clone()]);
+        assert_eq!(ro_v4.load_clock_anchor().unwrap(), Some(anchor.clone()));
+        assert_eq!(ro_v4.load_frozen_session().unwrap(), Some(frozen.clone()));
+        assert_eq!(
+            ro_v4.load_rolling_allowance_usage(block.id, Timestamp::from_second(1_800_000_000).unwrap(), 3600).unwrap(),
+            0
+        );
+        assert_eq!(
+            ro_v4
+                .next_rolling_allowance_expiry(block.id, Timestamp::from_second(1_800_000_000).unwrap(), 3600)
+                .unwrap(),
+            None
+        );
+        assert!(ro_v4.load_allowance_sessions().unwrap().is_empty());
+        let v4_version: i32 = ro_v4.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(v4_version, 4);
+        drop(ro_v4);
+
+        let v5_db = tmp.path().join("v5.db");
+        let rw = Store::open(&v5_db).unwrap();
         rw.upsert(&block).unwrap();
         rw.save_clock_anchor(&anchor).unwrap();
         rw.save_frozen_session(&frozen).unwrap();
         drop(rw);
 
-        let ro_v4 = Store::open_read_only(&v4_db).unwrap().expect("v4 db exists");
-        assert_eq!(ro_v4.load_all().unwrap(), vec![block]);
-        assert_eq!(ro_v4.load_clock_anchor().unwrap(), Some(anchor));
-        assert_eq!(ro_v4.load_frozen_session().unwrap(), Some(frozen));
-        let v4_version: i32 = ro_v4.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(v4_version, 4);
+        let ro_v5 = Store::open_read_only(&v5_db).unwrap().expect("v5 db exists");
+        assert_eq!(ro_v5.load_all().unwrap(), vec![block]);
+        assert_eq!(ro_v5.load_clock_anchor().unwrap(), Some(anchor));
+        assert_eq!(ro_v5.load_frozen_session().unwrap(), Some(frozen));
+        let v5_version: i32 = ro_v5.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(v5_version, 5);
     }
 
     #[test]
@@ -886,12 +1135,17 @@ mod tests {
         let store = Store::open(&db).unwrap();
 
         let mut block = sample_block(777, "legacy-allowance");
-        block.settings.allowance =
-            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        block.settings.allowance = Some(bastion_core::DailyAllowance {
+            daily_limit_secs: 1800,
+            count_background: false,
+            refill_period: bastion_core::RefillPeriod::Daily,
+        });
         let id = block.id;
         let mut val = serde_json::to_value(&block).unwrap();
         val["settings"]["allowance"].as_object_mut().unwrap().remove("count_background");
+        val["settings"]["allowance"].as_object_mut().unwrap().remove("refill_period");
         assert!(val["settings"]["allowance"].get("count_background").is_none());
+        assert!(val["settings"]["allowance"].get("refill_period").is_none());
         let legacy_json = val.to_string();
 
         store
@@ -908,6 +1162,7 @@ mod tests {
         let allowance = loaded[0].settings.allowance.expect("allowance present");
         assert_eq!(allowance.daily_limit_secs, 1800);
         assert!(!allowance.count_background);
+        assert_eq!(allowance.refill_period, bastion_core::RefillPeriod::Daily);
     }
 
     #[test]
@@ -917,12 +1172,165 @@ mod tests {
         let store = Store::open(&db).unwrap();
 
         let mut block = sample_block(888, "bg-allowance");
-        block.settings.allowance =
-            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        block.settings.allowance = Some(bastion_core::DailyAllowance {
+            daily_limit_secs: 1800,
+            count_background: true,
+            refill_period: bastion_core::RefillPeriod::Daily,
+        });
         store.upsert(&block).unwrap();
 
         let loaded = store.load_all().unwrap();
         assert_eq!(loaded, vec![block]);
         assert!(loaded[0].settings.allowance.expect("allowance present").count_background);
+    }
+
+    #[test]
+    fn migrates_v4_to_v5_preserving_legacy_daily_allowance_blocks_and_usage() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("v4_migrate.db");
+        let block = sample_block(456, "legacy-v4-allowance");
+        let block_id = block.id;
+        let mut val = serde_json::to_value(&block).unwrap();
+        val["settings"]["allowance"] = serde_json::json!({ "daily_limit_secs": 1800 });
+        let legacy_json = val.to_string();
+
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE blocks (
+                id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE clock_anchor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                boot_id TEXT NOT NULL,
+                wall_anchor_secs INTEGER NOT NULL,
+                boottime_anchor_secs INTEGER NOT NULL,
+                high_water_wall_secs INTEGER NOT NULL
+            );
+            CREATE TABLE frozen_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE usage_daily (
+                date TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                total_secs INTEGER NOT NULL,
+                PRIMARY KEY (date, kind, target)
+            );
+            CREATE TABLE allowance_usage (
+                block_id TEXT NOT NULL,
+                date TEXT NOT NULL,
+                used_secs INTEGER NOT NULL,
+                PRIMARY KEY (block_id, date)
+            );
+            CREATE TABLE break_anchors (
+                block_id TEXT PRIMARY KEY,
+                anchor_secs INTEGER NOT NULL
+            );
+            PRAGMA user_version = 4;
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+            params![block_id.to_string(), legacy_json, 1_700_000_000i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO allowance_usage (block_id, date, used_secs) VALUES (?1, ?2, ?3)",
+            params![block_id.to_string(), "2026-12-20", 420i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&db).unwrap();
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, 5);
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        let allowance = loaded[0].settings.allowance.expect("allowance present");
+        assert_eq!(allowance.daily_limit_secs, 1800);
+        assert_eq!(allowance.refill_period, bastion_core::RefillPeriod::Daily);
+        assert_eq!(store.load_allowance_usage("2026-12-20").unwrap().get(&block_id), Some(&420));
+        assert_eq!(store.load_allowance_usage_for_block(block_id, "2026-12-20").unwrap(), 420);
+        assert!(store.load_allowance_sessions().unwrap().is_empty());
+        drop(store);
+
+        // Re-opening is idempotent.
+        let store2 = Store::open(&db).unwrap();
+        let version2: i32 = store2.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version2, 5);
+        assert_eq!(store2.load_allowance_usage_for_block(block_id, "2026-12-20").unwrap(), 420);
+    }
+
+    #[test]
+    fn rolling_allowance_events_and_sessions_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("rolling.db");
+        let store = Store::open(&db).unwrap();
+
+        let block_a = Uuid::from_u128(101);
+        let block_b = Uuid::from_u128(202);
+        let t0 = Timestamp::from_second(1_800_000_000).unwrap();
+        let t1 = Timestamp::from_second(1_800_000_050).unwrap();
+        let t2 = Timestamp::from_second(1_800_000_120).unwrap();
+        let window_secs = 100;
+
+        assert_eq!(store.load_rolling_allowance_usage(block_a, t0, window_secs).unwrap(), 0);
+        assert_eq!(store.next_rolling_allowance_expiry(block_a, t0, window_secs).unwrap(), None);
+
+        assert_eq!(store.record_rolling_allowance_usage(block_a, t0, 30, window_secs).unwrap(), 30);
+        assert_eq!(store.record_rolling_allowance_usage(block_a, t1, 25, window_secs).unwrap(), 55);
+        assert_eq!(
+            store.next_rolling_allowance_expiry(block_a, t1, window_secs).unwrap(),
+            Some(Timestamp::from_second(t0.as_second() + i64::from(window_secs)).unwrap())
+        );
+
+        // At t2 = t0 + 120, t0 (at t2 - 120) is outside the 100s window; t1 (at t2 - 70) remains.
+        assert_eq!(store.load_rolling_allowance_usage(block_a, t2, window_secs).unwrap(), 25);
+        assert_eq!(
+            store.next_rolling_allowance_expiry(block_a, t2, window_secs).unwrap(),
+            Some(Timestamp::from_second(t1.as_second() + i64::from(window_secs)).unwrap())
+        );
+
+        // Insert an event older than MAX_WEEKLY_SECS in the past and verify pruning occurs on write.
+        let t_old = Timestamp::from_second(t2.as_second() - i64::from(MAX_WEEKLY_SECS) - 10).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO allowance_usage_events (block_id, recorded_at_secs, duration_secs)
+                 VALUES (?1, ?2, ?3)",
+                params![block_a.to_string(), t_old.as_second(), 999i64],
+            )
+            .unwrap();
+        assert_eq!(store.record_rolling_allowance_usage(block_a, t2, 10, window_secs).unwrap(), 35);
+        let remaining_rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM allowance_usage_events WHERE block_id = ?1 AND recorded_at_secs <= ?2",
+                params![block_a.to_string(), t2.as_second() - i64::from(MAX_WEEKLY_SECS)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_rows, 0);
+
+        store.delete_rolling_allowance_events(block_a).unwrap();
+        assert_eq!(store.load_rolling_allowance_usage(block_a, t2, window_secs).unwrap(), 0);
+
+        // Session round-trip.
+        assert!(store.load_allowance_sessions().unwrap().is_empty());
+        store.save_allowance_session(block_a, t0).unwrap();
+        store.save_allowance_session(block_b, t1).unwrap();
+        let sessions = store.load_allowance_sessions().unwrap();
+        assert_eq!(sessions.get(&block_a), Some(&t0));
+        assert_eq!(sessions.get(&block_b), Some(&t1));
+        store.save_allowance_session(block_a, t2).unwrap();
+        assert_eq!(store.load_allowance_sessions().unwrap().get(&block_a), Some(&t2));
+        store.delete_allowance_session(block_a).unwrap();
+        assert!(!store.load_allowance_sessions().unwrap().contains_key(&block_a));
     }
 }

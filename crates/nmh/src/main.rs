@@ -665,7 +665,7 @@ mod unix_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use bastion_core::StatsError;
+    use bastion_core::{RefillPeriod, StatsError};
     use bastion_ipc::{
         AppAllowanceTrackingMode, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus,
         FrozenStatus, PROTOCOL_VERSION, SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
@@ -733,6 +733,7 @@ mod unix_tests {
                                 remaining_secs: 720,
                                 exhausted: false,
                                 count_background: false,
+                                refill_period: RefillPeriod::Daily,
                             }],
                         },
                         Request::Status => Response::Status(DaemonStatus {
@@ -994,6 +995,7 @@ mod unix_tests {
                     remaining_secs: 720,
                     exhausted: false,
                     count_background: false,
+                    refill_period: RefillPeriod::Daily,
                 }],
             }
         );

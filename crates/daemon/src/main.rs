@@ -568,7 +568,7 @@ fn spawn_schedule_ticker(
                 break;
             }
             let tick_delay = next_tick_duration(tick_override);
-            let (frozen_delay, break_delay, midnight_delay) = {
+            let (frozen_delay, break_delay, refill_delay, midnight_delay) = {
                 let guard = state.lock().expect("daemon state mutex poisoned");
                 let now = guard.effective_now();
                 let local = guard.effective_local();
@@ -578,14 +578,18 @@ fn spawn_schedule_ticker(
                     Duration::from_secs(secs.saturating_add(1).max(1))
                 });
                 let break_delay = guard.next_break_transition_delay(now, local);
+                let refill_delay = guard.next_allowance_refill_delay(now, local);
                 let midnight_delay = guard.seconds_until_next_midnight();
-                (frozen_delay, break_delay, midnight_delay)
+                (frozen_delay, break_delay, refill_delay, midnight_delay)
             };
             let mut delay = tick_delay.min(midnight_delay);
             if let Some(rem) = frozen_delay {
                 delay = delay.min(rem);
             }
             if let Some(rem) = break_delay {
+                delay = delay.min(rem);
+            }
+            if let Some(rem) = refill_delay {
                 delay = delay.min(rem);
             }
             tokio::select! {
@@ -1123,7 +1127,11 @@ mod tests {
     ) -> bastion_core::BlockId {
         let mut settings = bastion_core::BlockSettings::new(name);
         settings.app_rules = vec![app_rule.parse().expect("parse app rule")];
-        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs, count_background });
+        settings.allowance = Some(bastion_core::DailyAllowance {
+            daily_limit_secs,
+            count_background,
+            refill_period: bastion_core::RefillPeriod::Daily,
+        });
         let (resp, _) = state.handle(
             bastion_ipc::Request::CreateBlock { settings, lock: None },
             1000,
