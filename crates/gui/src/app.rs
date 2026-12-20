@@ -13,12 +13,13 @@ use bastion_core::{
 };
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
 use bastion_platform::{ActiveWindow, ActiveWindowTracker};
-use iced::{Size, Subscription, Task, Theme, window};
+use iced::{Color, Size, Subscription, Task, Theme, window};
 use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
 
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
+use crate::settings::{self, GuiSettings, ThemePreset};
 use crate::single_instance::{self, ActivationEvent, ActivationListener};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
@@ -33,7 +34,6 @@ const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
 const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
-const MAIN_WINDOW_ICON_SIZE: u32 = 64;
 #[cfg(target_os = "linux")]
 const LINUX_APP_ID: &str = "bastion";
 #[cfg(target_os = "linux")]
@@ -49,6 +49,7 @@ pub enum Page {
     Stats,
     RuleTester,
     Frozen,
+    Settings,
 }
 
 /// Severity of the transient top status banner.
@@ -842,6 +843,10 @@ pub enum Message {
     FrozenStartConfirmed,
     FrozenCancelSessionPressed,
     FrozenCompleted(Result<FrozenStatus, String>),
+
+    SelectTheme(ThemePreset),
+    ToggleMatchSidebarMark(bool),
+    ToggleLiveTrayEyeStatus(bool),
 }
 
 /// Root `iced::daemon` application state for `bastion-gui`.
@@ -878,6 +883,7 @@ pub struct BastionApp {
     pub polling_window: bool,
     pub banner: Option<Banner>,
     banner_seq: u64,
+    pub settings: GuiSettings,
 }
 
 fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
@@ -944,6 +950,7 @@ impl BastionApp {
             polling_window: false,
             banner: None,
             banner_seq: 0,
+            settings: settings::load_settings(),
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
@@ -983,6 +990,16 @@ impl BastionApp {
         }
     }
 
+    /// Active color palette derived from the selected [`ThemePreset`].
+    pub fn palette(&self) -> theme::Palette {
+        theme::palette(self.settings.theme)
+    }
+
+    /// Eye accent color for the sidebar fortress-badger emblem.
+    pub fn sidebar_eye_color(&self) -> Color {
+        if self.settings.match_sidebar_mark { self.palette().accent } else { Color::from_rgb8(0xE8, 0x50, 0x3A) }
+    }
+
     /// Dark theme used for all windows.
     pub fn theme(&self, _window: window::Id) -> Theme {
         Theme::Dark
@@ -990,7 +1007,8 @@ impl BastionApp {
 
     /// Root window background and text style.
     pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
-        iced::theme::Style { background_color: theme::BG_BASE, text_color: theme::TEXT_PRIMARY }
+        let p = self.palette();
+        iced::theme::Style { background_color: p.bg_base, text_color: p.text_primary }
     }
 
     /// Background polling, system tray events, and window lifecycle subscriptions.
@@ -1091,6 +1109,13 @@ impl BastionApp {
             }
             Message::OpenUnlockDialog(id) => self.open_proof_dialog(id, ProofAction::Unlock),
             Message::OpenDeleteDialog(id) => self.open_proof_dialog(id, ProofAction::Delete),
+            Message::SelectTheme(preset) => self.apply_settings_change(&Message::SelectTheme(preset)),
+            Message::ToggleMatchSidebarMark(enabled) => {
+                self.apply_settings_change(&Message::ToggleMatchSidebarMark(enabled))
+            }
+            Message::ToggleLiveTrayEyeStatus(enabled) => {
+                self.apply_settings_change(&Message::ToggleLiveTrayEyeStatus(enabled))
+            }
             other => self.update_subsystems(other),
         }
     }
@@ -1329,6 +1354,47 @@ impl BastionApp {
         Task::batch(tasks)
     }
 
+    fn apply_settings_state(&mut self, message: &Message) -> Option<bool> {
+        match message {
+            Message::SelectTheme(preset) => {
+                self.settings.theme = *preset;
+                None
+            }
+            Message::ToggleMatchSidebarMark(enabled) => {
+                self.settings.match_sidebar_mark = *enabled;
+                None
+            }
+            Message::ToggleLiveTrayEyeStatus(enabled) => {
+                self.settings.live_tray_eye_status = *enabled;
+                Some(*enabled)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_settings_change(&mut self, message: &Message) -> Task<Message> {
+        let tray_eye_update = self.apply_settings_state(message);
+        let mut tasks = vec![self.persist_settings()];
+        if let Some(enabled) = tray_eye_update
+            && let Some(handle) = self.tray_handle.clone()
+        {
+            tasks.push(
+                Task::future(async move {
+                    handle.set_live_eye_status(enabled).await;
+                })
+                .discard(),
+            );
+        }
+        Task::batch(tasks)
+    }
+
+    fn persist_settings(&mut self) -> Task<Message> {
+        if let Err(err) = settings::save_settings(&self.settings) {
+            return self.set_banner(BannerKind::Error, format!("Failed to save settings: {err}"));
+        }
+        Task::none()
+    }
+
     fn sync_tray_task(&mut self) -> Task<Message> {
         let Some(handle) = self.tray_handle.clone() else {
             return Task::none();
@@ -1373,9 +1439,14 @@ impl BastionApp {
         match event {
             TrayEvent::Ready(handle) => {
                 self.tray_available = true;
-                self.tray_handle = Some(handle);
+                self.tray_handle = Some(handle.clone());
                 self.last_tray_summary = None;
-                self.sync_tray_task()
+                let live_eyes = self.settings.live_tray_eye_status;
+                let eye_task = Task::future(async move {
+                    handle.set_live_eye_status(live_eyes).await;
+                })
+                .discard();
+                Task::batch([eye_task, self.sync_tray_task()])
             }
             TrayEvent::ToggleWindow => {
                 if let Some(id) = self.main_window {
@@ -2317,105 +2388,6 @@ pub fn active_window_target(window: &ActiveWindow) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-struct ShieldShape {
-    top: f64,
-    shoulder: f64,
-    bottom: f64,
-    right_x: f64,
-    ctrl1: (f64, f64),
-    ctrl2: (f64, f64),
-}
-
-impl ShieldShape {
-    fn contains(&self, x: f64, y: f64) -> bool {
-        if y < self.top || y > self.bottom {
-            return false;
-        }
-        let dx = (x - 64.0).abs();
-        if y <= self.shoulder {
-            return dx <= self.right_x - 64.0;
-        }
-        let mut lo = 0.0_f64;
-        let mut hi = 1.0_f64;
-        for _ in 0..20 {
-            let mid = f64::midpoint(lo, hi);
-            if cubic_bezier(self.shoulder, self.ctrl1.1, self.ctrl2.1, self.bottom, mid) < y {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let t = f64::midpoint(lo, hi);
-        let edge_x = cubic_bezier(self.right_x, self.ctrl1.0, self.ctrl2.0, 64.0, t);
-        dx <= edge_x - 64.0
-    }
-}
-
-fn cubic_bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
-    let inv = 1.0 - t;
-    inv * inv * inv * p0 + 3.0 * inv * inv * t * p1 + 3.0 * inv * t * t * p2 + t * t * t * p3
-}
-
-fn in_battlement(x: f64, y: f64) -> bool {
-    if !(34.56..=85.76).contains(&y) {
-        return false;
-    }
-    if y < 46.08 {
-        (38.4..=49.28).contains(&x) || (58.24..=69.76).contains(&x) || (78.72..=89.6).contains(&x)
-    } else if y < 65.28 {
-        (38.4..=89.6).contains(&x)
-    } else {
-        (38.4..=55.68).contains(&x) || (72.32..=89.6).contains(&x)
-    }
-}
-
-fn render_main_window_icon_rgba() -> Vec<u8> {
-    const OUTER_SHIELD: ShieldShape = ShieldShape {
-        top: 7.68,
-        shoulder: 66.25,
-        bottom: 120.32,
-        right_x: 115.2,
-        ctrl1: (115.2, 86.0),
-        ctrl2: (94.0, 108.0),
-    };
-    const INNER_SHIELD: ShieldShape = ShieldShape {
-        top: 16.64,
-        shoulder: 65.23,
-        bottom: 110.08,
-        right_x: 104.96,
-        ctrl1: (104.96, 82.0),
-        ctrl2: (88.0, 100.0),
-    };
-    const OUTER_COLOR: [u8; 4] = [0x38, 0xbd, 0xf8, 0xff];
-    const INNER_COLOR: [u8; 4] = [0x1e, 0x29, 0x3b, 0xff];
-    const BATTLEMENT_COLOR: [u8; 4] = [0xf8, 0xfa, 0xfc, 0xff];
-    const TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
-
-    let scale = 128.0 / f64::from(MAIN_WINDOW_ICON_SIZE);
-    let mut rgba = Vec::with_capacity(64 * 64 * 4);
-    for py in 0..MAIN_WINDOW_ICON_SIZE {
-        let y = (f64::from(py) + 0.5) * scale;
-        for px in 0..MAIN_WINDOW_ICON_SIZE {
-            let x = (f64::from(px) + 0.5) * scale;
-            let pixel = if in_battlement(x, y) {
-                BATTLEMENT_COLOR
-            } else if INNER_SHIELD.contains(x, y) {
-                INNER_COLOR
-            } else if OUTER_SHIELD.contains(x, y) {
-                OUTER_COLOR
-            } else {
-                TRANSPARENT
-            };
-            rgba.extend_from_slice(&pixel);
-        }
-    }
-    rgba
-}
-
-fn main_window_icon() -> Option<window::Icon> {
-    window::icon::from_rgba(render_main_window_icon_rgba(), MAIN_WINDOW_ICON_SIZE, MAIN_WINDOW_ICON_SIZE).ok()
-}
-
 fn main_window_settings() -> window::Settings {
     #[cfg(target_os = "linux")]
     let platform_specific = window::settings::PlatformSpecific {
@@ -2428,7 +2400,7 @@ fn main_window_settings() -> window::Settings {
     window::Settings {
         size: MAIN_WINDOW_SIZE,
         min_size: Some(MAIN_WINDOW_MIN_SIZE),
-        icon: main_window_icon(),
+        icon: crate::icon::window_icon(),
         exit_on_close_request: false,
         platform_specific,
         ..window::Settings::default()
@@ -2491,6 +2463,7 @@ mod tests {
             polling_window: false,
             banner: None,
             banner_seq: 0,
+            settings: GuiSettings::default(),
         }
     }
 
@@ -3536,6 +3509,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_navigation_and_theme_toggles_update_state() {
+        let mut app = test_app();
+        assert_eq!(app.settings.theme, ThemePreset::ObsidianEmber);
+        assert!(app.settings.match_sidebar_mark);
+        assert!(app.settings.live_tray_eye_status);
+
+        let _ = app.update(Message::Navigate(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+
+        let ember_eye = app.sidebar_eye_color();
+        assert_eq!(app.apply_settings_state(&Message::SelectTheme(ThemePreset::ColdSteel)), None);
+        assert_eq!(app.palette(), theme::palette(ThemePreset::ColdSteel));
+        assert_ne!(app.sidebar_eye_color(), ember_eye);
+
+        assert_eq!(app.apply_settings_state(&Message::ToggleMatchSidebarMark(false)), None);
+        assert_eq!(app.sidebar_eye_color(), ember_eye);
+
+        assert_eq!(app.apply_settings_state(&Message::ToggleLiveTrayEyeStatus(false)), Some(false));
+        assert!(!app.settings.live_tray_eye_status);
+    }
+
+    #[test]
     fn main_window_settings_sets_icon() {
         assert!(main_window_settings().icon.is_some());
     }
@@ -3544,26 +3539,5 @@ mod tests {
     #[test]
     fn main_window_settings_sets_linux_application_id() {
         assert_eq!(main_window_settings().platform_specific.application_id, "bastion");
-    }
-
-    #[test]
-    fn main_window_icon_matches_bastion_shield_palette() {
-        let rgba = render_main_window_icon_rgba();
-        let pixel_at = |x: usize, y: usize| -> [u8; 4] {
-            let offset = (y * 64 + x) * 4;
-            [rgba[offset], rgba[offset + 1], rgba[offset + 2], rgba[offset + 3]]
-        };
-
-        assert_eq!(rgba.len(), 64 * 64 * 4);
-        assert!(main_window_icon().is_some());
-        assert_eq!(pixel_at(0, 0)[3], 0);
-        // Outer blue shield border (viewBox x=18, y=12)
-        assert_eq!(pixel_at(9, 6), [0x38, 0xbd, 0xf8, 0xff]);
-        // Inner dark slate shield (viewBox x=64, y=24)
-        assert_eq!(pixel_at(32, 12), [0x1e, 0x29, 0x3b, 0xff]);
-        // White battlement body (viewBox x=64, y=56)
-        assert_eq!(pixel_at(32, 28), [0xf8, 0xfa, 0xfc, 0xff]);
-        // Inner doorway dark slate cutout (viewBox x=64, y=76)
-        assert_eq!(pixel_at(32, 38), [0x1e, 0x29, 0x3b, 0xff]);
     }
 }

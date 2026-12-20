@@ -1846,7 +1846,8 @@ mod tests {
         assert!(state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
 
         let idle_window = ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };
-        let (resp, mutated) = handle_req(&mut state, Request::ReportWindowUsage { window: idle_window, duration_secs: 0 });
+        let (resp, mutated) =
+            handle_req(&mut state, Request::ReportWindowUsage { window: idle_window, duration_secs: 0 });
         assert_eq!(resp, Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() });
         assert!(!mutated);
         assert!(!state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
@@ -1855,11 +1856,8 @@ mod tests {
         let Response::Blocks { blocks } = list_resp else {
             panic!("expected blocks");
         };
-        let used = blocks
-            .into_iter()
-            .find(|b| b.id == block.id)
-            .and_then(|b| b.allowance_status)
-            .map_or(0, |a| a.used_secs);
+        let used =
+            blocks.into_iter().find(|b| b.id == block.id).and_then(|b| b.allowance_status).map_or(0, |a| a.used_secs);
         assert_eq!(used, 0);
     }
 
