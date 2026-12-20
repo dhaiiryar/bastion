@@ -80,6 +80,11 @@ export interface AllowanceStatus {
   remaining_secs: number;
   exhausted: boolean;
   count_background?: boolean;
+  refill_period?:
+    | { kind: "daily" }
+    | { kind: "weekly" }
+    | { kind: "rolling_window"; window_secs: number }
+    | { kind: "per_block_session" };
 }
 
 export interface AllowancesResponse {

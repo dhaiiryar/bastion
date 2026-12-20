@@ -656,7 +656,11 @@ mod tests {
 
         let mut settings = BlockSettings::new("firefox-ipc-limit");
         settings.app_rules = vec!["firefox".parse().unwrap()];
-        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs: 60, count_background: false });
+        settings.allowance = Some(bastion_core::DailyAllowance {
+            daily_limit_secs: 60,
+            count_background: false,
+            refill_period: bastion_core::RefillPeriod::Daily,
+        });
         let (create_resp, _) = daemon_state.handle(
             Request::CreateBlock { settings, lock: None },
             1000,

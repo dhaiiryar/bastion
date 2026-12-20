@@ -52,7 +52,7 @@ impl fmt::Display for Weakening {
             Self::ScheduleReduced => f.write_str("reducing the schedule"),
             Self::ScheduleLockRemoved => f.write_str("removing the schedule lock"),
             Self::LockWeakened => f.write_str("weakening or removing the lock"),
-            Self::AllowanceWeakened => f.write_str("adding or loosening the daily allowance"),
+            Self::AllowanceWeakened => f.write_str("adding or loosening the allowance"),
             Self::BreaksWeakened => f.write_str("adding or loosening scheduled breaks"),
         }
     }
@@ -139,7 +139,8 @@ pub fn find_weakening(old: &Block, new: Option<&Block>, ctx: &Context<'_>) -> Op
         (None, Some(_)) => return Some(Weakening::AllowanceWeakened),
         (Some(old_a), Some(new_a))
             if new_a.daily_limit_secs > old_a.daily_limit_secs
-                || (old_a.count_background && !new_a.count_background) =>
+                || (old_a.count_background && !new_a.count_background)
+                || !new_a.refill_period.is_at_least_as_strict_as(old_a.refill_period) =>
         {
             return Some(Weakening::AllowanceWeakened);
         }
@@ -405,25 +406,28 @@ mod tests {
 
     #[test]
     fn allowance_and_break_weakening_rules() {
-        use crate::stats::{BreakConfig, DailyAllowance};
+        use crate::stats::{BreakConfig, DailyAllowance, RefillPeriod};
 
         let base = timer_locked(&["a.com"]);
+        let daily = |secs, count_background| {
+            Some(DailyAllowance { daily_limit_secs: secs, count_background, refill_period: RefillPeriod::Daily })
+        };
 
         // Adding an allowance to an always-blocking block is weakening.
         let mut add_allowance = base.clone();
-        add_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        add_allowance.settings.allowance = daily(1800, false);
         assert_eq!(rejected_with(check(&base, &add_allowance)), Weakening::AllowanceWeakened);
 
         // Raising an existing allowance is weakening; lowering or removing is strengthening.
         let mut with_allowance = base.clone();
-        with_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        with_allowance.settings.allowance = daily(1800, false);
 
         let mut raised = with_allowance.clone();
-        raised.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1801, count_background: false });
+        raised.settings.allowance = daily(1801, false);
         assert_eq!(rejected_with(check(&with_allowance, &raised)), Weakening::AllowanceWeakened);
 
         let mut lowered = with_allowance.clone();
-        lowered.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900, count_background: false });
+        lowered.settings.allowance = daily(900, false);
         assert_eq!(check(&with_allowance, &lowered), Ok(()));
 
         let mut removed_allowance = with_allowance.clone();
@@ -432,20 +436,19 @@ mod tests {
 
         // Enabling count_background is strengthening; disabling it is weakening (even when lowering the limit).
         let mut enable_bg = with_allowance.clone();
-        enable_bg.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        enable_bg.settings.allowance = daily(1800, true);
         assert_eq!(check(&with_allowance, &enable_bg), Ok(()));
 
         let mut enable_bg_and_lower = with_allowance.clone();
-        enable_bg_and_lower.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900, count_background: true });
+        enable_bg_and_lower.settings.allowance = daily(900, true);
         assert_eq!(check(&with_allowance, &enable_bg_and_lower), Ok(()));
 
         let mut disable_bg = enable_bg.clone();
-        disable_bg.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        disable_bg.settings.allowance = daily(1800, false);
         assert_eq!(rejected_with(check(&enable_bg, &disable_bg)), Weakening::AllowanceWeakened);
 
         let mut disable_bg_and_lower = enable_bg.clone();
-        disable_bg_and_lower.settings.allowance =
-            Some(DailyAllowance { daily_limit_secs: 900, count_background: false });
+        disable_bg_and_lower.settings.allowance = daily(900, false);
         assert_eq!(rejected_with(check(&enable_bg, &disable_bg_and_lower)), Weakening::AllowanceWeakened);
 
         // Adding breaks is weakening.
@@ -472,5 +475,92 @@ mod tests {
         let mut removed_breaks = with_breaks.clone();
         removed_breaks.settings.breaks = None;
         assert_eq!(check(&with_breaks, &removed_breaks), Ok(()));
+    }
+
+    #[test]
+    fn refill_period_weakening_matrix() {
+        use crate::stats::{DailyAllowance, MAX_DAILY_SECS, MAX_WEEKLY_SECS, RefillPeriod};
+
+        let d = RefillPeriod::Daily;
+        let w = RefillPeriod::Weekly;
+        let r_short = RefillPeriod::RollingWindow { window_secs: MAX_DAILY_SECS - 1 };
+        let r_day = RefillPeriod::RollingWindow { window_secs: MAX_DAILY_SECS };
+        let r_mid = RefillPeriod::RollingWindow { window_secs: MAX_DAILY_SECS + 1 };
+        let r_week = RefillPeriod::RollingWindow { window_secs: MAX_WEEKLY_SECS };
+        let s = RefillPeriod::PerBlockSession;
+
+        let check_transition = |old_p: RefillPeriod,
+                                new_p: RefillPeriod,
+                                old_limit: u32,
+                                new_limit: u32,
+                                old_bg: bool,
+                                new_bg: bool| {
+            let mut cur = timer_locked(&["a.com"]);
+            cur.settings.allowance =
+                Some(DailyAllowance { daily_limit_secs: old_limit, count_background: old_bg, refill_period: old_p });
+            let mut prop = cur.clone();
+            prop.settings.allowance =
+                Some(DailyAllowance { daily_limit_secs: new_limit, count_background: new_bg, refill_period: new_p });
+            check(&cur, &prop)
+        };
+
+        // All 16 canonical transition pairs (using a 24h rolling window).
+        let matrix = [
+            (d, d, true),
+            (d, w, true),
+            (d, r_day, true),
+            (d, s, false),
+            (w, d, false),
+            (w, w, true),
+            (w, r_day, false),
+            (w, s, false),
+            (r_day, d, false),
+            (r_day, w, false),
+            (r_day, r_day, true),
+            (r_day, s, false),
+            (s, d, false),
+            (s, w, false),
+            (s, r_day, false),
+            (s, s, true),
+        ];
+        for (old_p, new_p, allowed) in matrix {
+            let res = check_transition(old_p, new_p, 1800, 1800, false, false);
+            assert_eq!(new_p.is_at_least_as_strict_as(old_p), allowed, "strictness mismatch for {old_p} -> {new_p}");
+            if allowed {
+                assert_eq!(res, Ok(()), "expected allowed for {old_p} -> {new_p}");
+            } else {
+                assert_eq!(
+                    rejected_with(res),
+                    Weakening::AllowanceWeakened,
+                    "expected rejected for {old_p} -> {new_p}"
+                );
+            }
+        }
+
+        // Rolling window boundary cases.
+        assert_eq!(rejected_with(check_transition(d, r_short, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(check_transition(d, r_day, 1800, 1800, false, false), Ok(()));
+        assert_eq!(check_transition(d, r_mid, 1800, 1800, false, false), Ok(()));
+
+        assert_eq!(rejected_with(check_transition(w, r_mid, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(check_transition(w, r_week, 1800, 1800, false, false), Ok(()));
+
+        // Rolling -> calendar transitions are always rejected to prevent boundary resets.
+        assert_eq!(rejected_with(check_transition(r_short, d, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(rejected_with(check_transition(r_day, d, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(rejected_with(check_transition(r_short, w, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(rejected_with(check_transition(r_mid, w, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(rejected_with(check_transition(r_week, w, 1800, 1800, false, false)), Weakening::AllowanceWeakened);
+
+        assert_eq!(check_transition(r_day, r_mid, 1800, 1800, false, false), Ok(()));
+        assert_eq!(
+            rejected_with(check_transition(r_mid, r_day, 1800, 1800, false, false)),
+            Weakening::AllowanceWeakened
+        );
+
+        // Stricter period cannot hide a raised budget or disabled count_background.
+        assert_eq!(rejected_with(check_transition(d, w, 1800, 1801, false, false)), Weakening::AllowanceWeakened);
+        assert_eq!(rejected_with(check_transition(d, w, 1800, 1800, true, false)), Weakening::AllowanceWeakened);
+        assert_eq!(check_transition(d, w, 1800, 900, false, true), Ok(()));
     }
 }

@@ -839,6 +839,7 @@ mod unix_tests {
             remaining_secs: 1200,
             exhausted: false,
             count_background: false,
+            refill_period: bastion_core::RefillPeriod::Daily,
         };
         let brk = BreakStatus {
             block_id,

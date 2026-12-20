@@ -6,7 +6,7 @@ use iced::widget::{button, checkbox, column, container, radio, row, rule, scroll
 use iced::{Alignment, Element, Length};
 
 use super::{page_header, pill_badge};
-use crate::app::{BastionApp, EditorState, Message};
+use crate::app::{AllowancePeriodChoice, BastionApp, EditorState, Message};
 use crate::schedule_grid::SchedulePreset;
 use crate::theme::{self, Palette};
 
@@ -402,38 +402,119 @@ fn preset_button(p: Palette, label: &str, preset: SchedulePreset) -> Element<'_,
 }
 
 fn view_allowance_and_breaks_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
+    let allowance_col = view_allowance_section(p, editor);
+    let breaks_col = view_breaks_section(p, editor);
+
+    container(
+        column![
+            text("ALLOWANCES & POMODORO BREAKS").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+            allowance_col,
+            rule::horizontal(1).style(theme::rule_style(p)),
+            breaks_col,
+        ]
+        .spacing(12),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(theme::card_style(p))
+    .into()
+}
+
+fn view_allowance_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let has_allowance = !editor.allowance_mins.trim().is_empty();
+    let period_row = row![
+        radio(
+            "Daily",
+            AllowancePeriodChoice::Daily,
+            Some(editor.allowance_period),
+            Message::EditorAllowancePeriodChanged
+        )
+        .style(theme::radio_style(p)),
+        radio(
+            "Weekly",
+            AllowancePeriodChoice::Weekly,
+            Some(editor.allowance_period),
+            Message::EditorAllowancePeriodChanged
+        )
+        .style(theme::radio_style(p)),
+        radio(
+            "Rolling Window",
+            AllowancePeriodChoice::RollingWindow,
+            Some(editor.allowance_period),
+            Message::EditorAllowancePeriodChanged
+        )
+        .style(theme::radio_style(p)),
+        radio(
+            "Per-Session",
+            AllowancePeriodChoice::PerBlockSession,
+            Some(editor.allowance_period),
+            Message::EditorAllowancePeriodChanged
+        )
+        .style(theme::radio_style(p)),
+    ]
+    .spacing(16)
+    .wrap()
+    .vertical_spacing(8);
+
     let mut allowance_col = column![
-        text("Optional Daily Allowance (minutes, or e.g. 30s)")
+        text("Optional Time Allowance (minutes, or e.g. 30s / 2h / 2d)")
             .size(14)
             .font(theme::FONT_MEDIUM)
             .color(p.text_primary),
         text(
-            "Permit up to N minutes per day (1..=1440, or s/m/h like 30s) before this block starts enforcing. Leave empty for no allowance.",
+            "Permit up to the configured budget before this block starts enforcing. Choose how the allowance refills. Leave empty for no allowance.",
         )
         .size(12)
         .color(p.text_muted),
-        text_input("e.g. 30 (mins, or 30s)", &editor.allowance_mins)
+        text_input("e.g. 30 (mins, or 30s / 2h / 2d)", &editor.allowance_mins)
             .on_input(Message::EditorAllowanceMinsChanged)
             .padding(9)
             .style(theme::input_style(p))
             .width(240),
-        checkbox(editor.allowance_count_background && has_allowance)
-            .label("Count background tabs and apps (stricter)")
-            .on_toggle_maybe(has_allowance.then_some(Message::EditorAllowanceCountBackgroundToggled))
-            .style(theme::checkbox_style(p)),
-        text("Applies once a daily allowance is set. Counts unfocused/background tabs and apps toward this allowance. Cannot be disabled while the block is locked.")
-            .size(12)
-            .color(p.text_muted),
+        column![
+            text("Refill Period").size(12).font(theme::FONT_MEDIUM).color(p.text_secondary),
+            period_row,
+        ]
+        .spacing(6),
     ]
     .spacing(8);
 
-    if editor.mode == Mode::Allowlist && has_allowance {
-        allowance_col =
-            allowance_col.push(text("Daily allowance is only valid in Blocklist mode.").size(12).color(p.warn));
+    if editor.allowance_period == AllowancePeriodChoice::RollingWindow {
+        allowance_col = allowance_col.push(
+            column![
+                text("Rolling Window Duration (minutes, or s/m/h/d)").size(12).color(p.text_muted),
+                text_input("e.g. 2h (or 120m)", &editor.allowance_window_mins)
+                    .on_input(Message::EditorAllowanceWindowMinsChanged)
+                    .padding(9)
+                    .style(theme::input_style(p))
+                    .width(240),
+            ]
+            .spacing(4),
+        );
     }
 
-    let breaks_col = column![
+    allowance_col = allowance_col
+        .push(
+            checkbox(editor.allowance_count_background && has_allowance)
+                .label("Count background tabs and apps (stricter)")
+                .on_toggle_maybe(has_allowance.then_some(Message::EditorAllowanceCountBackgroundToggled))
+                .style(theme::checkbox_style(p)),
+        )
+        .push(
+            text("Applies once an allowance is set. Counts unfocused/background tabs and apps toward this allowance. Cannot be disabled while the block is locked.")
+                .size(12)
+                .color(p.text_muted),
+        );
+
+    if editor.mode == Mode::Allowlist && has_allowance {
+        allowance_col = allowance_col.push(text("Allowance is only valid in Blocklist mode.").size(12).color(p.warn));
+    }
+
+    allowance_col.into()
+}
+
+fn view_breaks_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
+    column![
         text("Optional Pomodoro Break Cycle (minutes, or s/m/h)")
             .size(14)
             .font(theme::FONT_MEDIUM)
@@ -465,20 +546,7 @@ fn view_allowance_and_breaks_section(p: Palette, editor: &EditorState) -> Elemen
         .wrap()
         .vertical_spacing(8),
     ]
-    .spacing(8);
-
-    container(
-        column![
-            text("ALLOWANCES & POMODORO BREAKS").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
-            allowance_col,
-            rule::horizontal(1).style(theme::rule_style(p)),
-            breaks_col,
-        ]
-        .spacing(12),
-    )
-    .width(Length::Fill)
-    .padding(18)
-    .style(theme::card_style(p))
+    .spacing(8)
     .into()
 }
 

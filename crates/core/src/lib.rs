@@ -20,7 +20,8 @@ pub use policy::{PolicyError, Weakening, check_change};
 pub use rules::{AppIdentity, AppRule, HostPattern, RuleError, WebRule};
 pub use schedule::{Schedule, ScheduleError, TimeSlot, Weekday};
 pub use stats::{
-    AllowanceStatus, BreakConfig, BreakPhase, BreakStatus, DailyAllowance, DailyReport, ParseUsageKindError,
-    StatsError, UsageEntry, UsageKind, evaluate_break, format_local_date, normalize_app_target, normalize_site_target,
-    validate_date, validate_usage_duration,
+    AllowanceStatus, BreakConfig, BreakPhase, BreakStatus, DailyAllowance, DailyReport, MAX_WEEKLY_SECS,
+    ParseUsageKindError, RefillPeriod, StatsError, UsageEntry, UsageKind, evaluate_break, format_local_date,
+    format_local_week_key, format_session_key, normalize_app_target, normalize_site_target, validate_date,
+    validate_usage_duration,
 };
