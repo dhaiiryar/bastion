@@ -269,13 +269,13 @@ mod tests {
     #[test]
     fn allowance_and_break_validation() {
         let mut s = BlockSettings::new("social");
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 0 });
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 0, count_background: false });
         assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
 
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 86_401 });
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 86_401, count_background: false });
         assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
 
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        s.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
         assert_eq!(s.validate(), Ok(()));
 
         s.mode = Mode::Allowlist;
@@ -290,5 +290,17 @@ mod tests {
 
         b.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
         assert_eq!(b.validate(), Ok(()));
+    }
+
+    #[test]
+    fn serde_legacy_allowance_defaults_count_background_false() {
+        let s: BlockSettings =
+            serde_json::from_str(r#"{"name":"social","enabled":true,"allowance":{"daily_limit_secs":1800}}"#).unwrap();
+        assert_eq!(s.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
+
+        let mut with_bg = s;
+        with_bg.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        let json = serde_json::to_string(&with_bg).unwrap();
+        assert_eq!(serde_json::from_str::<BlockSettings>(&json).unwrap(), with_bg);
     }
 }

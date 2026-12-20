@@ -377,10 +377,14 @@ pub async fn report_usage(
     target: String,
     duration_secs: u32,
 ) -> Result<(u32, Vec<BlockId>), String> {
-    call_once(socket_path, &Request::ReportUsage { kind, target, url: None, duration_secs }, |resp| match resp {
-        Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
-        other => unexpected(other),
-    })
+    call_once(
+        socket_path,
+        &Request::ReportUsage { kind, target, url: None, duration_secs, background: false },
+        |resp| match resp {
+            Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
+            other => unexpected(other),
+        },
+    )
     .await
 }
 
@@ -450,6 +454,7 @@ mod unix_tests {
             frozen: FrozenStatus::default(),
             session_locker: SessionLockerStatus::default(),
             window_tracker: WindowTrackerStatus::default(),
+            app_allowance_tracking_mode: bastion_ipc::AppAllowanceTrackingMode::ForegroundOnly,
             active_allowance_count: 0,
             active_break_count: 0,
         }
@@ -832,6 +837,7 @@ mod unix_tests {
             used_secs: 600,
             remaining_secs: 1200,
             exhausted: false,
+            count_background: false,
         };
         let brk = BreakStatus {
             block_id,
@@ -909,7 +915,8 @@ mod unix_tests {
                     kind: UsageKind::App,
                     target: "firefox".to_owned(),
                     url: None,
-                    duration_secs: 5
+                    duration_secs: 5,
+                    background: false,
                 }
             );
             vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]

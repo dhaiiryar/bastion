@@ -95,6 +95,8 @@ pub struct DailyReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyAllowance {
     pub daily_limit_secs: u32,
+    #[serde(default)]
+    pub count_background: bool,
 }
 
 impl DailyAllowance {
@@ -118,6 +120,8 @@ pub struct AllowanceStatus {
     pub used_secs: u32,
     pub remaining_secs: u32,
     pub exhausted: bool,
+    #[serde(default)]
+    pub count_background: bool,
 }
 
 /// Configuration for recurring work/break intervals on a block.
@@ -255,10 +259,16 @@ mod tests {
 
     #[test]
     fn daily_allowance_and_break_config_validation() {
-        assert_eq!(DailyAllowance { daily_limit_secs: 0 }.validate(), Err(StatsError::InvalidDuration(0)));
-        assert_eq!(DailyAllowance { daily_limit_secs: 86_401 }.validate(), Err(StatsError::InvalidDuration(86_401)));
-        assert_eq!(DailyAllowance { daily_limit_secs: 1 }.validate(), Ok(()));
-        assert_eq!(DailyAllowance { daily_limit_secs: 86_400 }.validate(), Ok(()));
+        assert_eq!(
+            DailyAllowance { daily_limit_secs: 0, count_background: false }.validate(),
+            Err(StatsError::InvalidDuration(0))
+        );
+        assert_eq!(
+            DailyAllowance { daily_limit_secs: 86_401, count_background: false }.validate(),
+            Err(StatsError::InvalidDuration(86_401))
+        );
+        assert_eq!(DailyAllowance { daily_limit_secs: 1, count_background: false }.validate(), Ok(()));
+        assert_eq!(DailyAllowance { daily_limit_secs: 86_400, count_background: false }.validate(), Ok(()));
 
         assert_eq!(BreakConfig { work_secs: 0, break_secs: 300 }.validate(), Err(StatsError::InvalidDuration(0)));
         assert_eq!(BreakConfig { work_secs: 1500, break_secs: 0 }.validate(), Err(StatsError::InvalidDuration(0)));
@@ -335,5 +345,34 @@ mod tests {
         assert_eq!(serde_json::to_string(&BreakPhase::Break).unwrap(), "\"break\"");
         assert_eq!(serde_json::from_str::<BreakPhase>("\"work\"").unwrap(), BreakPhase::Work);
         assert_eq!(serde_json::from_str::<BreakPhase>("\"break\"").unwrap(), BreakPhase::Break);
+    }
+
+    #[test]
+    fn allowance_count_background_serde_defaults_and_round_trip() {
+        let legacy: DailyAllowance = serde_json::from_str(r#"{"daily_limit_secs": 1800}"#).unwrap();
+        assert_eq!(legacy, DailyAllowance { daily_limit_secs: 1800, count_background: false });
+
+        let with_bg: DailyAllowance =
+            serde_json::from_str(r#"{"daily_limit_secs": 1800, "count_background": true}"#).unwrap();
+        assert_eq!(with_bg, DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        let serialized = serde_json::to_string(&with_bg).unwrap();
+        assert_eq!(serde_json::from_str::<DailyAllowance>(&serialized).unwrap(), with_bg);
+
+        let block_id = uuid::Uuid::from_u128(1);
+        let legacy_status: AllowanceStatus = serde_json::from_value(serde_json::json!({
+            "block_id": block_id,
+            "block_name": "Social",
+            "date": "2026-12-20",
+            "daily_limit_secs": 1800,
+            "used_secs": 60,
+            "remaining_secs": 1740,
+            "exhausted": false
+        }))
+        .unwrap();
+        assert!(!legacy_status.count_background);
+
+        let bg_status = AllowanceStatus { count_background: true, ..legacy_status };
+        let status_json = serde_json::to_string(&bg_status).unwrap();
+        assert_eq!(serde_json::from_str::<AllowanceStatus>(&status_json).unwrap(), bg_status);
     }
 }

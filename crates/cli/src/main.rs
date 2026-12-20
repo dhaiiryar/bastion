@@ -11,9 +11,10 @@ use bastion_core::{
     Schedule, UsageKind, WebRule,
 };
 use bastion_ipc::{
-    AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus, BrowserHeartbeatInfo, Client, ClientProof,
-    ClockGuardStatus, DaemonStatus, FrozenStatus, LockInfo, LockSpec, Request, Response, SessionLockerKind,
-    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerStatus,
+    AppAllowanceTrackingMode, AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus,
+    BrowserHeartbeatInfo, Client, ClientProof, ClockGuardStatus, DaemonStatus, FrozenStatus, LockInfo, LockSpec,
+    Request, Response, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
+    WindowTrackerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -281,6 +282,9 @@ enum BlockAction {
         /// Optional daily time allowance before enforcement engages (e.g. 30m, 1h).
         #[arg(long, value_name = "DUR")]
         allowance: Option<String>,
+        /// Count background/unfocused tabs and apps toward the daily allowance (requires `--allowance`).
+        #[arg(long)]
+        count_background: bool,
         /// Work interval duration for periodic breaks (requires `--break-duration`).
         #[arg(long, value_name = "DUR")]
         break_work: Option<String>,
@@ -481,7 +485,7 @@ fn build_stats_request(action: StatsAction) -> Result<Request> {
         StatsAction::Record { kind, target, duration } => {
             let kind = UsageKind::from_str(&kind)?;
             let duration_secs = parse_duration_u32(&duration)?;
-            Ok(Request::ReportUsage { kind, target, url: None, duration_secs })
+            Ok(Request::ReportUsage { kind, target, url: None, duration_secs, background: false })
         }
     }
 }
@@ -523,6 +527,7 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
             schedule_lock,
             disabled,
             allowance,
+            count_background,
             break_work,
             break_duration,
         } => {
@@ -535,6 +540,7 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
                 schedule_lock,
                 disabled,
                 allowance.as_deref(),
+                count_background,
                 break_work.as_deref(),
                 break_duration.as_deref(),
             )?;
@@ -581,6 +587,7 @@ fn build_block_add_settings(
     schedule_lock: bool,
     disabled: bool,
     allowance: Option<&str>,
+    count_background: bool,
     break_work: Option<&str>,
     break_duration: Option<&str>,
 ) -> Result<BlockSettings> {
@@ -601,8 +608,11 @@ fn build_block_add_settings(
         }
         Schedule::Weekly(slots)
     };
+    if count_background && allowance.is_none() {
+        bail!("--count-background requires --allowance");
+    }
     let allowance = match allowance {
-        Some(dur) => Some(DailyAllowance { daily_limit_secs: parse_duration_u32(dur)? }),
+        Some(dur) => Some(DailyAllowance { daily_limit_secs: parse_duration_u32(dur)?, count_background }),
         None => None,
     };
     let breaks = match (break_work, break_duration) {
@@ -777,7 +787,7 @@ fn print_response(response: &Response, json: bool) {
         | Response::AppCheck { blocked, matched_blocks, matched_block_names } => {
             println!("{}", format_block_check(*blocked, matched_blocks, matched_block_names));
         }
-        Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs } => {
+        Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs, .. } => {
             println!(
                 "heartbeat ack at {server_time} (active_web_blocks={active_web_blocks}, next={next_heartbeat_secs}s)"
             );
@@ -823,6 +833,13 @@ fn format_status(status: &DaemonStatus) -> String {
     lines.push(format!("frozen:  {}", format_frozen_summary(&status.frozen)));
     lines.push(format!("session: {}", format_session_locker(&status.session_locker)));
     lines.push(format!("window:  {}", format_window_tracker(&status.window_tracker)));
+    let tracking = match status.app_allowance_tracking_mode {
+        AppAllowanceTrackingMode::ForegroundOnly => "tracking: foreground-only",
+        AppAllowanceTrackingMode::ProcFallback => {
+            "tracking: /proc fallback (active window tracking unavailable; all running matching apps count toward allowances)"
+        }
+    };
+    lines.push(tracking.to_owned());
     lines.push(format!(
         "limits:  {} active allowances, {} active breaks",
         status.active_allowance_count, status.active_break_count
@@ -1063,7 +1080,8 @@ fn format_block(b: &BlockInfo) -> String {
     if let Some(allowance) = &b.allowance_status {
         lines.push(format!("allowance:     {}", format_allowance_summary(allowance)));
     } else if let Some(cfg) = &b.settings.allowance {
-        lines.push(format!("allowance:     {}s daily limit", cfg.daily_limit_secs));
+        let suffix = if cfg.count_background { " [counts background]" } else { "" };
+        lines.push(format!("allowance:     {}s daily limit{suffix}", cfg.daily_limit_secs));
     }
     if let Some(brk) = &b.break_status {
         lines.push(format!(
@@ -1088,7 +1106,8 @@ fn format_block(b: &BlockInfo) -> String {
 
 fn format_allowance_summary(a: &AllowanceStatus) -> String {
     let state = if a.exhausted { "exhausted".to_owned() } else { format!("{}s remaining", a.remaining_secs) };
-    format!("{}s / {}s ({state})", a.used_secs, a.daily_limit_secs)
+    let suffix = if a.count_background { " [counts background]" } else { "" };
+    format!("{}s / {}s ({state}){suffix}", a.used_secs, a.daily_limit_secs)
 }
 
 fn format_break_summary(b: &BreakStatus) -> String {
@@ -1519,6 +1538,7 @@ mod tests {
                     schedule_lock,
                     disabled,
                     allowance,
+                    count_background,
                     break_work,
                     break_duration,
                 },
@@ -1535,6 +1555,7 @@ mod tests {
             schedule_lock,
             disabled,
             allowance.as_deref(),
+            count_background,
             break_work.as_deref(),
             break_duration.as_deref(),
         )
@@ -1557,8 +1578,25 @@ mod tests {
             "5m",
         ])
         .unwrap();
-        assert_eq!(settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800 }));
+        assert_eq!(settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
         assert_eq!(settings.breaks, Some(BreakConfig { work_secs: 1500, break_secs: 300 }));
+
+        let bg_settings = parse_block_add(&[
+            "bastionctl",
+            "block",
+            "add",
+            "social-bg",
+            "--web",
+            "reddit.com",
+            "--allowance",
+            "30m",
+            "--count-background",
+        ])
+        .unwrap();
+        assert_eq!(bg_settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: true }));
+
+        let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--count-background"]).unwrap_err();
+        assert!(err.to_string().contains("--count-background requires --allowance"));
 
         let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--break-work", "25m"]).unwrap_err();
         assert!(err.to_string().contains("--break-work") && err.to_string().contains("--break-duration"));
@@ -1608,6 +1646,7 @@ mod tests {
                 target: "reddit.com".to_owned(),
                 url: None,
                 duration_secs: 300,
+                background: false,
             }
         );
 
@@ -1626,7 +1665,13 @@ mod tests {
         let Command::Stats(args) = record_app.command else { panic!("expected stats") };
         assert_eq!(
             build_stats_request(args.action).unwrap(),
-            Request::ReportUsage { kind: UsageKind::App, target: "steam".to_owned(), url: None, duration_secs: 90 }
+            Request::ReportUsage {
+                kind: UsageKind::App,
+                target: "steam".to_owned(),
+                url: None,
+                duration_secs: 90,
+                background: false,
+            }
         );
 
         let bad_kind = Cli::try_parse_from([
@@ -1702,9 +1747,8 @@ mod tests {
     }
 
     #[test]
-    fn formats_allowances_breaks_blocks_and_status() {
+    fn formats_allowances_breaks_and_blocks() {
         use bastion_core::BreakPhase;
-        use bastion_ipc::WindowTrackerKind;
 
         let id = Uuid::from_u128(42);
         let allowance_remaining = AllowanceStatus {
@@ -1715,6 +1759,7 @@ mod tests {
             used_secs: 600,
             remaining_secs: 1200,
             exhausted: false,
+            count_background: false,
         };
         let allowance_exhausted = AllowanceStatus {
             block_id: Uuid::from_u128(43),
@@ -1724,13 +1769,15 @@ mod tests {
             used_secs: 600,
             remaining_secs: 0,
             exhausted: true,
+            count_background: true,
         };
         assert_eq!(format_allowances(&[]), "No allowances configured.");
-        let allowances_out = format_allowances(&[allowance_remaining.clone(), allowance_exhausted]);
+        let allowances_out = format_allowances(&[allowance_remaining.clone(), allowance_exhausted.clone()]);
         assert!(allowances_out.contains("social"));
         assert!(allowances_out.contains("600s / 1800s (1200s remaining)"));
+        assert!(!allowances_out.lines().next().unwrap().contains("[counts background]"));
         assert!(allowances_out.contains("video"));
-        assert!(allowances_out.contains("600s / 600s (exhausted)"));
+        assert!(allowances_out.contains("600s / 600s (exhausted) [counts background]"));
 
         let brk = BreakStatus {
             block_id: id,
@@ -1749,7 +1796,7 @@ mod tests {
         assert_eq!(format_break_status(&brk), breaks_out);
 
         let mut settings = BlockSettings::new("social");
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
         settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
         let block_info = BlockInfo {
             id,
@@ -1767,7 +1814,27 @@ mod tests {
         assert!(detail_out.contains("allowance:     600s / 1800s (1200s remaining)"));
         assert!(detail_out.contains("breaks:        break (240s remaining) (work=1500s, break=300s)"));
 
-        let status = DaemonStatus {
+        let mut bg_settings = BlockSettings::new("video");
+        bg_settings.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: true });
+        let bg_block = BlockInfo {
+            id: Uuid::from_u128(43),
+            settings: bg_settings.clone(),
+            lock: LockInfo::None,
+            active: true,
+            locked: false,
+            allowance_status: Some(allowance_exhausted),
+            break_status: None,
+        };
+        assert!(format_block(&bg_block).contains("[counts background]"));
+        let bg_block_no_status = BlockInfo { allowance_status: None, ..bg_block };
+        assert!(format_block(&bg_block_no_status).contains("allowance:     600s daily limit [counts background]"));
+    }
+
+    #[test]
+    fn formats_status_tracking_and_limits() {
+        use bastion_ipc::WindowTrackerKind;
+
+        let mut status = DaemonStatus {
             daemon_version: "0.1.0".to_owned(),
             protocol_version: 1,
             boot_id: "boot-1".to_owned(),
@@ -1787,12 +1854,18 @@ mod tests {
                 active: true,
                 detail: Some("hyprctl activewindow".to_owned()),
             },
+            app_allowance_tracking_mode: AppAllowanceTrackingMode::ForegroundOnly,
             active_allowance_count: 2,
             active_break_count: 1,
         };
         let status_out = format_status(&status);
         assert!(status_out.contains("window:  hyprland (active), hyprctl activewindow"));
+        assert!(status_out.contains("tracking: foreground-only"));
         assert!(status_out.contains("limits:  2 active allowances, 1 active breaks"));
+
+        status.app_allowance_tracking_mode = AppAllowanceTrackingMode::ProcFallback;
+        let fallback_out = format_status(&status);
+        assert!(fallback_out.contains("tracking: /proc fallback"));
     }
 
     #[test]

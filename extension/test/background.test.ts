@@ -5,7 +5,21 @@ type NativeRequestPayload =
   | { id: number; type: "heartbeat" }
   | { id: number; type: "status" }
   | { id: number; type: "check_url"; url: string }
-  | { id: number; type: "report_usage"; domain: string; duration_secs: number; url?: string };
+  | {
+      id: number;
+      type: "report_usage";
+      domain: string;
+      duration_secs: number;
+      url?: string;
+      background?: boolean;
+    }
+  | {
+      id: number;
+      type: "report_background_usage";
+      targets: Array<{ domain: string; url?: string }>;
+      foreground_target?: { domain: string; url?: string };
+      duration_secs: number;
+    };
 
 interface TestHarness {
   bg: typeof import("../src/background.js");
@@ -18,15 +32,21 @@ interface TestHarness {
   storage: Map<string, unknown>;
   sentRequests: NativeRequestPayload[];
   setBlockedUrls: (urls: Record<string, string[]>) => void;
-  setHeartbeatAck: (ack: Partial<{ active_web_blocks: boolean; next_heartbeat_secs: number }>) => void;
+  setHeartbeatAck: (
+    ack: Partial<{
+      active_web_blocks: boolean;
+      next_heartbeat_secs: number;
+      background_allowance_tracking: boolean;
+    }>,
+  ) => void;
   setTriggeredBlocks: (blocks: string[]) => void;
   setFailNextReportUsage: (fail: boolean) => void;
   emitBeforeNavigate: (details: { tabId: number; url: string; frameId: number }) => void;
   emitCommitted: (details: { tabId: number; url: string; frameId: number }) => void;
   emitTabUpdated: (
     tabId: number,
-    changeInfo: { url?: string },
-    tab: { id: number; active: boolean; windowId: number; url?: string },
+    changeInfo: { url?: string; audible?: boolean },
+    tab: { id: number; active: boolean; windowId: number; url?: string; audible?: boolean },
   ) => void;
   emitTabRemoved: (tabId: number) => void;
   emitIdleStateChanged: (state: chrome.idle.IdleState) => void;
@@ -44,7 +64,13 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 async function setupBackgroundHarness(options?: {
-  initialActiveTab?: { id: number; url?: string; active: boolean; windowId: number };
+  initialActiveTab?: {
+    id: number;
+    url?: string;
+    active: boolean;
+    windowId: number;
+    audible?: boolean;
+  };
   initialWindowFocused?: boolean;
   initialIdleState?: unknown;
 }): Promise<TestHarness> {
@@ -53,7 +79,11 @@ async function setupBackgroundHarness(options?: {
   const storage = new Map<string, unknown>();
   const sentRequests: NativeRequestPayload[] = [];
   let blockedUrls: Record<string, string[]> = {};
-  let heartbeatAck = { active_web_blocks: false, next_heartbeat_secs: 5 };
+  let heartbeatAck = {
+    active_web_blocks: false,
+    next_heartbeat_secs: 5,
+    background_allowance_tracking: false,
+  };
   let triggeredBlocks: string[] = [];
   let failNextReportUsage = false;
 
@@ -62,8 +92,8 @@ async function setupBackgroundHarness(options?: {
   const tabUpdatedListeners: Array<
     (
       tabId: number,
-      changeInfo: { url?: string },
-      tab: { id: number; active: boolean; windowId: number; url?: string },
+      changeInfo: { url?: string; audible?: boolean },
+      tab: { id: number; active: boolean; windowId: number; url?: string; audible?: boolean },
     ) => void
   > = [];
   const tabRemovedListeners: Array<(tabId: number) => void> = [];
@@ -120,6 +150,7 @@ async function setupBackgroundHarness(options?: {
               server_time: "2026-12-18T16:00:00Z",
               active_web_blocks: heartbeatAck.active_web_blocks,
               next_heartbeat_secs: heartbeatAck.next_heartbeat_secs,
+              background_allowance_tracking: heartbeatAck.background_allowance_tracking,
             };
           } else if (req.type === "status") {
             response = {
@@ -146,6 +177,13 @@ async function setupBackgroundHarness(options?: {
                 triggered_blocks: triggeredBlocks,
               };
             }
+          } else if (req.type === "report_background_usage") {
+            response = {
+              id: req.id,
+              type: "usage_ack",
+              recorded_secs: req.duration_secs,
+              triggered_blocks: triggeredBlocks,
+            };
           } else if (req.type === "check_url") {
             const matchedNames = blockedUrls[req.url] ?? [];
             response = {
@@ -245,8 +283,8 @@ async function setupBackgroundHarness(options?: {
         addListener: (
           cb: (
             tabId: number,
-            changeInfo: { url?: string },
-            tab: { id: number; active: boolean; windowId: number; url?: string },
+            changeInfo: { url?: string; audible?: boolean },
+            tab: { id: number; active: boolean; windowId: number; url?: string; audible?: boolean },
           ) => void,
         ) => {
           tabUpdatedListeners.push(cb);
@@ -838,6 +876,456 @@ describe("background enforcement", () => {
       domain: "docs.rs",
       url: "https://docs.rs/",
       duration_secs: 10,
+    });
+  });
+
+  it("keeps draining allowance for an audible active tab across active -> idle transition", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+        audible: true,
+      },
+      initialWindowFocused: true,
+    });
+    harness.tabsGet.mockResolvedValue({
+      id: 5,
+      windowId: 1,
+      active: true,
+      url: "https://youtube.com/watch?v=1",
+      audible: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 20_000);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+
+    // Should NOT flush or pause on transition to idle while audible.
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+
+    vi.setSystemTime(baseMs + 50_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const reports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 50,
+    });
+  });
+
+  it("stops draining immediately when an audible active tab in idle becomes inaudible", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+        audible: true,
+      },
+      initialWindowFocused: true,
+    });
+    harness.tabsGet.mockResolvedValue({
+      id: 5,
+      windowId: 1,
+      active: true,
+      url: "https://youtube.com/watch?v=1",
+      audible: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 10_000);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+
+    vi.setSystemTime(baseMs + 35_000);
+    harness.emitTabUpdated(
+      5,
+      { audible: false },
+      { id: 5, active: true, windowId: 1, url: "https://youtube.com/watch?v=1", audible: false },
+    );
+    await flushMicrotasks();
+
+    const onPause = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(onPause).toHaveLength(1);
+    expect(onPause[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 35,
+    });
+
+    harness.resetRecordedCalls();
+    vi.setSystemTime(baseMs + 70_000);
+    await harness.bg.flushUsage(Date.now(), false);
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+  });
+
+  it("stops draining immediately when an audible active tab in idle transitions to locked", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+        audible: true,
+      },
+      initialWindowFocused: true,
+    });
+    harness.tabsGet.mockResolvedValue({
+      id: 5,
+      windowId: 1,
+      active: true,
+      url: "https://youtube.com/watch?v=1",
+      audible: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 10_000);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+
+    vi.setSystemTime(baseMs + 42_000);
+    harness.emitIdleStateChanged("locked");
+    await flushMicrotasks();
+
+    const onLock = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(onLock).toHaveLength(1);
+    expect(onLock[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 42,
+    });
+
+    harness.resetRecordedCalls();
+    vi.setSystemTime(baseMs + 90_000);
+    await harness.bg.flushUsage(Date.now(), false);
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+  });
+
+  it("batches unfocused/inactive tabs into report_background_usage when background_allowance_tracking is enabled", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://youtube.com/watch?v=fg",
+        active: true,
+        windowId: 1,
+        audible: false,
+      },
+      initialWindowFocused: false,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 1, windowId: 1, active: true, url: "https://youtube.com/watch?v=fg" },
+      { id: 2, windowId: 1, active: false, url: "https://reddit.com/r/rust" },
+      { id: 3, windowId: 1, active: false, url: "https://reddit.com/r/rust" }, // duplicate url
+      { id: 4, windowId: 2, active: true, url: "chrome://settings" }, // non-checkable
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 15_000);
+    await harness.bg.runHeartbeat(false);
+
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+    const bgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(bgReports).toHaveLength(1);
+    expect(bgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 15,
+      targets: [
+        { domain: "youtube.com", url: "https://youtube.com/watch?v=fg" },
+        { domain: "reddit.com", url: "https://reddit.com/r/rust" },
+      ],
+    });
+    expect("foreground_target" in bgReports[0]!).toBe(false);
+  });
+
+  it("does not double-count the actively tracked foreground tab and forwards foreground_target", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://youtube.com/watch?v=fg",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 1, windowId: 1, active: true, url: "https://youtube.com/watch?v=fg" },
+      { id: 2, windowId: 1, active: false, url: "https://reddit.com/" },
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 12_000);
+    await harness.bg.runHeartbeat(false);
+
+    const fgReports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(fgReports).toHaveLength(1);
+    expect(fgReports[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=fg",
+      duration_secs: 12,
+    });
+    expect(fgReports[0]?.background).toBeUndefined();
+
+    const bgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(bgReports).toHaveLength(1);
+    expect(bgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 12,
+      targets: [{ domain: "reddit.com", url: "https://reddit.com/" }],
+      foreground_target: { domain: "youtube.com", url: "https://youtube.com/watch?v=fg" },
+    });
+  });
+
+  it("only counts audible background tabs while idle when background_allowance_tracking is enabled", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://docs.rs/",
+        active: true,
+        windowId: 1,
+        audible: false,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsGet.mockResolvedValue({
+      id: 1,
+      windowId: 1,
+      active: true,
+      url: "https://docs.rs/",
+      audible: false,
+    });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 2, windowId: 1, active: false, url: "https://youtube.com/watch?v=music", audible: true },
+      { id: 3, windowId: 1, active: false, url: "https://reddit.com/", audible: false },
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 20_000);
+    await harness.bg.flushBackgroundUsage(Date.now(), false);
+
+    const bgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(bgReports).toHaveLength(1);
+    expect(bgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 20,
+      targets: [{ domain: "youtube.com", url: "https://youtube.com/watch?v=music" }],
+    });
+  });
+
+  it("pauses background tab tracking completely while locked", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://docs.rs/",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 2, windowId: 1, active: false, url: "https://youtube.com/watch?v=1", audible: true },
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.emitIdleStateChanged("locked");
+    await flushMicrotasks();
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 30_000);
+    await harness.bg.flushBackgroundUsage(Date.now(), false);
+
+    expect(harness.sentRequests.filter((r) => r.type === "report_background_usage")).toHaveLength(0);
+    expect(harness.tabsQuery).not.toHaveBeenCalled();
+  });
+
+  it("does not report unfocused/inactive tabs when background_allowance_tracking is false", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://youtube.com/",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: false,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: false });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 1, windowId: 1, active: true, url: "https://youtube.com/" },
+      { id: 2, windowId: 1, active: false, url: "https://reddit.com/" },
+    ]);
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 20_000);
+    await harness.bg.runHeartbeat(false);
+
+    expect(harness.sentRequests.filter((r) => r.type === "report_background_usage")).toHaveLength(0);
+    expect(harness.tabsQuery).not.toHaveBeenCalled();
+  });
+
+  it("flushes pending background usage before clearing backgroundSinceMs on transition to locked", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://docs.rs/",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 1, windowId: 1, active: true, url: "https://docs.rs/" },
+      { id: 2, windowId: 1, active: false, url: "https://reddit.com/r/rust", audible: false },
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 18_000);
+    await harness.bg.handleIdleStateChanged("locked", baseMs + 18_000);
+
+    const fgReports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(fgReports).toHaveLength(1);
+    expect(fgReports[0]).toMatchObject({
+      domain: "docs.rs",
+      url: "https://docs.rs/",
+      duration_secs: 18,
+    });
+
+    const bgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(bgReports).toHaveLength(1);
+    expect(bgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 18,
+      targets: [{ domain: "reddit.com", url: "https://reddit.com/r/rust" }],
+      foreground_target: { domain: "docs.rs", url: "https://docs.rs/" },
+    });
+
+    expect(harness.storage.get("usageTracking")).toMatchObject({
+      idleState: "locked",
+      backgroundSinceMs: null,
+    });
+  });
+
+  it("flushes pre-idle background usage for non-audible background tabs on transition to idle", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 1,
+        url: "https://docs.rs/",
+        active: true,
+        windowId: 1,
+        audible: false,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setHeartbeatAck({ background_allowance_tracking: true });
+    harness.tabsGet.mockResolvedValue({
+      id: 1,
+      windowId: 1,
+      active: true,
+      url: "https://docs.rs/",
+      audible: false,
+    });
+    harness.tabsQuery.mockResolvedValue([
+      { id: 1, windowId: 1, active: true, url: "https://docs.rs/", audible: false },
+      { id: 2, windowId: 1, active: false, url: "https://reddit.com/", audible: false },
+      { id: 3, windowId: 1, active: false, url: "https://youtube.com/watch?v=music", audible: true },
+    ]);
+
+    const baseMs = Date.now();
+    await harness.bg.runHeartbeat(false);
+    harness.resetRecordedCalls();
+
+    vi.setSystemTime(baseMs + 22_000);
+    await harness.bg.handleIdleStateChanged("idle", baseMs + 22_000);
+
+    const bgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(bgReports).toHaveLength(1);
+    expect(bgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 22,
+      targets: [
+        { domain: "reddit.com", url: "https://reddit.com/" },
+        { domain: "youtube.com", url: "https://youtube.com/watch?v=music" },
+      ],
+      foreground_target: { domain: "docs.rs", url: "https://docs.rs/" },
+    });
+
+    // After switching to idle, subsequent background flush only includes audible tabs.
+    harness.resetRecordedCalls();
+    vi.setSystemTime(baseMs + 37_000);
+    await harness.bg.flushBackgroundUsage(baseMs + 37_000, false);
+
+    const idleBgReports = harness.sentRequests.filter((r) => r.type === "report_background_usage");
+    expect(idleBgReports).toHaveLength(1);
+    expect(idleBgReports[0]).toMatchObject({
+      type: "report_background_usage",
+      duration_secs: 15,
+      targets: [{ domain: "youtube.com", url: "https://youtube.com/watch?v=music" }],
+    });
+  });
+
+  it("flushes pending usage when closing an active audible tab during idle", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+        audible: true,
+      },
+      initialWindowFocused: true,
+    });
+    harness.tabsGet.mockResolvedValue({
+      id: 5,
+      windowId: 1,
+      active: true,
+      url: "https://youtube.com/watch?v=1",
+      audible: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 10_000);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+
+    vi.setSystemTime(baseMs + 35_000);
+    harness.emitTabRemoved(5);
+    await flushMicrotasks();
+
+    const reports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 35,
+    });
+    expect(harness.storage.get("usageTracking")).toMatchObject({
+      activeTabId: null,
+      activeTabAudible: false,
+      activeDomain: null,
+      activeSinceMs: null,
     });
   });
 });

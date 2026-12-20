@@ -99,6 +99,7 @@ pub struct EditorState {
     pub custom_slot_input: String,
     pub custom_slot_error: Option<String>,
     pub allowance_mins: String,
+    pub allowance_count_background: bool,
     pub break_work_mins: String,
     pub break_break_mins: String,
     pub validation_error: Option<String>,
@@ -132,6 +133,7 @@ impl EditorState {
             custom_slot_input: String::new(),
             custom_slot_error: None,
             allowance_mins: String::new(),
+            allowance_count_background: false,
             break_work_mins: String::new(),
             break_break_mins: String::new(),
             validation_error: None,
@@ -162,6 +164,7 @@ impl EditorState {
                 .settings
                 .allowance
                 .map_or_else(String::new, |a| format_editor_duration(a.daily_limit_secs)),
+            allowance_count_background: block.settings.allowance.is_some_and(|a| a.count_background),
             break_work_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.work_secs)),
             break_break_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.break_secs)),
             validation_error: None,
@@ -261,7 +264,7 @@ impl EditorState {
     /// Validates and builds normalized [`BlockSettings`] from the current form fields.
     pub fn build_settings(&self) -> Result<BlockSettings, String> {
         let schedule = if self.schedule_is_always { Schedule::Always } else { self.schedule_grid.to_schedule() };
-        let allowance = parse_optional_allowance(&self.allowance_mins)?;
+        let allowance = parse_optional_allowance(&self.allowance_mins, self.allowance_count_background)?;
         let breaks = parse_optional_breaks(&self.break_work_mins, &self.break_break_mins)?;
         let mut settings = BlockSettings {
             name: self.name.clone(),
@@ -330,9 +333,9 @@ fn parse_optional_duration_secs(label: &str, raw: &str) -> Result<Option<u32>, S
     Ok(Some(secs))
 }
 
-fn parse_optional_allowance(raw: &str) -> Result<Option<DailyAllowance>, String> {
+fn parse_optional_allowance(raw: &str, count_background: bool) -> Result<Option<DailyAllowance>, String> {
     Ok(parse_optional_duration_secs("Daily allowance", raw)?
-        .map(|daily_limit_secs| DailyAllowance { daily_limit_secs }))
+        .map(|daily_limit_secs| DailyAllowance { daily_limit_secs, count_background }))
 }
 
 fn parse_optional_breaks(work_raw: &str, break_raw: &str) -> Result<Option<BreakConfig>, String> {
@@ -781,6 +784,7 @@ pub enum Message {
     EditorAddCustomSlot,
     EditorRemoveExtraSlot(usize),
     EditorAllowanceMinsChanged(String),
+    EditorAllowanceCountBackgroundToggled(bool),
     EditorBreakWorkMinsChanged(String),
     EditorBreakBreakMinsChanged(String),
     EditorSavePressed,
@@ -1140,6 +1144,7 @@ impl BastionApp {
             | Message::EditorAddCustomSlot
             | Message::EditorRemoveExtraSlot(_)
             | Message::EditorAllowanceMinsChanged(_)
+            | Message::EditorAllowanceCountBackgroundToggled(_)
             | Message::EditorBreakWorkMinsChanged(_)
             | Message::EditorBreakBreakMinsChanged(_)
             | Message::EditorSavePressed
@@ -1582,6 +1587,10 @@ impl BastionApp {
             }
             Message::EditorAllowanceMinsChanged(value) => {
                 self.editor.allowance_mins = value;
+                self.editor.validation_error = None;
+            }
+            Message::EditorAllowanceCountBackgroundToggled(value) => {
+                self.editor.allowance_count_background = value;
                 self.editor.validation_error = None;
             }
             Message::EditorBreakWorkMinsChanged(value) => {
@@ -2484,6 +2493,7 @@ mod tests {
             frozen: FrozenStatus::default(),
             session_locker: SessionLockerStatus::default(),
             window_tracker: WindowTrackerStatus::default(),
+            app_allowance_tracking_mode: bastion_ipc::AppAllowanceTrackingMode::ForegroundOnly,
             active_allowance_count: 0,
             active_break_count: 0,
         }
@@ -2573,7 +2583,7 @@ mod tests {
                 enabled: true,
                 schedule: Schedule::Weekly(vec![hour_slot, extra_slot]),
                 schedule_lock: true,
-                allowance: Some(DailyAllowance { daily_limit_secs: 45 * 60 }),
+                allowance: Some(DailyAllowance { daily_limit_secs: 45 * 60, count_background: false }),
                 breaks: Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }),
             },
             lock: LockInfo::Password,
@@ -3166,7 +3176,7 @@ mod tests {
         editor.break_work_mins = "25".to_owned();
         editor.break_break_mins = " 5 ".to_owned();
         let populated = editor.build_settings().expect("valid allowance & breaks");
-        assert_eq!(populated.allowance, Some(DailyAllowance { daily_limit_secs: 45 * 60 }));
+        assert_eq!(populated.allowance, Some(DailyAllowance { daily_limit_secs: 45 * 60, count_background: false }));
         assert_eq!(populated.breaks, Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }));
 
         // Boundary 1 and 1440 minutes accepted.
@@ -3215,16 +3225,17 @@ mod tests {
     fn editor_preserves_sub_minute_durations_on_round_trip() {
         let mut block = sample_block(Uuid::from_u128(55), "SubMinute", LockInfo::None, false, false);
         block.settings.mode = Mode::Blocklist;
-        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
         block.settings.breaks = Some(BreakConfig { work_secs: 90, break_secs: 15 });
 
         let editor = EditorState::from_block(&block);
         assert_eq!(editor.allowance_mins, "30s");
+        assert!(!editor.allowance_count_background);
         assert_eq!(editor.break_work_mins, "90s");
         assert_eq!(editor.break_break_mins, "15s");
 
         let rebuilt = editor.build_settings().expect("sub-minute settings should round-trip");
-        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 30 }));
+        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 30, count_background: false }));
         assert_eq!(rebuilt.breaks, Some(BreakConfig { work_secs: 90, break_secs: 15 }));
 
         // Unit suffixes (s/m/h) and whole-minute formatting work as expected.
@@ -3234,7 +3245,7 @@ mod tests {
         unit_editor.break_work_mins = "2M".to_owned();
         unit_editor.break_break_mins = "30S".to_owned();
         let unit_settings = unit_editor.build_settings().expect("unit suffixes should parse");
-        assert_eq!(unit_settings.allowance, Some(DailyAllowance { daily_limit_secs: 3600 }));
+        assert_eq!(unit_settings.allowance, Some(DailyAllowance { daily_limit_secs: 3600, count_background: false }));
         assert_eq!(unit_settings.breaks, Some(BreakConfig { work_secs: 120, break_secs: 30 }));
 
         let mut unit_block = sample_block(Uuid::from_u128(56), "Units", LockInfo::None, false, false);
@@ -3248,6 +3259,27 @@ mod tests {
             unit_editor.allowance_mins = bad.to_owned();
             assert!(unit_editor.build_settings().is_err(), "allowance `{bad}` should fail");
         }
+    }
+
+    #[test]
+    fn editor_allowance_count_background_round_trips_and_toggles() {
+        let mut block = sample_block(Uuid::from_u128(57), "BgAllowance", LockInfo::None, false, false);
+        block.settings.mode = Mode::Blocklist;
+        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+
+        let editor = EditorState::from_block(&block);
+        assert!(editor.allowance_count_background);
+        let rebuilt = editor.build_settings().expect("background allowance should round-trip");
+        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: true }));
+
+        let mut app = test_app();
+        app.editor = editor;
+        app.editor.validation_error = Some("stale".to_owned());
+        let _ = app.update(Message::EditorAllowanceCountBackgroundToggled(false));
+        assert!(!app.editor.allowance_count_background);
+        assert_eq!(app.editor.validation_error, None);
+        let toggled_off = app.editor.build_settings().expect("toggled-off allowance should build");
+        assert_eq!(toggled_off.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
     }
 
     #[test]
