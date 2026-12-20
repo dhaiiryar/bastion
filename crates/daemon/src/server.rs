@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result};
-use bastion_ipc::{IpcError, Request, read_frame, server_handshake, write_frame};
+use bastion_ipc::{IpcError, Request, Response, read_frame, server_handshake, write_frame};
 use bastion_platform::{
     ActiveWindowTracker, AppBlocker, AppEnforcerStatus, BrowserPolicyEnforcer, BrowserPolicyStatus, PlatformError,
     SessionLocker, SessionLockerStatus, TamperGuard, TamperGuardStatus, WebBlocker, WebEnforcerStatus,
@@ -339,26 +339,49 @@ async fn handle_stream<S>(
                 )
             };
 
-        let state_ref = Arc::clone(&state);
-        let (response, mutated) = match tokio::task::spawn_blocking(move || {
-            let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
-            guard.handle(
-                request,
-                peer_uid,
-                web_status,
-                browser_status,
-                app_status,
-                tamper_status,
-                session_locker_status,
-                window_tracker_status,
-            )
-        })
-        .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                warn!(error = %err, "request task panicked");
-                break;
+        let mut skip_locked_report = false;
+        if matches!(request, Request::ReportWindowUsage { .. }) {
+            let locker = Arc::clone(&enforcers.session_locker);
+            match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
+                Ok(Ok(true)) => {
+                    state.lock().expect("daemon state mutex poisoned").note_external_window_report();
+                    debug!("ignoring reported window usage while session is locked");
+                    skip_locked_report = true;
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    debug!(error = %err, "session lock check failed; processing reported window usage");
+                }
+                Err(err) => {
+                    debug!(error = %err, "session lock check task failed; processing reported window usage");
+                }
+            }
+        }
+
+        let (response, mutated) = if skip_locked_report {
+            (Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() }, false)
+        } else {
+            let state_ref = Arc::clone(&state);
+            match tokio::task::spawn_blocking(move || {
+                let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
+                guard.handle(
+                    request,
+                    peer_uid,
+                    web_status,
+                    browser_status,
+                    app_status,
+                    tamper_status,
+                    session_locker_status,
+                    window_tracker_status,
+                )
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    warn!(error = %err, "request task panicked");
+                    break;
+                }
             }
         };
 
@@ -540,6 +563,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockSessionLocker {
         applied: Mutex<Vec<Option<FrozenSession>>>,
+        locked: AtomicBool,
     }
 
     impl SessionLocker for MockSessionLocker {
@@ -554,6 +578,10 @@ mod tests {
 
         fn status(&self) -> SessionLockerStatus {
             SessionLockerStatus { kind: SessionLockerKind::Logind, ..SessionLockerStatus::default() }
+        }
+
+        fn is_session_locked(&self) -> Result<bool, PlatformError> {
+            Ok(self.locked.load(Ordering::Relaxed))
         }
     }
 
@@ -603,5 +631,90 @@ mod tests {
 
         assert_eq!(session_locker.applied.lock().unwrap().as_slice(), &[Some(frozen)]);
         assert_eq!(tamper.update_calls.lock().unwrap().as_slice(), &[(vec![managed_path], true, true)]);
+    }
+
+    #[tokio::test]
+    async fn handle_stream_ignores_report_window_usage_when_session_locked() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        let mut daemon_state = DaemonState::load(store, "boot-ipc-locked".to_owned()).unwrap();
+
+        let mut settings = BlockSettings::new("firefox-ipc-limit");
+        settings.app_rules = vec!["firefox".parse().unwrap()];
+        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs: 60 });
+        let (create_resp, _) = daemon_state.handle(
+            Request::CreateBlock { settings, lock: None },
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+            TamperGuardStatus::default(),
+            SessionLockerStatus::default(),
+            WindowTrackerStatus::default(),
+        );
+        let Response::Block(block) = create_resp else {
+            panic!("expected block");
+        };
+        assert!(daemon_state.should_run_proc_allowance_fallback(std::time::Duration::from_secs(10)));
+
+        let state = Arc::new(Mutex::new(daemon_state));
+        let session_locker =
+            Arc::new(MockSessionLocker { applied: Mutex::new(Vec::new()), locked: AtomicBool::new(true) });
+        let enforcers = Enforcers {
+            web: Arc::new(MockWebBlocker { managed: Vec::new(), repaired_next: AtomicBool::new(false) }),
+            browser_policy: Arc::new(NoopBrowserPolicyEnforcer::new()),
+            app: Arc::new(NoopAppBlocker::new()),
+            tamper: Arc::new(MockTamperGuard::default()),
+            session_locker: Arc::clone(&session_locker) as Arc<dyn SessionLocker>,
+            window_tracker: Arc::new(NoopWindowTracker::new()),
+        };
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        let (client, server) = tokio::io::duplex(8192);
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            handle_stream(server, 1000, server_state, enforcers, apply_lock, schedule_notify).await;
+        });
+
+        let (read_half, mut write_half) = tokio::io::split(client);
+        let mut reader = BufReader::new(read_half);
+        let hello = bastion_ipc::ClientHello { version: bastion_ipc::PROTOCOL_VERSION };
+        write_frame(&mut write_half, &hello).await.unwrap();
+        let ack: bastion_ipc::ServerHello = read_frame(&mut reader).await.unwrap().expect("expected ServerHello");
+        assert!(ack.compatible);
+
+        let window = bastion_platform::ActiveWindow {
+            app_id: "firefox".to_owned(),
+            process_name: Some("firefox".to_owned()),
+            exe_path: None,
+            title: None,
+        };
+        write_frame(&mut write_half, &Request::ReportWindowUsage { window, duration_secs: 15 }).await.unwrap();
+        let resp: Response = read_frame(&mut reader).await.unwrap().expect("expected response");
+        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() });
+
+        drop(write_half);
+        drop(reader);
+        server_task.await.unwrap();
+
+        let mut guard = state.lock().unwrap();
+        assert!(!guard.should_run_proc_allowance_fallback(std::time::Duration::from_secs(10)));
+        let (list_resp, _) = guard.handle(
+            Request::ListBlocks,
+            1000,
+            WebEnforcerStatus::default(),
+            BrowserPolicyStatus::default(),
+            AppEnforcerStatus::default(),
+            TamperGuardStatus::default(),
+            SessionLockerStatus::default(),
+            WindowTrackerStatus::default(),
+        );
+        let Response::Blocks { blocks } = list_resp else {
+            panic!("expected blocks");
+        };
+        let used =
+            blocks.into_iter().find(|b| b.id == block.id).and_then(|b| b.allowance_status).map_or(0, |a| a.used_secs);
+        assert_eq!(used, 0);
     }
 }

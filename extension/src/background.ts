@@ -11,6 +11,8 @@ import { buildBlockedPageUrl, extractHostname, shouldCheckUrl } from "./url.js";
 const HEARTBEAT_ALARM_NAME = "bastion-heartbeat";
 const DEFAULT_NEXT_HEARTBEAT_SECS = 5;
 const MAX_USAGE_CHUNK_SECS = 3600;
+const IDLE_DETECTION_INTERVAL_SECS = 180;
+const MAX_SUSPEND_JUMP_SECS = 120;
 const USAGE_TRACKING_STORAGE_KEY = "usageTracking";
 
 const STORAGE_KEYS = [
@@ -34,6 +36,7 @@ interface UsageTrackingState {
   activeUrl: string | null;
   activeSinceMs: number | null;
   windowFocused: boolean;
+  idleState: chrome.idle.IdleState;
 }
 
 interface UsageChunk {
@@ -47,8 +50,17 @@ let activeDomain: string | null = null;
 let activeUrl: string | null = null;
 let activeSinceMs: number | null = null;
 let windowFocused = true;
+let idleState: chrome.idle.IdleState = "active";
 let trackingInitialized = false;
 let hydratePromise: Promise<void> | null = null;
+
+function isTrackingActive(): boolean {
+  return windowFocused && idleState === "active";
+}
+
+function isValidIdleState(value: unknown): value is chrome.idle.IdleState {
+  return value === "active" || value === "idle" || value === "locked";
+}
 
 const inFlightChecks = new Map<number, string>();
 const checkGeneration = new Map<number, number>();
@@ -160,6 +172,7 @@ async function persistTrackingState(): Promise<void> {
     activeUrl,
     activeSinceMs,
     windowFocused,
+    idleState,
   };
   try {
     await chrome.storage.local.set({ [USAGE_TRACKING_STORAGE_KEY]: state });
@@ -185,6 +198,7 @@ async function ensureTrackingHydrated(): Promise<void> {
               ? raw.activeSinceMs
               : null;
           windowFocused = typeof raw.windowFocused === "boolean" ? raw.windowFocused : true;
+          idleState = isValidIdleState(raw.idleState) ? raw.idleState : "active";
           trackingInitialized = true;
         }
       } catch {
@@ -197,6 +211,14 @@ async function ensureTrackingHydrated(): Promise<void> {
 
 async function resetUsageTrackingFromActiveTab(): Promise<void> {
   const now = Date.now();
+  if (typeof chrome.idle?.queryState === "function") {
+    try {
+      const queried = await chrome.idle.queryState(IDLE_DETECTION_INTERVAL_SECS);
+      idleState = isValidIdleState(queried) ? queried : "active";
+    } catch {
+      idleState = "active";
+    }
+  }
   try {
     const win = await chrome.windows.getLastFocused({ populate: true });
     const focused = Boolean(win.focused);
@@ -209,7 +231,7 @@ async function resetUsageTrackingFromActiveTab(): Promise<void> {
     windowFocused = focused;
     activeDomain = domain;
     activeUrl = domain !== null ? url : null;
-    activeSinceMs = focused && domain !== null ? now : null;
+    activeSinceMs = focused && idleState === "active" && domain !== null ? now : null;
   } catch {
     windowFocused = true;
     activeDomain = null;
@@ -228,7 +250,7 @@ async function initUsageTracking(): Promise<void> {
 }
 
 function takePendingUsageChunk(now: number): UsageChunk | null {
-  if (!windowFocused || activeDomain === null || activeSinceMs === null) {
+  if (!isTrackingActive() || activeDomain === null || activeSinceMs === null) {
     return null;
   }
   if (now < activeSinceMs) {
@@ -237,6 +259,10 @@ function takePendingUsageChunk(now: number): UsageChunk | null {
   }
   const rawElapsedSecs = Math.floor((now - activeSinceMs) / 1000);
   if (rawElapsedSecs <= 0) {
+    return null;
+  }
+  if (rawElapsedSecs > MAX_SUSPEND_JUMP_SECS) {
+    activeSinceMs = now;
     return null;
   }
   const previousSinceMs = activeSinceMs;
@@ -285,7 +311,7 @@ async function sendUsageReport(
 
 async function restoreUsageChunkIfCurrent(chunk: UsageChunk): Promise<void> {
   if (
-    windowFocused &&
+    isTrackingActive() &&
     activeDomain === chunk.domain &&
     activeUrl === chunk.url &&
     activeSinceMs !== null
@@ -301,8 +327,12 @@ async function restoreUsageChunkIfCurrent(chunk: UsageChunk): Promise<void> {
 
 async function flushUsage(now = Date.now(), recheckOnTrigger = true): Promise<string[]> {
   await ensureTrackingHydrated();
+  const beforeSinceMs = activeSinceMs;
   const chunk = takePendingUsageChunk(now);
   if (!chunk) {
+    if (activeSinceMs !== beforeSinceMs) {
+      await persistTrackingState();
+    }
     return [];
   }
   await persistTrackingState();
@@ -326,6 +356,7 @@ async function transitionTracking(
   if (
     focused &&
     windowFocused &&
+    idleState === "active" &&
     nextDomain === activeDomain &&
     normalizedUrl === activeUrl
   ) {
@@ -340,7 +371,7 @@ async function transitionTracking(
   windowFocused = focused;
   activeDomain = nextDomain;
   activeUrl = normalizedUrl;
-  activeSinceMs = focused && nextDomain !== null ? now : null;
+  activeSinceMs = focused && idleState === "active" && nextDomain !== null ? now : null;
   await persistTrackingState();
 
   if (chunk) {
@@ -348,6 +379,30 @@ async function transitionTracking(
     if (!result.ok) {
       await restoreUsageChunkIfCurrent(chunk);
     }
+  }
+}
+
+async function handleIdleStateChanged(
+  nextState: chrome.idle.IdleState,
+  now = Date.now(),
+): Promise<void> {
+  await ensureTrackingHydrated();
+  trackingInitialized = true;
+  if (nextState === idleState) {
+    return;
+  }
+  if (nextState !== "active") {
+    const chunk = takePendingUsageChunk(now);
+    idleState = nextState;
+    activeSinceMs = null;
+    await persistTrackingState();
+    if (chunk) {
+      await sendUsageReport(chunk);
+    }
+  } else {
+    idleState = "active";
+    activeSinceMs = windowFocused && activeDomain !== null ? now : null;
+    await persistTrackingState();
   }
 }
 
@@ -600,6 +655,17 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
   void handleWindowFocusChanged(windowId);
 });
 
+if (typeof chrome.idle !== "undefined") {
+  if (typeof chrome.idle.setDetectionInterval === "function") {
+    chrome.idle.setDetectionInterval(IDLE_DETECTION_INTERVAL_SECS);
+  }
+  if (chrome.idle.onStateChanged) {
+    chrome.idle.onStateChanged.addListener((state) => {
+      void handleIdleStateChanged(state);
+    });
+  }
+}
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (isGoBackMessage(message)) {
     const tabId = sender.tab?.id;
@@ -668,7 +734,10 @@ export {
   checkAndEnforceTab,
   flushUsage,
   handleActiveTabUrlUpdated,
+  handleIdleStateChanged,
   handleTabActivated,
+  IDLE_DETECTION_INTERVAL_SECS,
+  MAX_SUSPEND_JUMP_SECS,
   recheckActiveTabs,
   runHeartbeat,
 };
