@@ -1030,9 +1030,7 @@ mod tests {
     }
 
     impl bastion_platform::ActiveWindowTracker for MockWindowTracker {
-        fn active_window(
-            &self,
-        ) -> Result<Option<bastion_platform::ActiveWindow>, bastion_platform::PlatformError> {
+        fn active_window(&self) -> Result<Option<bastion_platform::ActiveWindow>, bastion_platform::PlatformError> {
             self.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.window.clone())
         }
@@ -1092,11 +1090,7 @@ mod tests {
         let bastion_ipc::Response::Blocks { blocks } = resp else {
             panic!("expected blocks response");
         };
-        blocks
-            .into_iter()
-            .find(|b| b.id == block_id)
-            .and_then(|b| b.allowance_status)
-            .map_or(0, |a| a.used_secs)
+        blocks.into_iter().find(|b| b.id == block_id).and_then(|b| b.allowance_status).map_or(0, |a| a.used_secs)
     }
 
     fn make_enforcers(
@@ -1184,8 +1178,7 @@ mod tests {
     #[tokio::test]
     async fn window_tracking_tick_skips_proc_fallback_when_session_locked() {
         let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
-        let child_comm =
-            std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
         let (_dir, state, block_id) = make_test_state_with_allowance_block(child_comm.trim(), 60);
         let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1209,8 +1202,7 @@ mod tests {
     #[tokio::test]
     async fn window_tracking_tick_runs_proc_fallback_when_session_unlocked() {
         let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
-        let child_comm =
-            std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
         let (_dir, state, block_id) = make_test_state_with_allowance_block(child_comm.trim(), 60);
         let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

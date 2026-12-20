@@ -658,10 +658,8 @@ mod tests {
         assert!(daemon_state.should_run_proc_allowance_fallback(std::time::Duration::from_secs(10)));
 
         let state = Arc::new(Mutex::new(daemon_state));
-        let session_locker = Arc::new(MockSessionLocker {
-            applied: Mutex::new(Vec::new()),
-            locked: AtomicBool::new(true),
-        });
+        let session_locker =
+            Arc::new(MockSessionLocker { applied: Mutex::new(Vec::new()), locked: AtomicBool::new(true) });
         let enforcers = Enforcers {
             web: Arc::new(MockWebBlocker { managed: Vec::new(), repaired_next: AtomicBool::new(false) }),
             browser_policy: Arc::new(NoopBrowserPolicyEnforcer::new()),
@@ -715,11 +713,8 @@ mod tests {
         let Response::Blocks { blocks } = list_resp else {
             panic!("expected blocks");
         };
-        let used = blocks
-            .into_iter()
-            .find(|b| b.id == block.id)
-            .and_then(|b| b.allowance_status)
-            .map_or(0, |a| a.used_secs);
+        let used =
+            blocks.into_iter().find(|b| b.id == block.id).and_then(|b| b.allowance_status).map_or(0, |a| a.used_secs);
         assert_eq!(used, 0);
     }
 }

@@ -5,24 +5,26 @@ mod dashboard;
 mod editor;
 mod frozen;
 mod modals;
+mod settings;
 mod stats;
 mod tester;
 
 use bastion_core::FrozenMode;
 use bastion_ipc::{BlockInfo, LockInfo, SessionLockerKind};
 use iced::widget::{button, column, container, opaque, row, rule, scrollable, space, stack, text};
-use iced::{Alignment, Color, Element, Font, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::app::{Banner, BannerKind, BastionApp, Message, Page};
-use crate::theme;
+use crate::theme::{self, Palette};
 
 /// Renders the full application shell, active page, status banner, and optional modal overlay.
 pub fn view(app: &BastionApp) -> Element<'_, Message> {
-    let sidebar = view_sidebar(app);
+    let p = app.palette();
+    let sidebar = view_sidebar(app, p);
 
-    let mut body = column![].spacing(16).width(Length::Fill);
+    let mut body = column![].spacing(20).width(Length::Fill);
     if let Some(banner) = &app.banner {
-        body = body.push(view_banner(banner));
+        body = body.push(view_banner(banner, p));
     }
 
     let page_content = match app.page {
@@ -32,22 +34,23 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         Page::Stats => stats::view(app),
         Page::RuleTester => tester::view(app),
         Page::Frozen => frozen::view(app),
+        Page::Settings => settings::view(app),
     };
     body = body.push(page_content);
 
-    let main_pane = container(scrollable(container(body).padding(24).width(Length::Fill)).height(Length::Fill))
+    let main_pane = container(scrollable(container(body).padding([28, 32]).width(Length::Fill)).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill);
 
     let shell: Element<'_, Message> = row![sidebar, main_pane].width(Length::Fill).height(Length::Fill).into();
 
     if let Some(dialog) = &app.lock_dialog {
-        let overlay = modals::view_lock_dialog(dialog);
+        let overlay = modals::view_lock_dialog(dialog, p);
         return stack![shell, wrap_modal_backdrop(overlay)].width(Length::Fill).height(Length::Fill).into();
     }
 
     if let Some(dialog) = &app.proof_dialog {
-        let overlay = modals::view_proof_dialog(dialog);
+        let overlay = modals::view_proof_dialog(dialog, p);
         return stack![shell, wrap_modal_backdrop(overlay)].width(Length::Fill).height(Length::Fill).into();
     }
 
@@ -66,84 +69,143 @@ fn wrap_modal_backdrop(dialog_card: Element<'_, Message>) -> Element<'_, Message
     )
 }
 
-fn view_sidebar(app: &BastionApp) -> Element<'_, Message> {
-    let (status_label, status_color) =
-        if app.snapshot.is_some() { ("Connected", theme::GREEN_ACTIVE) } else { ("Disconnected", theme::RED_LOCKED) };
+fn view_sidebar(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let (status_label, status_color) = match &app.snapshot {
+        Some(snap) if snap.status.active_block_count > 0 => {
+            (format!("Guarding · {} active", snap.status.active_block_count), p.ok)
+        }
+        Some(_) => ("Connected".to_owned(), p.ok),
+        None => ("Disconnected".to_owned(), p.danger),
+    };
 
-    let brand = column![
-        text("BASTION").size(20).color(theme::TEXT_PRIMARY),
-        text("Focus & Enforcement").size(12).color(theme::TEXT_MUTED),
+    let brand = row![
+        theme::bastion_emblem(34.0, p, app.sidebar_eye_color()),
+        column![
+            text("BASTION").size(16).font(theme::FONT_BOLD).color(p.text_primary),
+            row![theme::status_dot(6.0, status_color), text(status_label).size(11).color(p.text_muted)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(2),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .padding([2, 4]);
+
+    let new_block_btn = button(
+        container(text("+ New Block").size(13).font(theme::FONT_SEMIBOLD)).width(Length::Fill).center_x(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([9, 12])
+    .style(theme::primary_button_style(p))
+    .on_press(Message::NewBlockPressed);
+
+    let block_count = app.snapshot.as_ref().map(|s| s.blocks.len());
+    let workspace_group = column![
+        nav_group_label("WORKSPACE", p),
+        nav_button("Overview", None, p, app.page == Page::Dashboard, Message::Navigate(Page::Dashboard)),
+        nav_button(
+            "Blocks",
+            block_count,
+            p,
+            matches!(app.page, Page::Blocks | Page::Editor),
+            Message::Navigate(Page::Blocks),
+        ),
+        nav_button("Stats & Breaks", None, p, app.page == Page::Stats, Message::Navigate(Page::Stats)),
     ]
     .spacing(2);
 
-    let status_pill = row![pill_badge(status_label, status_color)].align_y(Alignment::Center);
+    let enforcement_group = column![
+        nav_group_label("ENFORCEMENT", p),
+        nav_button("Frozen Turkey", None, p, app.page == Page::Frozen, Message::Navigate(Page::Frozen)),
+        nav_button("Rule Tester", None, p, app.page == Page::RuleTester, Message::Navigate(Page::RuleTester)),
+    ]
+    .spacing(2);
 
-    let nav_dashboard = nav_button("Dashboard", app.page == Page::Dashboard, Message::Navigate(Page::Dashboard));
-    let nav_blocks =
-        nav_button("Blocks", matches!(app.page, Page::Blocks | Page::Editor), Message::Navigate(Page::Blocks));
-    let nav_stats = nav_button("Stats & Breaks", app.page == Page::Stats, Message::Navigate(Page::Stats));
-    let nav_frozen = nav_button("Frozen Turkey", app.page == Page::Frozen, Message::Navigate(Page::Frozen));
-    let nav_tester = nav_button("Rule Tester", app.page == Page::RuleTester, Message::Navigate(Page::RuleTester));
+    let system_group = column![
+        nav_group_label("SYSTEM", p),
+        nav_button("Settings", None, p, app.page == Page::Settings, Message::Navigate(Page::Settings)),
+    ]
+    .spacing(2);
 
-    let new_block_btn = button(text("+ New Block").size(14))
-        .width(Length::Fill)
-        .padding([10, 14])
-        .style(theme::primary_button_style)
-        .on_press(Message::NewBlockPressed);
+    let sidebar_middle =
+        scrollable(column![workspace_group, enforcement_group, system_group].spacing(14).width(Length::Fill))
+            .height(Length::Fill);
+
+    let daemon_version = app
+        .snapshot
+        .as_ref()
+        .map_or_else(|| "bastiond offline".to_owned(), |s| format!("bastiond v{}", s.status.daemon_version));
+    let footer_state = if app.snapshot.is_some() { ("● Healthy", p.ok) } else { ("● Offline", p.danger) };
+    let daemon_row = row![
+        text(daemon_version).size(11).font(theme::FONT_MONO).color(p.text_muted),
+        space::horizontal(),
+        text(footer_state.0).size(11).color(footer_state.1),
+    ]
+    .align_y(Alignment::Center)
+    .padding([4, 6]);
 
     let refresh_label = if app.refreshing { "Refreshing..." } else { "Refresh" };
-    let refresh_btn = button(text(refresh_label).size(14))
+    let footer_actions = row![
+        button(
+            container(text(refresh_label).size(12).font(theme::FONT_MEDIUM)).width(Length::Fill).center_x(Length::Fill)
+        )
         .width(Length::Fill)
-        .padding([9, 14])
-        .style(theme::secondary_button_style)
-        .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested));
-
-    let quit_btn = button(text("Quit").size(14))
-        .width(Length::Fill)
-        .padding([9, 14])
-        .style(theme::danger_button_style)
-        .on_press(Message::QuitRequested);
-
-    let socket_caption =
-        text(app.socket_path.display().to_string()).size(11).font(Font::MONOSPACE).color(theme::TEXT_MUTED);
-
-    let sidebar_middle = scrollable(
-        column![column![nav_dashboard, nav_blocks, nav_stats, nav_frozen, nav_tester].spacing(6), new_block_btn,]
-            .spacing(12)
-            .width(Length::Fill),
-    )
-    .height(Length::Fill);
+        .padding([6, 10])
+        .style(theme::quiet_button_style(p))
+        .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
+        button(text("Quit").size(12).font(theme::FONT_MEDIUM))
+            .padding([6, 12])
+            .style(theme::quiet_button_style(p))
+            .on_press(Message::QuitRequested),
+    ]
+    .spacing(6);
 
     let content = column![
         brand,
-        status_pill,
-        rule::horizontal(1),
+        new_block_btn,
         sidebar_middle,
-        rule::horizontal(1),
-        socket_caption,
-        refresh_btn,
-        quit_btn,
+        rule::horizontal(1).style(theme::rule_style(p)),
+        daemon_row,
+        footer_actions,
     ]
     .spacing(12)
     .width(Length::Fill)
     .height(Length::Fill);
 
-    container(content).width(220).height(Length::Fill).padding(18).style(theme::sidebar_style).into()
+    container(content).width(232).height(Length::Fill).padding([18, 14]).style(theme::sidebar_style(p)).into()
 }
 
-fn nav_button(label: &str, active: bool, message: Message) -> Element<'_, Message> {
-    button(text(label).size(14))
+fn nav_group_label(label: &str, p: Palette) -> Element<'_, Message> {
+    container(text(label).size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted)).padding([6, 10]).into()
+}
+
+fn nav_button(label: &str, count: Option<usize>, p: Palette, active: bool, message: Message) -> Element<'_, Message> {
+    let mut inner = row![text(label).size(13).font(if active { theme::FONT_SEMIBOLD } else { theme::FONT_MEDIUM })]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if let Some(n) = count {
+        inner = inner.push(space::horizontal()).push(
+            text(n.to_string()).size(11).font(theme::FONT_MONO).color(if active {
+                p.text_secondary
+            } else {
+                p.text_muted
+            }),
+        );
+    }
+
+    button(inner)
         .width(Length::Fill)
-        .padding([10, 14])
-        .style(theme::nav_button_style(active))
+        .padding([8, 10])
+        .style(theme::nav_button_style(p, active))
         .on_press(message)
         .into()
 }
 
-fn view_banner(banner: &Banner) -> Element<'_, Message> {
+fn view_banner(banner: &Banner, p: Palette) -> Element<'_, Message> {
     let color = match banner.kind {
-        BannerKind::Success => theme::GREEN_ACTIVE,
-        BannerKind::Error => theme::RED_LOCKED,
+        BannerKind::Success => p.ok,
+        BannerKind::Error => p.danger,
     };
     let label = match banner.kind {
         BannerKind::Success => "OK",
@@ -153,10 +215,10 @@ fn view_banner(banner: &Banner) -> Element<'_, Message> {
     container(
         row![
             pill_badge(label, color),
-            text(&banner.message).size(13).color(theme::TEXT_PRIMARY).width(Length::Fill),
-            button(text("Dismiss").size(12))
+            text(&banner.message).size(13).color(p.text_primary).width(Length::Fill),
+            button(text("Dismiss").size(12).font(theme::FONT_MEDIUM))
                 .padding([4, 10])
-                .style(theme::secondary_button_style)
+                .style(theme::quiet_button_style(p))
                 .on_press(Message::DismissBanner),
         ]
         .spacing(12)
@@ -164,29 +226,33 @@ fn view_banner(banner: &Banner) -> Element<'_, Message> {
     )
     .width(Length::Fill)
     .padding([10, 14])
-    .style(theme::elevated_card_style)
+    .style(theme::elevated_card_style(p))
     .into()
 }
 
 /// Renders a rounded status pill tinted with `color`.
 pub(super) fn pill_badge<'a>(label: impl Into<String>, color: Color) -> Element<'a, Message> {
-    container(text(label.into()).size(12).color(color)).padding([3, 10]).style(theme::badge_style(color)).into()
+    container(text(label.into()).size(11).font(theme::FONT_SEMIBOLD).color(color))
+        .padding([3, 9])
+        .style(theme::badge_style(color))
+        .into()
 }
 
 /// Renders a page header with title and optional muted subtitle.
-pub(super) fn page_header(title: &str, subtitle: Option<String>) -> Element<'_, Message> {
-    let mut col = column![text(title).size(24).color(theme::TEXT_PRIMARY)].spacing(4).width(Length::Fill);
+pub(super) fn page_header(p: Palette, title: &str, subtitle: Option<String>) -> Element<'_, Message> {
+    let mut col =
+        column![text(title).size(24).font(theme::FONT_BOLD).color(p.text_primary)].spacing(4).width(Length::Fill);
     if let Some(sub) = subtitle {
-        col = col.push(text(sub).size(13).color(theme::TEXT_MUTED));
+        col = col.push(text(sub).size(13).color(p.text_muted));
     }
     col.into()
 }
 
 /// Renders a key-value metadata row.
-pub(super) fn kv_row(label: &str, value: impl Into<String>) -> Element<'_, Message> {
+pub(super) fn kv_row(p: Palette, label: &str, value: impl Into<String>) -> Element<'_, Message> {
     row![
-        text(label).size(13).color(theme::TEXT_MUTED).width(150),
-        text(value.into()).size(13).color(theme::TEXT_PRIMARY).width(Length::Fill),
+        text(label).size(13).color(p.text_muted).width(150),
+        text(value.into()).size(13).color(p.text_primary).width(Length::Fill),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -195,32 +261,38 @@ pub(super) fn kv_row(label: &str, value: impl Into<String>) -> Element<'_, Messa
 
 /// Renders a disconnected-daemon instructions card.
 pub(super) fn view_disconnected_card(app: &BastionApp) -> Element<'_, Message> {
+    let p = app.palette();
     let error_msg = app.connection_error.as_deref().unwrap_or("Unable to reach bastiond.");
     container(
         column![
             row![
-                text("Daemon Disconnected").size(18).color(theme::TEXT_PRIMARY),
+                theme::bastion_emblem(42.0, p, p.idle),
+                column![
+                    text("Daemon Disconnected").size(18).font(theme::FONT_SEMIBOLD).color(p.text_primary),
+                    text(error_msg).size(13).color(p.danger),
+                ]
+                .spacing(3),
                 space::horizontal(),
-                pill_badge("Offline", theme::RED_LOCKED),
+                pill_badge("Offline", p.danger),
             ]
+            .spacing(14)
             .align_y(Alignment::Center),
-            text(error_msg).size(13).color(theme::RED_LOCKED),
-            kv_row("Socket path", app.socket_path.display().to_string()),
-            text("Start `bastiond` (or pass `--socket <PATH>` / set `BASTIOND_SOCKET`) and click Refresh.")
+            kv_row(p, "Socket path", app.socket_path.display().to_string()),
+            text("Start `bastiond` (or pass `--socket <PATH>` / set `BASTIOND_SOCKET`) and click Retry Connection.")
                 .size(13)
-                .color(theme::TEXT_MUTED),
+                .color(p.text_muted),
             row![
-                button(text("Retry Connection").size(14))
+                button(text("Retry Connection").size(13).font(theme::FONT_SEMIBOLD))
                     .padding([8, 16])
-                    .style(theme::primary_button_style)
+                    .style(theme::primary_button_style(p))
                     .on_press(Message::RefreshRequested),
             ],
         ]
-        .spacing(12),
+        .spacing(14),
     )
     .width(Length::Fill)
-    .padding(20)
-    .style(theme::card_style)
+    .padding(24)
+    .style(theme::card_style(p))
     .into()
 }
 
@@ -237,13 +309,13 @@ pub(super) fn format_lock(lock: &LockInfo, engaged: bool) -> String {
 }
 
 /// Returns the state label and theme color for a [`BlockInfo`].
-pub(super) fn block_state_badge(block: &BlockInfo) -> (&'static str, Color) {
+pub(super) fn block_state_badge(p: Palette, block: &BlockInfo) -> (&'static str, Color) {
     if block.active {
-        ("Active", theme::GREEN_ACTIVE)
+        ("Active", p.ok)
     } else if block.settings.enabled {
-        ("Scheduled", theme::AMBER_SCHEDULED)
+        ("Scheduled", p.warn)
     } else {
-        ("Disabled", theme::SLATE_DISABLED)
+        ("Paused", p.idle)
     }
 }
 
@@ -255,11 +327,11 @@ pub(super) fn format_remaining_secs(secs: i64) -> String {
     let mins = (total % 3600) / 60;
     let rem = total % 60;
     if days > 0 {
-        format!("{days}d {hours:02}h {mins:02}m {rem:02}s ({total}s)")
+        format!("{days}d {hours:02}h {mins:02}m {rem:02}s")
     } else if hours > 0 {
-        format!("{hours}h {mins:02}m {rem:02}s ({total}s)")
+        format!("{hours:02}:{mins:02}:{rem:02}")
     } else if mins > 0 {
-        format!("{mins}m {rem:02}s ({total}s)")
+        format!("{mins:02}:{rem:02}")
     } else {
         format!("{rem}s")
     }
