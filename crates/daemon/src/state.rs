@@ -55,6 +55,12 @@ pub struct DaemonState {
     last_foreground_block_credit: HashMap<BlockId, Instant>,
 }
 
+struct UsageRecordOutcome {
+    triggered_blocks: Vec<BlockId>,
+    matched_ids: HashSet<BlockId>,
+    min_remaining_secs: Option<u32>,
+}
+
 impl DaemonState {
     #[cfg_attr(
         not(test),
@@ -151,6 +157,21 @@ impl DaemonState {
 
     fn allowance_used_for(&self, block_id: BlockId, today: &str) -> u32 {
         if self.allowance_date == today { self.allowance_usage.get(&block_id).copied().unwrap_or(0) } else { 0 }
+    }
+
+    fn allowance_remaining_secs_for_url(&self, url: &str, local: jiff::civil::DateTime, today: &str) -> Option<u32> {
+        self.blocks
+            .values()
+            .filter(|block| block.is_active(local))
+            .filter_map(|block| {
+                let allowance = block.settings.allowance?;
+                if !block.settings.blocks_url(url) {
+                    return None;
+                }
+                let used = self.allowance_used_for(block.id, today);
+                (used < allowance.daily_limit_secs).then(|| allowance.daily_limit_secs.saturating_sub(used))
+            })
+            .min()
     }
 
     pub fn runtime_block_state(&self, ctx: &Context<'_>) -> RuntimeBlockState {
@@ -570,12 +591,25 @@ impl DaemonState {
         if trimmed.is_empty() {
             return Err(ApiError::InvalidInput { message: "url must not be empty".to_owned() });
         }
+        let ctx = self.now_context();
         let snapshot = self.policy_snapshot();
         let blocks = snapshot.blocking_blocks_for_url(trimmed);
         let blocked = !blocks.is_empty();
         let matched_blocks = blocks.iter().map(|b| b.id).collect();
         let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
-        Ok(Response::UrlCheck { url: trimmed.to_owned(), blocked, matched_blocks, matched_block_names })
+        let allowance_remaining_secs = if blocked {
+            None
+        } else {
+            let today = format_local_date(ctx.local);
+            self.allowance_remaining_secs_for_url(trimmed, ctx.local, &today)
+        };
+        Ok(Response::UrlCheck {
+            url: trimmed.to_owned(),
+            blocked,
+            matched_blocks,
+            matched_block_names,
+            allowance_remaining_secs,
+        })
     }
 
     #[expect(clippy::too_many_arguments, reason = "mirrors Request::CheckApp identifier fields directly")]
@@ -727,6 +761,7 @@ impl DaemonState {
         }
     }
 
+    #[cfg(test)]
     pub fn record_active_window_usage(
         &mut self,
         window: &ActiveWindow,
@@ -740,6 +775,15 @@ impl DaemonState {
         window: &ActiveWindow,
         duration_secs: u32,
     ) -> Result<(Vec<BlockId>, HashSet<BlockId>), ApiError> {
+        self.record_active_window_usage_with_details(window, duration_secs)
+            .map(|outcome| (outcome.triggered_blocks, outcome.matched_ids))
+    }
+
+    fn record_active_window_usage_with_details(
+        &mut self,
+        window: &ActiveWindow,
+        duration_secs: u32,
+    ) -> Result<UsageRecordOutcome, ApiError> {
         validate_usage_duration(duration_secs)?;
         let raw_target = non_empty_trimmed(window.process_name.as_deref()).unwrap_or(&window.app_id);
         let normalized_target = normalize_app_target(raw_target)?;
@@ -858,11 +902,25 @@ impl DaemonState {
     ) -> Result<(Response, bool), ApiError> {
         self.last_external_window_report = Some(Instant::now());
         if duration_secs == 0 {
-            return Ok((Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() }, false));
+            return Ok((
+                Response::UsageRecorded {
+                    recorded_secs: 0,
+                    triggered_blocks: Vec::new(),
+                    allowance_remaining_secs: None,
+                },
+                false,
+            ));
         }
-        let triggered_blocks = self.record_active_window_usage(window, duration_secs)?;
-        let mutated = !triggered_blocks.is_empty();
-        Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
+        let outcome = self.record_active_window_usage_with_details(window, duration_secs)?;
+        let mutated = !outcome.triggered_blocks.is_empty();
+        Ok((
+            Response::UsageRecorded {
+                recorded_secs: duration_secs,
+                triggered_blocks: outcome.triggered_blocks,
+                allowance_remaining_secs: outcome.min_remaining_secs,
+            },
+            mutated,
+        ))
     }
 
     fn handle_report_usage(
@@ -882,7 +940,7 @@ impl DaemonState {
         let today = self.ensure_current_allowance_date();
         let local = self.clock.effective_local();
 
-        let triggered_blocks = if kind == UsageKind::App {
+        let (triggered_blocks, allowance_remaining_secs) = if kind == UsageKind::App {
             let exe_path = normalized_target.contains('/').then(|| Path::new(normalized_target.as_str()));
             let comm =
                 exe_path.and_then(Path::file_name).and_then(|s| s.to_str()).unwrap_or(normalized_target.as_str());
@@ -921,7 +979,10 @@ impl DaemonState {
             )?
         };
         let mutated = !triggered_blocks.is_empty();
-        Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
+        Ok((
+            Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks, allowance_remaining_secs },
+            mutated,
+        ))
     }
 
     fn handle_report_background_web_usage(
@@ -932,7 +993,14 @@ impl DaemonState {
     ) -> Result<(Response, bool), ApiError> {
         validate_usage_duration(duration_secs)?;
         if targets.is_empty() {
-            return Ok((Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() }, false));
+            return Ok((
+                Response::UsageRecorded {
+                    recorded_secs: 0,
+                    triggered_blocks: Vec::new(),
+                    allowance_remaining_secs: None,
+                },
+                false,
+            ));
         }
 
         let today = self.ensure_current_allowance_date();
@@ -1005,7 +1073,10 @@ impl DaemonState {
             }
         }
         let mutated = !triggered_blocks.is_empty();
-        Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
+        Ok((
+            Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks, allowance_remaining_secs: None },
+            mutated,
+        ))
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal helper shared by site, app, and window usage reporting")]
@@ -1019,7 +1090,7 @@ impl DaemonState {
         background: bool,
         today: &str,
         local: jiff::civil::DateTime,
-    ) -> Result<Vec<BlockId>, ApiError> {
+    ) -> Result<(Vec<BlockId>, Option<u32>), ApiError> {
         self.record_usage_internal_with_matches(
             kind,
             normalized_target,
@@ -1030,7 +1101,7 @@ impl DaemonState {
             today,
             local,
         )
-        .map(|(triggered, _)| triggered)
+        .map(|outcome| (outcome.triggered_blocks, outcome.min_remaining_secs))
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal helper shared by site, app, and window usage reporting")]
@@ -1044,7 +1115,7 @@ impl DaemonState {
         background: bool,
         today: &str,
         local: jiff::civil::DateTime,
-    ) -> Result<(Vec<BlockId>, HashSet<BlockId>), ApiError> {
+    ) -> Result<UsageRecordOutcome, ApiError> {
         let mut matching_blocks: Vec<(BlockId, u32)> = Vec::new();
         for block in self.blocks.values() {
             if !block.is_active(local) {
@@ -1084,6 +1155,7 @@ impl DaemonState {
 
         let matched_ids: HashSet<BlockId> = matching_blocks.iter().map(|&(id, _)| id).collect();
         let mut triggered_blocks = Vec::new();
+        let mut min_remaining: Option<u32> = None;
         for (block_id, daily_limit_secs) in matching_blocks {
             let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
             let new_used = self
@@ -1091,11 +1163,13 @@ impl DaemonState {
                 .add_allowance_usage(block_id, today, duration_secs)
                 .map_err(|e| ApiError::Internal { message: e.to_string() })?;
             self.allowance_usage.insert(block_id, new_used);
+            let remaining = daily_limit_secs.saturating_sub(new_used);
+            min_remaining = Some(min_remaining.map_or(remaining, |m| m.min(remaining)));
             if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
                 triggered_blocks.push(block_id);
             }
         }
-        Ok((triggered_blocks, matched_ids))
+        Ok(UsageRecordOutcome { triggered_blocks, matched_ids, min_remaining_secs: min_remaining })
     }
 
     fn handle_get_daily_report(&self, date: Option<String>) -> Result<Response, ApiError> {
@@ -1431,6 +1505,7 @@ mod tests {
                 blocked: true,
                 matched_blocks: vec![created.id],
                 matched_block_names: vec!["focus".to_owned()],
+                allowance_remaining_secs: None,
             }
         );
 
@@ -1959,6 +2034,7 @@ mod tests {
                     ids.sort();
                     ids
                 },
+                allowance_remaining_secs: Some(0),
             }
         );
 
@@ -2025,7 +2101,10 @@ mod tests {
             },
         );
         assert!(!mutated);
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![], allowance_remaining_secs: None }
+        );
         assert!(
             !state
                 .policy_snapshot()
@@ -2046,7 +2125,14 @@ mod tests {
             },
         );
         assert!(mutated);
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![shorts_block.id] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded {
+                recorded_secs: 30,
+                triggered_blocks: vec![shorts_block.id],
+                allowance_remaining_secs: Some(0),
+            }
+        );
         assert!(
             state
                 .policy_snapshot()
@@ -2102,7 +2188,10 @@ mod tests {
         let idle_window = ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };
         let (resp, mutated) =
             handle_req(&mut state, Request::ReportWindowUsage { window: idle_window, duration_secs: 0 });
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new(), allowance_remaining_secs: None }
+        );
         assert!(!mutated);
         assert!(!state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
 
@@ -2191,7 +2280,10 @@ mod tests {
             },
         );
         assert!(!mutated);
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 20, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 20, triggered_blocks: vec![], allowance_remaining_secs: None }
+        );
         assert_eq!(state.allowance_usage.get(&fg_block.id).copied().unwrap_or(0), 0);
 
         // Background report for unmatched domain must NOT pollute usage_daily.
@@ -2218,7 +2310,10 @@ mod tests {
             },
         );
         assert!(!mutated);
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 25, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 25, triggered_blocks: vec![], allowance_remaining_secs: Some(35) }
+        );
         assert_eq!(state.allowance_usage.get(&bg_block.id).copied(), Some(25));
 
         let (resp, _) = handle_req(&mut state, Request::GetDailyReport { date: None });
@@ -2390,7 +2485,10 @@ mod tests {
             },
         );
         assert!(!mutated);
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 15, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 15, triggered_blocks: vec![], allowance_remaining_secs: None }
+        );
         assert_eq!(state.allowance_usage.get(&social_block.id).copied(), Some(15));
         assert_eq!(state.allowance_usage.get(&fg_block.id).copied().unwrap_or(0), 0);
 
@@ -2403,7 +2501,10 @@ mod tests {
                 duration_secs: 10,
             },
         );
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 10, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 10, triggered_blocks: vec![], allowance_remaining_secs: None }
+        );
         assert_eq!(state.allowance_usage.get(&social_block.id).copied(), Some(15));
 
         let Response::DailyReport(report) = handle_req(&mut state, Request::GetDailyReport { date: None }).0 else {
@@ -2415,5 +2516,148 @@ mod tests {
         );
         assert!(report.sites.iter().all(|s| s.target != "example.com" && s.target != "news.com"));
         assert_eq!(report.total_site_secs, 40);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end allowance remaining check across URL and usage paths")]
+    fn check_url_and_report_usage_return_allowance_remaining_secs() {
+        let (_dir, mut state) = test_state();
+
+        let mut wide = BlockSettings::new("social-wide");
+        wide.web_rules = vec!["youtube.com".parse().unwrap()];
+        wide.allowance = Some(DailyAllowance { daily_limit_secs: 120, count_background: false });
+        let Response::Block(_wide_block) =
+            handle_req(&mut state, Request::CreateBlock { settings: wide, lock: None }).0
+        else {
+            panic!("expected wide block");
+        };
+
+        let mut tight = BlockSettings::new("shorts-tight");
+        tight.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
+        tight.allowance = Some(DailyAllowance { daily_limit_secs: 45, count_background: false });
+        let Response::Block(tight_block) =
+            handle_req(&mut state, Request::CreateBlock { settings: tight, lock: None }).0
+        else {
+            panic!("expected tight block");
+        };
+
+        // Non-limited URL returns None.
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://example.com/".to_owned() });
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://example.com/".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: None,
+            }
+        );
+
+        // URL matching only the wide block returns its remaining budget.
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://youtube.com/watch?v=1".to_owned() });
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://youtube.com/watch?v=1".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: Some(120),
+            }
+        );
+
+        // URL matching both blocks returns the minimum remaining seconds.
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() });
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://youtube.com/shorts/abc".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: Some(45),
+            }
+        );
+
+        // ReportUsage on non-allowance domain returns None.
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "example.com".to_owned(),
+                url: None,
+                duration_secs: 10,
+                background: false,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 10, triggered_blocks: vec![], allowance_remaining_secs: None }
+        );
+
+        // ReportUsage matching both blocks returns updated minimum remaining (45 - 20 = 25).
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/shorts/abc".to_owned()),
+                duration_secs: 20,
+                background: false,
+            },
+        );
+        assert!(!mutated);
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 20, triggered_blocks: vec![], allowance_remaining_secs: Some(25) }
+        );
+
+        // Exhaust tight block (25 - 30 -> clamped to 0) and trigger it.
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/shorts/abc".to_owned()),
+                duration_secs: 30,
+                background: false,
+            },
+        );
+        assert!(mutated);
+        assert_eq!(
+            resp,
+            Response::UsageRecorded {
+                recorded_secs: 30,
+                triggered_blocks: vec![tight_block.id],
+                allowance_remaining_secs: Some(0),
+            }
+        );
+
+        // Once blocked/exhausted, CheckUrl returns None for allowance_remaining_secs.
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://youtube.com/shorts/abc".to_owned() });
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://youtube.com/shorts/abc".to_owned(),
+                blocked: true,
+                matched_blocks: vec![tight_block.id],
+                matched_block_names: vec!["shorts-tight".to_owned()],
+                allowance_remaining_secs: None,
+            }
+        );
+
+        // /watch is still allowed with 120 - 50 = 70s remaining.
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://youtube.com/watch?v=1".to_owned() });
+        assert_eq!(
+            resp,
+            Response::UrlCheck {
+                url: "https://youtube.com/watch?v=1".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: Some(70),
+            }
+        );
     }
 }
