@@ -5,6 +5,7 @@ import type {
   GoBackResponse,
   PopupMessage,
   PopupResponse,
+  WebUsageTarget,
 } from "./types.js";
 import { buildBlockedPageUrl, extractHostname, shouldCheckUrl } from "./url.js";
 
@@ -35,8 +36,12 @@ interface UsageTrackingState {
   activeDomain: string | null;
   activeUrl: string | null;
   activeSinceMs: number | null;
+  activeTabId: number | null;
+  activeTabAudible: boolean;
   windowFocused: boolean;
   idleState: chrome.idle.IdleState;
+  backgroundAllowanceTracking: boolean;
+  backgroundSinceMs: number | null;
 }
 
 interface UsageChunk {
@@ -49,13 +54,23 @@ interface UsageChunk {
 let activeDomain: string | null = null;
 let activeUrl: string | null = null;
 let activeSinceMs: number | null = null;
+let activeTabId: number | null = null;
+let activeTabAudible = false;
 let windowFocused = true;
 let idleState: chrome.idle.IdleState = "active";
+let backgroundAllowanceTracking = false;
+let backgroundSinceMs: number | null = null;
 let trackingInitialized = false;
 let hydratePromise: Promise<void> | null = null;
 
 function isTrackingActive(): boolean {
-  return windowFocused && idleState === "active";
+  if (!windowFocused || idleState === "locked") {
+    return false;
+  }
+  if (idleState === "active") {
+    return true;
+  }
+  return activeTabAudible;
 }
 
 function isValidIdleState(value: unknown): value is chrome.idle.IdleState {
@@ -171,8 +186,12 @@ async function persistTrackingState(): Promise<void> {
     activeDomain,
     activeUrl,
     activeSinceMs,
+    activeTabId,
+    activeTabAudible,
     windowFocused,
     idleState,
+    backgroundAllowanceTracking,
+    backgroundSinceMs,
   };
   try {
     await chrome.storage.local.set({ [USAGE_TRACKING_STORAGE_KEY]: state });
@@ -197,8 +216,22 @@ async function ensureTrackingHydrated(): Promise<void> {
             typeof raw.activeSinceMs === "number" && Number.isFinite(raw.activeSinceMs)
               ? raw.activeSinceMs
               : null;
+          activeTabId =
+            typeof raw.activeTabId === "number" && Number.isFinite(raw.activeTabId)
+              ? raw.activeTabId
+              : null;
+          activeTabAudible =
+            typeof raw.activeTabAudible === "boolean" ? raw.activeTabAudible : false;
           windowFocused = typeof raw.windowFocused === "boolean" ? raw.windowFocused : true;
           idleState = isValidIdleState(raw.idleState) ? raw.idleState : "active";
+          backgroundAllowanceTracking =
+            typeof raw.backgroundAllowanceTracking === "boolean"
+              ? raw.backgroundAllowanceTracking
+              : false;
+          backgroundSinceMs =
+            typeof raw.backgroundSinceMs === "number" && Number.isFinite(raw.backgroundSinceMs)
+              ? raw.backgroundSinceMs
+              : null;
           trackingInitialized = true;
         }
       } catch {
@@ -228,11 +261,15 @@ async function resetUsageTrackingFromActiveTab(): Promise<void> {
         ? activeTab.url
         : null;
     const domain = url !== null ? extractHostname(url) : null;
+    activeTabId = activeTab && typeof activeTab.id === "number" ? activeTab.id : null;
+    activeTabAudible = Boolean(activeTab?.audible);
     windowFocused = focused;
     activeDomain = domain;
     activeUrl = domain !== null ? url : null;
-    activeSinceMs = focused && idleState === "active" && domain !== null ? now : null;
+    activeSinceMs = isTrackingActive() && domain !== null ? now : null;
   } catch {
+    activeTabId = null;
+    activeTabAudible = false;
     windowFocused = true;
     activeDomain = null;
     activeUrl = null;
@@ -325,7 +362,10 @@ async function restoreUsageChunkIfCurrent(chunk: UsageChunk): Promise<void> {
   }
 }
 
-async function flushUsage(now = Date.now(), recheckOnTrigger = true): Promise<string[]> {
+async function flushUsage(
+  now = Date.now(),
+  recheckOnTrigger = true,
+): Promise<{ triggeredBlocks: string[]; chunk: UsageChunk | null }> {
   await ensureTrackingHydrated();
   const beforeSinceMs = activeSinceMs;
   const chunk = takePendingUsageChunk(now);
@@ -333,14 +373,103 @@ async function flushUsage(now = Date.now(), recheckOnTrigger = true): Promise<st
     if (activeSinceMs !== beforeSinceMs) {
       await persistTrackingState();
     }
-    return [];
+    return { triggeredBlocks: [], chunk: null };
   }
   await persistTrackingState();
   const result = await sendUsageReport(chunk, recheckOnTrigger);
   if (!result.ok) {
     await restoreUsageChunkIfCurrent(chunk);
   }
-  return result.triggeredBlocks;
+  return {
+    triggeredBlocks: result.triggeredBlocks,
+    chunk: result.ok ? chunk : null,
+  };
+}
+
+async function flushBackgroundUsage(
+  now = Date.now(),
+  recheckOnTrigger = true,
+  foregroundTarget?: WebUsageTarget,
+): Promise<string[]> {
+  await ensureTrackingHydrated();
+  if (!backgroundAllowanceTracking || idleState === "locked") {
+    if (backgroundSinceMs !== null) {
+      backgroundSinceMs = null;
+      await persistTrackingState();
+    }
+    return [];
+  }
+  if (backgroundSinceMs === null) {
+    backgroundSinceMs = now;
+    await persistTrackingState();
+    return [];
+  }
+  if (now < backgroundSinceMs) {
+    backgroundSinceMs = now;
+    await persistTrackingState();
+    return [];
+  }
+  const rawElapsedSecs = Math.floor((now - backgroundSinceMs) / 1000);
+  if (rawElapsedSecs <= 0) {
+    return [];
+  }
+  if (rawElapsedSecs > MAX_SUSPEND_JUMP_SECS) {
+    backgroundSinceMs = now;
+    await persistTrackingState();
+    return [];
+  }
+  const elapsedSecs = Math.min(rawElapsedSecs, MAX_USAGE_CHUNK_SECS);
+  backgroundSinceMs += elapsedSecs * 1000;
+  await persistTrackingState();
+
+  const foregroundTracked = isTrackingActive();
+  const seenUrls = new Set<string>();
+  const targets: WebUsageTarget[] = [];
+
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (typeof tab.url !== "string" || !shouldCheckUrl(tab.url)) {
+        continue;
+      }
+      if (foregroundTracked && tab.id !== undefined && tab.id === activeTabId) {
+        continue;
+      }
+      if (idleState === "idle" && tab.audible !== true) {
+        continue;
+      }
+      if (seenUrls.has(tab.url)) {
+        continue;
+      }
+      const domain = extractHostname(tab.url);
+      if (!domain) {
+        continue;
+      }
+      seenUrls.add(tab.url);
+      targets.push({ domain, url: tab.url });
+    }
+  } catch {
+    return [];
+  }
+
+  if (targets.length === 0) {
+    return [];
+  }
+
+  try {
+    const ack = await nativeClient.reportBackgroundUsage(
+      targets,
+      elapsedSecs,
+      foregroundTarget,
+    );
+    if (recheckOnTrigger && ack.triggered_blocks.length > 0) {
+      await recheckActiveTabs(true);
+    }
+    return ack.triggered_blocks;
+  } catch {
+    // Swallow transient native host disconnect errors so tracking does not crash the worker.
+    return [];
+  }
 }
 
 async function transitionTracking(
@@ -348,17 +477,23 @@ async function transitionTracking(
   nextUrl: string | null,
   focused: boolean,
   now: number,
+  nextTabId: number | null = activeTabId,
+  nextAudible: boolean = activeTabAudible,
 ): Promise<void> {
   await ensureTrackingHydrated();
   trackingInitialized = true;
 
   const normalizedUrl = nextDomain !== null ? nextUrl : null;
+  const nextActive =
+    focused && (idleState === "active" || (idleState === "idle" && nextAudible));
   if (
     focused &&
     windowFocused &&
-    idleState === "active" &&
+    nextTabId === activeTabId &&
     nextDomain === activeDomain &&
-    normalizedUrl === activeUrl
+    normalizedUrl === activeUrl &&
+    nextAudible === activeTabAudible &&
+    (idleState === "active" || (idleState === "idle" && activeTabAudible))
   ) {
     if (activeSinceMs === null && nextDomain !== null) {
       activeSinceMs = now;
@@ -369,9 +504,11 @@ async function transitionTracking(
 
   const chunk = takePendingUsageChunk(now);
   windowFocused = focused;
+  activeTabId = nextTabId;
+  activeTabAudible = nextAudible;
   activeDomain = nextDomain;
   activeUrl = normalizedUrl;
-  activeSinceMs = focused && idleState === "active" && nextDomain !== null ? now : null;
+  activeSinceMs = nextActive && nextDomain !== null ? now : null;
   await persistTrackingState();
 
   if (chunk) {
@@ -379,6 +516,53 @@ async function transitionTracking(
     if (!result.ok) {
       await restoreUsageChunkIfCurrent(chunk);
     }
+  }
+}
+
+async function handleActiveTabAudibleChanged(
+  tabId: number,
+  windowId: number,
+  audible: boolean,
+  now = Date.now(),
+): Promise<void> {
+  await ensureTrackingHydrated();
+  trackingInitialized = true;
+  try {
+    const win = await chrome.windows.get(windowId);
+    if (!win.focused) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  if (activeTabId !== null && tabId !== activeTabId) {
+    return;
+  }
+
+  if (idleState === "idle") {
+    if (!audible && activeTabAudible) {
+      const chunk = takePendingUsageChunk(now);
+      activeTabAudible = false;
+      activeSinceMs = null;
+      await persistTrackingState();
+      if (chunk) {
+        const result = await sendUsageReport(chunk);
+        if (!result.ok) {
+          await restoreUsageChunkIfCurrent(chunk);
+        }
+      }
+    } else if (audible && !activeTabAudible) {
+      activeTabAudible = true;
+      activeSinceMs = windowFocused && activeDomain !== null ? now : null;
+      await persistTrackingState();
+    }
+    return;
+  }
+
+  if (activeTabAudible !== audible) {
+    activeTabAudible = audible;
+    await persistTrackingState();
   }
 }
 
@@ -391,17 +575,76 @@ async function handleIdleStateChanged(
   if (nextState === idleState) {
     return;
   }
-  if (nextState !== "active") {
+  if (nextState === "idle") {
+    if (activeTabId !== null && typeof chrome.tabs?.get === "function") {
+      try {
+        const tab = await chrome.tabs.get(activeTabId);
+        if (tab && typeof tab.audible === "boolean") {
+          activeTabAudible = tab.audible;
+        }
+      } catch {
+        // Fall back to cached activeTabAudible if tab lookup fails.
+      }
+    }
+    if (windowFocused && activeTabAudible && activeDomain !== null) {
+      if (backgroundAllowanceTracking) {
+        await flushBackgroundUsage(now, false);
+      }
+      idleState = "idle";
+      if (activeSinceMs === null) {
+        activeSinceMs = now;
+      }
+      await persistTrackingState();
+      return;
+    }
     const chunk = takePendingUsageChunk(now);
-    idleState = nextState;
+    let foregroundTarget: WebUsageTarget | undefined;
+    if (chunk) {
+      activeSinceMs = null;
+      await persistTrackingState();
+      const result = await sendUsageReport(chunk);
+      if (result.ok) {
+        foregroundTarget = {
+          domain: chunk.domain,
+          ...(chunk.url ? { url: chunk.url } : {}),
+        };
+      }
+    }
+    if (backgroundAllowanceTracking) {
+      await flushBackgroundUsage(now, false, foregroundTarget);
+    }
+    idleState = "idle";
     activeSinceMs = null;
     await persistTrackingState();
+  } else if (nextState === "locked") {
+    const chunk = takePendingUsageChunk(now);
+    let foregroundTarget: WebUsageTarget | undefined;
     if (chunk) {
-      await sendUsageReport(chunk);
+      activeSinceMs = null;
+      await persistTrackingState();
+      const result = await sendUsageReport(chunk);
+      if (result.ok) {
+        foregroundTarget = {
+          domain: chunk.domain,
+          ...(chunk.url ? { url: chunk.url } : {}),
+        };
+      }
     }
+    if (backgroundAllowanceTracking) {
+      await flushBackgroundUsage(now, false, foregroundTarget);
+    }
+    idleState = "locked";
+    activeSinceMs = null;
+    backgroundSinceMs = null;
+    await persistTrackingState();
   } else {
     idleState = "active";
-    activeSinceMs = windowFocused && activeDomain !== null ? now : null;
+    if (activeSinceMs === null && windowFocused && activeDomain !== null) {
+      activeSinceMs = now;
+    }
+    if (backgroundAllowanceTracking && backgroundSinceMs === null) {
+      backgroundSinceMs = now;
+    }
     await persistTrackingState();
   }
 }
@@ -424,7 +667,7 @@ async function handleTabActivated(tabId: number, windowId: number): Promise<void
       const nextUrl =
         typeof tab.url === "string" && shouldCheckUrl(tab.url) ? tab.url : null;
       const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
-      await transitionTracking(nextDomain, nextUrl, true, now);
+      await transitionTracking(nextDomain, nextUrl, true, now, tabId, Boolean(tab.audible));
     }
 
     if (typeof tab.url === "string") {
@@ -435,7 +678,12 @@ async function handleTabActivated(tabId: number, windowId: number): Promise<void
   }
 }
 
-async function handleActiveTabUrlUpdated(windowId: number, url: string): Promise<void> {
+async function handleActiveTabUrlUpdated(
+  windowId: number,
+  url: string,
+  tabId?: number,
+  audible?: boolean,
+): Promise<void> {
   const now = Date.now();
   try {
     const win = await chrome.windows.get(windowId);
@@ -444,7 +692,7 @@ async function handleActiveTabUrlUpdated(windowId: number, url: string): Promise
     }
     const nextUrl = shouldCheckUrl(url) ? url : null;
     const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
-    await transitionTracking(nextDomain, nextUrl, true, now);
+    await transitionTracking(nextDomain, nextUrl, true, now, tabId, audible);
   } catch {
     // Window may have closed mid-event.
   }
@@ -464,9 +712,10 @@ async function handleWindowFocusChanged(windowId: number): Promise<void> {
         ? activeTab.url
         : null;
     const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
-    await transitionTracking(nextDomain, nextUrl, true, now);
+    const tabId = activeTab && typeof activeTab.id === "number" ? activeTab.id : null;
+    await transitionTracking(nextDomain, nextUrl, true, now, tabId, Boolean(activeTab?.audible));
   } catch {
-    await transitionTracking(null, null, true, now);
+    await transitionTracking(null, null, true, now, null, false);
   }
 }
 
@@ -482,7 +731,29 @@ async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
       profileId,
     });
 
-    const triggeredBlocks = await flushUsage(Date.now(), false);
+    const nextBackgroundTracking = Boolean(ack.background_allowance_tracking);
+    await ensureTrackingHydrated();
+    if (nextBackgroundTracking !== backgroundAllowanceTracking) {
+      backgroundAllowanceTracking = nextBackgroundTracking;
+      if (!backgroundAllowanceTracking) {
+        backgroundSinceMs = null;
+      }
+      await persistTrackingState();
+    }
+
+    const now = Date.now();
+    const { triggeredBlocks: foregroundTriggered, chunk: foregroundChunk } = await flushUsage(
+      now,
+      false,
+    );
+    const foregroundTarget: WebUsageTarget | undefined = foregroundChunk
+      ? {
+          domain: foregroundChunk.domain,
+          ...(foregroundChunk.url ? { url: foregroundChunk.url } : {}),
+        }
+      : undefined;
+    const backgroundTriggered = await flushBackgroundUsage(now, false, foregroundTarget);
+    const triggeredBlocks = [...foregroundTriggered, ...backgroundTriggered];
 
     const patch: Partial<ExtensionState> = {
       connected: true,
@@ -639,8 +910,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (typeof changeInfo.url === "string") {
     void checkAndEnforceTab(tabId, changeInfo.url);
     if (tab.active) {
-      void handleActiveTabUrlUpdated(tab.windowId, changeInfo.url);
+      void handleActiveTabUrlUpdated(tab.windowId, changeInfo.url, tab.id, tab.audible);
     }
+  }
+  if (typeof changeInfo.audible === "boolean" && tab.active) {
+    void handleActiveTabAudibleChanged(tabId, tab.windowId, changeInfo.audible);
   }
 });
 
@@ -649,6 +923,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   checkGeneration.delete(tabId);
   lastSafeUrlByTab.delete(tabId);
   committedUrlByTab.delete(tabId);
+  if (tabId === activeTabId) {
+    void transitionTracking(null, null, windowFocused, Date.now(), null, false);
+  }
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
@@ -732,7 +1009,9 @@ void (async () => {
 
 export {
   checkAndEnforceTab,
+  flushBackgroundUsage,
   flushUsage,
+  handleActiveTabAudibleChanged,
   handleActiveTabUrlUpdated,
   handleIdleStateChanged,
   handleTabActivated,

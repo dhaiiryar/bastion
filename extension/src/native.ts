@@ -4,6 +4,8 @@ import type {
   NativeResponse,
   StatusResponse,
   UrlCheckResponse,
+  UsageAckResponse,
+  WebUsageTarget,
 } from "./types.js";
 
 export const NATIVE_HOST_NAME = "com.bastion.nmh";
@@ -101,15 +103,36 @@ export class NativeHostClient {
     domain: string,
     durationSecs: number,
     url?: string,
+    background?: boolean,
   ): Promise<Extract<NativeResponse, { type: "usage_ack" }>> {
     const response = await this.sendRequest({
       type: "report_usage",
       domain,
       duration_secs: durationSecs,
       ...(url ? { url } : {}),
+      ...(background ? { background: true } : {}),
     });
     if (response.type !== "usage_ack") {
       throw new Error(`Unexpected response type for report_usage: ${response.type}`);
+    }
+    return response;
+  }
+
+  async reportBackgroundUsage(
+    targets: WebUsageTarget[],
+    durationSecs: number,
+    foregroundTarget?: WebUsageTarget,
+  ): Promise<UsageAckResponse> {
+    const response = await this.sendRequest({
+      type: "report_background_usage",
+      targets,
+      ...(foregroundTarget ? { foreground_target: foregroundTarget } : {}),
+      duration_secs: durationSecs,
+    });
+    if (response.type !== "usage_ack") {
+      throw new Error(
+        `Unexpected response type for report_background_usage: ${response.type}`,
+      );
     }
     return response;
   }
@@ -162,7 +185,19 @@ export class NativeHostClient {
         }
       | { type: "check_url"; url: string }
       | { type: "status" }
-      | { type: "report_usage"; domain: string; duration_secs: number; url?: string },
+      | {
+          type: "report_usage";
+          domain: string;
+          duration_secs: number;
+          url?: string;
+          background?: boolean;
+        }
+      | {
+          type: "report_background_usage";
+          targets: WebUsageTarget[];
+          foreground_target?: WebUsageTarget;
+          duration_secs: number;
+        },
   ): Promise<NativeResponse> {
     const id = this.nextId;
     this.nextId += 1;

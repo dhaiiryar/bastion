@@ -265,13 +265,18 @@ fn view_expanded_details(p: Palette, block: &BlockInfo) -> Element<'_, Message> 
 
     let allowance_text = match (&block.settings.allowance, &block.allowance_status) {
         (_, Some(st)) => format!(
-            "{} / {} ({} remaining{})",
+            "{} / {} ({} remaining{}{})",
             format_duration_hms(u64::from(st.used_secs)),
             format_duration_hms(u64::from(st.daily_limit_secs)),
             format_duration_hms(u64::from(st.remaining_secs)),
             if st.exhausted { ", exhausted" } else { "" },
+            if st.count_background { ", counts background" } else { "" },
         ),
-        (Some(cfg), None) => format!("{}/day", format_duration_hms(u64::from(cfg.daily_limit_secs))),
+        (Some(cfg), None) => format!(
+            "{}/day{}",
+            format_duration_hms(u64::from(cfg.daily_limit_secs)),
+            if cfg.count_background { " (counts background)" } else { "" },
+        ),
         (None, None) => "None".to_owned(),
     };
     let breaks_text = match (&block.settings.breaks, &block.break_status) {

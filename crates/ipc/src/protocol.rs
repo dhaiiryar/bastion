@@ -154,6 +154,15 @@ pub struct FrozenStatus {
     pub allowed_apps: Vec<AppRule>,
 }
 
+/// Tracking mode currently used for desktop application allowances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAllowanceTrackingMode {
+    #[default]
+    ForegroundOnly,
+    ProcFallback,
+}
+
 /// Summary returned by [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -184,6 +193,16 @@ pub struct DaemonStatus {
     pub active_allowance_count: usize,
     #[serde(default)]
     pub active_break_count: usize,
+    #[serde(default)]
+    pub app_allowance_tracking_mode: AppAllowanceTrackingMode,
+}
+
+/// Target website tab reported for background allowance usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUsageTarget {
+    pub domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Request sent from a client to `bastiond`.
@@ -279,6 +298,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
         duration_secs: u32,
+        #[serde(default)]
+        background: bool,
+    },
+    ReportBackgroundWebUsage {
+        targets: Vec<WebUsageTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground_target: Option<WebUsageTarget>,
+        duration_secs: u32,
     },
     ReportWindowUsage {
         window: ActiveWindow,
@@ -332,6 +359,8 @@ pub enum Response {
         server_time: Timestamp,
         active_web_blocks: bool,
         next_heartbeat_secs: u64,
+        #[serde(default)]
+        background_allowance_tracking: bool,
     },
     AppCheck {
         blocked: bool,

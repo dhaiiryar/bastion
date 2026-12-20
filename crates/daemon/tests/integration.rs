@@ -1660,13 +1660,20 @@ async fn usage_reporting_daily_report_and_usage_range() {
             target: "reddit.com".to_owned(),
             url: None,
             duration_secs: 0,
+            background: false,
         })
         .await
         .unwrap();
     assert!(matches!(zero_dur, Response::Error { error: ApiError::Stats { source: StatsError::InvalidDuration(0) } }));
 
     let empty_target = client
-        .call(&Request::ReportUsage { kind: UsageKind::App, target: "   ".to_owned(), url: None, duration_secs: 10 })
+        .call(&Request::ReportUsage {
+            kind: UsageKind::App,
+            target: "   ".to_owned(),
+            url: None,
+            duration_secs: 10,
+            background: false,
+        })
         .await
         .unwrap();
     assert!(matches!(empty_target, Response::Error { error: ApiError::Stats { source: StatsError::EmptyTarget } }));
@@ -1691,7 +1698,13 @@ async fn usage_reporting_daily_report_and_usage_range() {
         (UsageKind::App, "firefox", 30),
     ] {
         let resp = client
-            .call(&Request::ReportUsage { kind, target: target.to_owned(), url: None, duration_secs })
+            .call(&Request::ReportUsage {
+                kind,
+                target: target.to_owned(),
+                url: None,
+                duration_secs,
+                background: false,
+            })
             .await
             .unwrap();
         assert_eq!(resp, Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: vec![] });
@@ -1762,7 +1775,7 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
 
     let mut settings = BlockSettings::new("social-allowance");
     settings.web_rules = vec!["reddit.com".parse().unwrap()];
-    settings.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+    settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
     let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
     let initial_allowance = created.allowance_status.expect("allowance status on BlockInfo");
     assert_eq!(initial_allowance.daily_limit_secs, 60);
@@ -1795,6 +1808,7 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
             target: "www.reddit.com".to_owned(),
             url: None,
             duration_secs: 30,
+            background: false,
         })
         .await
         .unwrap();
@@ -1822,6 +1836,7 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
             target: "reddit.com".to_owned(),
             url: None,
             duration_secs: 30,
+            background: false,
         })
         .await
         .unwrap();
@@ -1988,7 +2003,7 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
     // 1. Block with allowance + breaks, locked with a timer.
     let mut settings = BlockSettings::new("guarded");
     settings.web_rules = vec!["reddit.com".parse().unwrap()];
-    settings.allowance = Some(DailyAllowance { daily_limit_secs: 120 });
+    settings.allowance = Some(DailyAllowance { daily_limit_secs: 120, count_background: false });
     settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
     let created = expect_block(
         client
@@ -1999,7 +2014,7 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Increasing daily_limit_secs weakens enforcement -> rejected.
     let mut higher_allowance = created.settings.clone();
-    higher_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 180 });
+    higher_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 180, count_background: false });
     let resp = client
         .call(&Request::UpdateBlock {
             id: created.id,
@@ -2030,7 +2045,7 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Tightening allowance (lower limit) and breaks (longer work, shorter break) -> accepted.
     let mut tightened = created.settings.clone();
-    tightened.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+    tightened.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
     tightened.breaks = Some(BreakConfig { work_secs: 1800, break_secs: 180 });
     let updated = expect_block(
         client
@@ -2066,7 +2081,7 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Re-adding allowance or breaks on a locked strict block is weakening -> rejected.
     let mut add_allowance = strict_block.settings.clone();
-    add_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 30 });
+    add_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
     let resp = client
         .call(&Request::UpdateBlock { id: created.id, settings: add_allowance, lock: None, proof: ClientProof::None })
         .await

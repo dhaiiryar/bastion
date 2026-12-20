@@ -12,8 +12,8 @@ pub use bastion_platform::{
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use protocol::{
-    ApiError, BlockInfo, ClientHello, ClientProof, DaemonStatus, FrozenStatus, LockInfo, LockSpec, PROTOCOL_VERSION,
-    Request, Response, ServerHello,
+    ApiError, AppAllowanceTrackingMode, BlockInfo, ClientHello, ClientProof, DaemonStatus, FrozenStatus, LockInfo,
+    LockSpec, PROTOCOL_VERSION, Request, Response, ServerHello, WebUsageTarget,
 };
 
 #[cfg(test)]
@@ -191,6 +191,7 @@ mod tests {
             },
             active_allowance_count: 2,
             active_break_count: 1,
+            app_allowance_tracking_mode: AppAllowanceTrackingMode::ProcFallback,
         };
         let status_json = serde_json::to_string(&status).unwrap();
         let status_round: DaemonStatus = serde_json::from_str(&status_json).unwrap();
@@ -218,6 +219,7 @@ mod tests {
         assert_eq!(legacy_status.window_tracker, WindowTrackerStatus::default());
         assert_eq!(legacy_status.active_allowance_count, 0);
         assert_eq!(legacy_status.active_break_count, 0);
+        assert_eq!(legacy_status.app_allowance_tracking_mode, AppAllowanceTrackingMode::ForegroundOnly);
         assert_eq!(legacy_status.block_count, 1);
     }
 
@@ -277,13 +279,32 @@ mod tests {
             server_time: jiff::Timestamp::UNIX_EPOCH,
             active_web_blocks: true,
             next_heartbeat_secs: 15,
+            background_allowance_tracking: true,
         };
         let ack_json = serde_json::to_value(&ack).unwrap();
         assert_eq!(ack_json["kind"], "heartbeat_ack");
         assert_eq!(ack_json["active_web_blocks"], true);
         assert_eq!(ack_json["next_heartbeat_secs"], 15);
+        assert_eq!(ack_json["background_allowance_tracking"], true);
         let ack_round: Response = serde_json::from_value(ack_json).unwrap();
         assert_eq!(ack_round, ack);
+
+        let legacy_ack: Response = serde_json::from_value(serde_json::json!({
+            "kind": "heartbeat_ack",
+            "server_time": "1970-01-01T00:00:00Z",
+            "active_web_blocks": false,
+            "next_heartbeat_secs": 5
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_ack,
+            Response::HeartbeatAck {
+                server_time: jiff::Timestamp::UNIX_EPOCH,
+                active_web_blocks: false,
+                next_heartbeat_secs: 5,
+                background_allowance_tracking: false,
+            }
+        );
     }
 
     #[test]
@@ -463,6 +484,7 @@ mod tests {
                 target: "reddit.com".to_owned(),
                 url: None,
                 duration_secs: 30,
+                background: false,
             },
             full_window_req,
             minimal_window_req,
@@ -497,6 +519,7 @@ mod tests {
             used_secs: 120,
             remaining_secs: 1680,
             exhausted: false,
+            count_background: true,
         };
         let break_status = BreakStatus {
             block_id,
@@ -541,7 +564,7 @@ mod tests {
 
         let legacy_info: BlockInfo = serde_json::from_value(serde_json::json!({
             "id": block_id,
-            "settings": { "name": "Social", "enabled": true },
+            "settings": { "name": "Social", "enabled": true, "allowance": { "daily_limit_secs": 1800 } },
             "lock": { "kind": "none" },
             "active": true,
             "locked": false
@@ -549,6 +572,54 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_info.allowance_status, None);
         assert_eq!(legacy_info.break_status, None);
+        assert_eq!(
+            legacy_info.settings.allowance,
+            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: false })
+        );
+
+        let create_bg: Request = serde_json::from_value(serde_json::json!({
+            "op": "create_block",
+            "settings": {
+                "name": "Media",
+                "enabled": true,
+                "allowance": { "daily_limit_secs": 900, "count_background": true }
+            }
+        }))
+        .unwrap();
+        let create_bg_val = serde_json::to_value(&create_bg).unwrap();
+        assert_eq!(create_bg_val["settings"]["allowance"]["count_background"], true);
+        assert_eq!(serde_json::from_value::<Request>(create_bg_val).unwrap(), create_bg);
+
+        let legacy_create: Request = serde_json::from_value(serde_json::json!({
+            "op": "create_block",
+            "settings": {
+                "name": "Media",
+                "enabled": true,
+                "allowance": { "daily_limit_secs": 900 }
+            }
+        }))
+        .unwrap();
+        match legacy_create {
+            Request::CreateBlock { settings, .. } => {
+                assert_eq!(
+                    settings.allowance,
+                    Some(bastion_core::DailyAllowance { daily_limit_secs: 900, count_background: false })
+                );
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let legacy_allowance: AllowanceStatus = serde_json::from_value(serde_json::json!({
+            "block_id": block_id,
+            "block_name": "Social",
+            "date": "2026-12-18",
+            "daily_limit_secs": 1800,
+            "used_secs": 120,
+            "remaining_secs": 1680,
+            "exhausted": false
+        }))
+        .unwrap();
+        assert!(!legacy_allowance.count_background);
     }
 
     #[test]
@@ -558,9 +629,11 @@ mod tests {
             target: "youtube.com".to_owned(),
             url: Some("https://youtube.com/shorts/abc".to_owned()),
             duration_secs: 15,
+            background: true,
         };
         let val = serde_json::to_value(&req).unwrap();
         assert_eq!(val["url"], "https://youtube.com/shorts/abc");
+        assert_eq!(val["background"], true);
         let round: Request = serde_json::from_value(val).unwrap();
         assert_eq!(round, req);
 
@@ -569,10 +642,62 @@ mod tests {
             target: "reddit.com".to_owned(),
             url: None,
             duration_secs: 10,
+            background: false,
         };
         let val_without = serde_json::to_value(&without_url).unwrap();
         assert!(val_without.get("url").is_none());
         let round_without: Request = serde_json::from_value(val_without).unwrap();
         assert_eq!(round_without, without_url);
+
+        let legacy_report: Request = serde_json::from_value(serde_json::json!({
+            "op": "report_usage",
+            "kind": "site",
+            "target": "reddit.com",
+            "duration_secs": 10
+        }))
+        .unwrap();
+        assert_eq!(legacy_report, without_url);
+    }
+
+    #[test]
+    fn report_background_web_usage_serde_round_trip() {
+        let req = Request::ReportBackgroundWebUsage {
+            targets: vec![
+                WebUsageTarget {
+                    domain: "youtube.com".to_owned(),
+                    url: Some("https://youtube.com/watch?v=1".to_owned()),
+                },
+                WebUsageTarget { domain: "reddit.com".to_owned(), url: None },
+            ],
+            foreground_target: Some(WebUsageTarget {
+                domain: "youtube.com".to_owned(),
+                url: Some("https://youtube.com/shorts/abc".to_owned()),
+            }),
+            duration_secs: 15,
+        };
+        let val = serde_json::to_value(&req).unwrap();
+        assert_eq!(val["op"], "report_background_web_usage");
+        assert_eq!(val["duration_secs"], 15);
+        assert_eq!(val["targets"].as_array().unwrap().len(), 2);
+        assert_eq!(val["foreground_target"]["domain"], "youtube.com");
+        assert_eq!(serde_json::from_value::<Request>(val).unwrap(), req);
+
+        let minimal: Request = serde_json::from_value(serde_json::json!({
+            "op": "report_background_web_usage",
+            "targets": [{ "domain": "reddit.com" }],
+            "duration_secs": 10
+        }))
+        .unwrap();
+        assert_eq!(
+            minimal,
+            Request::ReportBackgroundWebUsage {
+                targets: vec![WebUsageTarget { domain: "reddit.com".to_owned(), url: None }],
+                foreground_target: None,
+                duration_secs: 10,
+            }
+        );
+        let minimal_val = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_val.get("foreground_target").is_none());
+        assert!(minimal_val["targets"][0].get("url").is_none());
     }
 }

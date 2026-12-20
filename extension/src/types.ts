@@ -23,13 +23,28 @@ export interface ReportUsageRequest {
   domain: string;
   duration_secs: number;
   url?: string;
+  background?: boolean;
+}
+
+export interface WebUsageTarget {
+  domain: string;
+  url?: string;
+}
+
+export interface ReportBackgroundUsageRequest {
+  id?: number;
+  type: "report_background_usage";
+  targets: WebUsageTarget[];
+  foreground_target?: WebUsageTarget;
+  duration_secs: number;
 }
 
 export type NativeRequest =
   | HeartbeatRequest
   | CheckUrlRequest
   | StatusRequest
-  | ReportUsageRequest;
+  | ReportUsageRequest
+  | ReportBackgroundUsageRequest;
 
 export interface HeartbeatAckResponse {
   id: number;
@@ -37,6 +52,7 @@ export interface HeartbeatAckResponse {
   server_time: string;
   active_web_blocks: boolean;
   next_heartbeat_secs: number;
+  background_allowance_tracking?: boolean;
 }
 
 export interface UrlCheckResponse {

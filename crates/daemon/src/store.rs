@@ -878,4 +878,51 @@ mod tests {
         store.delete_break_anchor(block_a).unwrap();
         assert!(!store.load_break_anchors().unwrap().contains_key(&block_a));
     }
+
+    #[test]
+    fn legacy_block_allowance_without_count_background_defaults_false() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("legacy_allowance.db");
+        let store = Store::open(&db).unwrap();
+
+        let mut block = sample_block(777, "legacy-allowance");
+        block.settings.allowance =
+            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        let id = block.id;
+        let mut val = serde_json::to_value(&block).unwrap();
+        val["settings"]["allowance"].as_object_mut().unwrap().remove("count_background");
+        assert!(val["settings"]["allowance"].get("count_background").is_none());
+        let legacy_json = val.to_string();
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+                params![id.to_string(), legacy_json, 1_700_000_000i64],
+            )
+            .unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        let allowance = loaded[0].settings.allowance.expect("allowance present");
+        assert_eq!(allowance.daily_limit_secs, 1800);
+        assert!(!allowance.count_background);
+    }
+
+    #[test]
+    fn block_allowance_count_background_true_round_trips() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("bg_allowance.db");
+        let store = Store::open(&db).unwrap();
+
+        let mut block = sample_block(888, "bg-allowance");
+        block.settings.allowance =
+            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        store.upsert(&block).unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded, vec![block]);
+        assert!(loaded[0].settings.allowance.expect("allowance present").count_background);
+    }
 }
