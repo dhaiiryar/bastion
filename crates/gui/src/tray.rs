@@ -14,11 +14,6 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 /// Whether a native system tray backend is supported on the current OS.
 pub const IS_SUPPORTED: bool = cfg!(target_os = "linux");
 
-#[cfg(target_os = "linux")]
-const ICON_SIZE: i32 = 32;
-#[cfg(target_os = "linux")]
-const ICON_BYTES: usize = 32 * 32 * 4;
-
 /// Visual state represented by the tray shield icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayVisualState {
@@ -70,67 +65,10 @@ impl TraySummary {
     }
 }
 
-/// Renders a crisp 32x32 ARGB32 shield icon for `state` with an inner white shield outline.
+/// Renders a crisp 32x32 ARGB32 Bastion fortress-badger tray icon for `state` with live status eyes.
 #[cfg(target_os = "linux")]
 pub fn render_shield_icon(state: TrayVisualState) -> ksni::Icon {
-    let (r, g, b) = match state {
-        TrayVisualState::Disconnected => (0x64, 0x74, 0x8B),
-        TrayVisualState::Idle => (0x10, 0xB9, 0x81),
-        TrayVisualState::Active => (0xF5, 0x9E, 0x0B),
-        TrayVisualState::Locked => (0xEF, 0x44, 0x44),
-    };
-
-    let mut data = Vec::with_capacity(ICON_BYTES);
-    for y in 0_i32..ICON_SIZE {
-        for x in 0_i32..ICON_SIZE {
-            let px = (2 * x - 31).abs();
-            let in_outer = outer_shield_half_width(y).is_some_and(|w| px <= w);
-            if !in_outer {
-                data.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            let in_inner = inner_shield_half_width(y).is_some_and(|w| px <= w);
-            let in_core = core_shield_half_width(y).is_some_and(|w| px <= w);
-            if in_inner && !in_core {
-                data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-            } else {
-                data.extend_from_slice(&[0xFF, r, g, b]);
-            }
-        }
-    }
-
-    ksni::Icon { width: ICON_SIZE, height: ICON_SIZE, data }
-}
-
-#[cfg(target_os = "linux")]
-fn outer_shield_half_width(y: i32) -> Option<i32> {
-    shield_half_width(y, 3, 29, 20, 23)
-}
-
-#[cfg(target_os = "linux")]
-fn inner_shield_half_width(y: i32) -> Option<i32> {
-    shield_half_width(y, 6, 26, 14, 17)
-}
-
-#[cfg(target_os = "linux")]
-fn core_shield_half_width(y: i32) -> Option<i32> {
-    shield_half_width(y, 8, 24, 10, 13)
-}
-
-#[cfg(target_os = "linux")]
-fn shield_half_width(y: i32, top: i32, bottom: i32, top_w: i32, body_w: i32) -> Option<i32> {
-    if y < top || y > bottom {
-        return None;
-    }
-    if y == top {
-        return Some(top_w);
-    }
-    if y <= 14 {
-        return Some(body_w);
-    }
-    let span = bottom - 14;
-    let dy = y - 14;
-    Some(body_w * (span * span - dy * dy) / (span * span))
+    crate::icon::render_tray_icon(state, true)
 }
 
 /// Handle for updating or shutting down the active `ksni` tray service.
@@ -158,6 +96,15 @@ impl TrayHandle {
             .await;
     }
 
+    /// Updates whether the tray icon eye color reflects live enforcement status.
+    pub async fn set_live_eye_status(&self, live_eye_status: bool) {
+        self.inner
+            .update(move |tray| {
+                tray.live_eye_status = live_eye_status;
+            })
+            .await;
+    }
+
     /// Gracefully shuts down the tray D-Bus service.
     pub async fn shutdown(&self) {
         self.inner.shutdown().await;
@@ -174,6 +121,10 @@ impl TrayHandle {
     /// No-op tray summary update on platforms without a tray backend.
     #[allow(clippy::unused_async, reason = "no-op stub matches async Linux TrayHandle signature")]
     pub async fn update_summary(&self, _summary: TraySummary) {}
+
+    /// No-op live eye status update on platforms without a tray backend.
+    #[allow(clippy::unused_async, reason = "no-op stub matches async Linux TrayHandle signature")]
+    pub async fn set_live_eye_status(&self, _live_eye_status: bool) {}
 
     /// No-op tray shutdown on platforms without a tray backend.
     #[allow(clippy::unused_async, reason = "no-op stub matches async Linux TrayHandle signature")]
@@ -195,6 +146,7 @@ pub enum TrayEvent {
 #[derive(Debug, Clone)]
 pub struct BastionTray {
     pub summary: TraySummary,
+    pub live_eye_status: bool,
     sender: UnboundedSender<TrayEvent>,
 }
 
@@ -202,7 +154,7 @@ pub struct BastionTray {
 impl BastionTray {
     /// Creates a new tray model forwarding user interactions to `sender`.
     pub fn new(summary: TraySummary, sender: UnboundedSender<TrayEvent>) -> Self {
-        Self { summary, sender }
+        Self { summary, live_eye_status: true, sender }
     }
 }
 
@@ -217,7 +169,7 @@ impl ksni::Tray for BastionTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![render_shield_icon(self.summary.visual_state())]
+        vec![crate::icon::render_tray_icon(self.summary.visual_state(), self.live_eye_status)]
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

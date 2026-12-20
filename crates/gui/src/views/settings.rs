@@ -1,0 +1,173 @@
+//! Appearance, tray icon behavior, and daemon connection settings view.
+
+use iced::widget::{button, checkbox, column, container, row, rule, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+
+use super::{page_header, pill_badge};
+use crate::app::{BastionApp, Message};
+use crate::settings::ThemePreset;
+use crate::theme::{self, Palette};
+
+/// Renders the Settings page.
+pub fn view(app: &BastionApp) -> Element<'_, Message> {
+    let p = app.palette();
+    let header = row![
+        page_header(p, "Settings", Some("Appearance, tray icon behavior, and daemon connection details.".to_owned()),),
+        space::horizontal(),
+        pill_badge("Saved locally", p.ok),
+    ]
+    .align_y(Alignment::Center);
+
+    column![header, view_theme_section(app, p), view_icon_tray_section(app, p), view_daemon_section(app, p),]
+        .spacing(22)
+        .width(Length::Fill)
+        .into()
+}
+
+fn view_theme_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = row![
+        text("THEME").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+        space::horizontal(),
+        text("Applies immediately · no restart required").size(12).color(p.text_muted),
+    ]
+    .align_y(Alignment::Center);
+
+    let mut cards = row![].spacing(12).width(Length::Fill);
+    for preset in ThemePreset::ALL {
+        let active = app.settings.theme == preset;
+        let card_palette = theme::palette(preset);
+        let swatches = preset.swatches();
+
+        let mut swatch_row = row![].spacing(6).align_y(Alignment::Center);
+        for rgb in swatches {
+            let color = Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
+            swatch_row =
+                swatch_row.push(container(space::horizontal().width(10).height(10)).width(10).height(10).style(
+                    move |_t: &Theme| container::Style {
+                        background: Some(Background::Color(color)),
+                        border: Border {
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.2),
+                            width: 1.0,
+                            radius: iced::border::Radius::from(5.0),
+                        },
+                        ..container::Style::default()
+                    },
+                ));
+        }
+
+        let preview = container(
+            row![theme::bastion_emblem(32.0, card_palette, card_palette.accent), space::horizontal(), swatch_row,]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([12, 14])
+        .style(move |_t: &Theme| container::Style {
+            background: Some(Background::Color(Color {
+                r: card_palette.bg_surface.r * 0.85 + card_palette.accent.r * 0.15,
+                g: card_palette.bg_surface.g * 0.85 + card_palette.accent.g * 0.15,
+                b: card_palette.bg_surface.b * 0.85 + card_palette.accent.b * 0.15,
+                a: 1.0,
+            })),
+            border: Border { color: card_palette.border, width: 1.0, radius: iced::border::Radius::from(7.0) },
+            ..container::Style::default()
+        });
+
+        let mut head_row = row![text(preset.label()).size(14).font(theme::FONT_SEMIBOLD).color(p.text_primary)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if active {
+            head_row = head_row.push(space::horizontal()).push(pill_badge("Active", p.accent));
+        }
+
+        let card_body = column![preview, head_row, text(preset.description()).size(12).color(p.text_secondary),]
+            .spacing(10)
+            .width(Length::Fill);
+
+        cards = cards.push(
+            button(card_body)
+                .width(Length::Fill)
+                .padding(14)
+                .style(theme::theme_card_style(p, active))
+                .on_press(Message::SelectTheme(preset)),
+        );
+    }
+
+    column![section_head, cards].spacing(10).width(Length::Fill).into()
+}
+
+fn view_icon_tray_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = text("ICON & TRAY").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted);
+
+    let match_row = column![
+        checkbox(app.settings.match_sidebar_mark)
+            .label("Match sidebar mark to theme accent")
+            .on_toggle(Message::ToggleMatchSidebarMark)
+            .style(theme::checkbox_style(p)),
+        text("The OS dock and window icon stays on Obsidian & Ember for consistent branding.")
+            .size(12)
+            .color(p.text_muted),
+    ]
+    .spacing(4);
+
+    let tray_row = column![
+        checkbox(app.settings.live_tray_eye_status)
+            .label("Live enforcement status in tray eyes")
+            .on_toggle(Message::ToggleLiveTrayEyeStatus)
+            .style(theme::checkbox_style(p)),
+        text("Color-codes the system tray badger eyes for disconnected, idle, active, and locked states.")
+            .size(12)
+            .color(p.text_muted),
+    ]
+    .spacing(4);
+
+    let group = container(column![match_row, rule::horizontal(1).style(theme::rule_style(p)), tray_row].spacing(14))
+        .width(Length::Fill)
+        .padding([16, 18])
+        .style(theme::list_container_style(p));
+
+    column![section_head, group].spacing(10).width(Length::Fill).into()
+}
+
+fn view_daemon_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = text("DAEMON CONNECTION").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted);
+
+    let socket_row = row![
+        column![
+            text("Socket path").size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            text(app.socket_path.display().to_string()).size(12).font(theme::FONT_MONO).color(p.text_muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+    ]
+    .align_y(Alignment::Center);
+
+    let version_text = app.snapshot.as_ref().map_or_else(
+        || "Disconnected".to_owned(),
+        |s| format!("bastiond v{} · protocol v{}", s.status.daemon_version, s.status.protocol_version),
+    );
+    let refresh_label = if app.refreshing { "Refreshing..." } else { "Refresh" };
+
+    let version_row = row![
+        column![
+            text("Daemon version").size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            text(version_text).size(12).font(theme::FONT_MONO).color(p.text_muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        button(text(refresh_label).size(12).font(theme::FONT_MEDIUM))
+            .padding([6, 12])
+            .style(theme::secondary_button_style(p))
+            .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let group =
+        container(column![socket_row, rule::horizontal(1).style(theme::rule_style(p)), version_row].spacing(14))
+            .width(Length::Fill)
+            .padding([16, 18])
+            .style(theme::list_container_style(p));
+
+    column![section_head, group].spacing(10).width(Length::Fill).into()
+}

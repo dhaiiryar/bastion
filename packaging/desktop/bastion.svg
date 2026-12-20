@@ -1,6 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Bastion shield icon">
-  <path fill="#38bdf8" d="M 12.8 7.68 H 115.2 V 66.25 C 115.2 86 94 108 64 120.32 C 34 108 12.8 86 12.8 66.25 Z"/>
-  <path fill="#1e293b" d="M 23.04 16.64 H 104.96 V 65.23 C 104.96 82 88 100 64 110.08 C 40 100 23.04 82 23.04 65.23 Z"/>
-  <path fill="#f8fafc" d="M 38.4 34.56 H 49.28 V 46.08 H 58.24 V 34.56 H 69.76 V 46.08 H 78.72 V 34.56 H 89.6 V 85.76 H 72.32 V 65.28 H 55.68 V 85.76 H 38.4 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Bastion icon">
+  <path fill="#090a0c" d="M40 16h12v9h6v-9h12v9h6v-9h12v19l11-4 13 11-5 20 8 18-11 19L64 118 24 99 13 80l8-18-5-20 13-11 11 4Z"/>
+  <path fill="#2b303a" d="M43 19h7v10h11V19h6v10h11V19h7v21L64 49 43 40Z"/>
+  <path fill="#1c1f25" d="M64 19h3v10h11V19h7v21L64 49Z" opacity="0.55"/>
+  <path fill="#eaedf2" d="M26 35c7-3 14 2 14 9l-10 9c-6-4-9-11-4-18Z"/>
+  <path fill="#121418" d="M29 40c4-1 7 2 7 6l-6 5c-3-3-4-7-1-11Z"/>
+  <path fill="#eaedf2" d="M102 35c-7-3-14 2-14 9l10 9c6-4 9-11 4-18Z"/>
+  <path fill="#121418" d="M99 40c-4-1-7 2-7 6l6 5c3-3 4-7 1-11Z"/>
+  <path fill="#1c1f25" d="M40 41 64 51 88 41 101 58 96 81 64 99 32 81 27 58Z"/>
+  <path fill="#eaedf2" d="M51 45 64 50 77 45 72 86 64 91 56 86Z"/>
+  <path fill="#eaedf2" d="M27 58l14-4 7 24-13 3Z"/>
+  <path fill="#eaedf2" d="M101 58l-14-4-7 24 13 3Z"/>
+  <path fill="#090a0c" d="M40 53l15 9-3 13-13-7Z"/>
+  <path fill="#090a0c" d="M88 53l-15 9 3 13 13-7Z"/>
+  <path fill="#2b303a" d="M24 85l40 21 40-21-5 12L64 114 29 97Z"/>
+  <path fill="#121418" d="M36 90l28 15 28-15-4 8-24 12-24-12Z"/>
+  <path fill="#090a0c" d="M57 77h14l-3 8h-8Z"/>
+  <path fill="#2b303a" d="M59 89h10l-5 4Z" opacity="0.6"/>
+  <path fill="#e8503a" d="M42 60l11 5-2 4-8-3Z"/>
+  <path fill="#e8503a" d="M86 60l-11 5 2 4 8-3Z"/>
 </svg>

@@ -1,351 +1,321 @@
-//! Daemon status dashboard view (`bastionctl status` parity).
+//! Overview dashboard view with hero enforcement banner, hairline KPI strip, and subsystem matrix.
 
-use bastion_ipc::{
-    AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus,
-    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerStatus,
-};
+use bastion_ipc::{AppEnforcerKind, DaemonStatus, WebEnforcerKind, WindowTrackerStatus};
 use iced::widget::{button, column, container, row, rule, space, text};
-use iced::{Alignment, Color, Element, Font, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use super::{
-    format_frozen_mode, format_remaining_secs, format_session_locker_kind, kv_row, page_header, pill_badge,
-    view_disconnected_card,
+    format_frozen_mode, format_remaining_secs, format_session_locker_kind, page_header, view_disconnected_card,
 };
 use crate::app::{BastionApp, Message, Page};
-use crate::theme;
+use crate::theme::{self, Palette};
 
-/// Renders the Dashboard page.
+/// Renders the Overview dashboard page.
 pub fn view(app: &BastionApp) -> Element<'_, Message> {
+    let p = app.palette();
     let header = row![
-        page_header("Dashboard", Some("Live runtime telemetry and subsystem health from bastiond".to_owned())),
+        page_header(p, "Overview", Some("Live enforcement status, active locks, and system guardrails.".to_owned())),
         space::horizontal(),
-        button(text("Refresh").size(13))
-            .padding([8, 14])
-            .style(theme::secondary_button_style)
-            .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
+        button(text("Manage Blocks →").size(12).font(theme::FONT_MEDIUM))
+            .padding([7, 13])
+            .style(theme::secondary_button_style(p))
+            .on_press(Message::Navigate(Page::Blocks)),
     ]
     .align_y(Alignment::Center);
 
     let Some(snapshot) = &app.snapshot else {
-        return column![header, view_disconnected_card(app)].spacing(16).width(Length::Fill).into();
+        return column![header, view_disconnected_card(app)].spacing(20).width(Length::Fill).into();
     };
 
     let status = &snapshot.status;
     let session_tracker = app.window_tracker.status();
-    let metadata_card = view_daemon_metadata(status);
-    let summary_row = view_summary_cards(status);
-    let subsystems = view_subsystems(status, session_tracker);
 
-    column![header, metadata_card, summary_row, subsystems].spacing(16).width(Length::Fill).into()
+    column![
+        header,
+        view_hero_banner(app, p, status),
+        view_kpi_strip(p, status),
+        view_subsystem_matrix(p, status, &session_tracker),
+    ]
+    .spacing(22)
+    .width(Length::Fill)
+    .into()
 }
 
-fn view_daemon_metadata(status: &DaemonStatus) -> Element<'_, Message> {
-    container(
+fn view_hero_banner<'a>(app: &BastionApp, p: Palette, status: &'a DaemonStatus) -> Element<'a, Message> {
+    let (eyebrow, heading, sub, timer_val, timer_label, dot_color) = if status.frozen.active {
+        let mode = status.frozen.mode.map_or_else(|| "Unknown", format_frozen_mode);
+        (
+            "Frozen Turkey Active".to_owned(),
+            format!("Full session lockdown ({mode})"),
+            "Non-cancellable session enforcement is active until the timer expires.".to_owned(),
+            format_remaining_secs(status.frozen.remaining_secs),
+            "until freeze expires".to_owned(),
+            p.danger,
+        )
+    } else if status.locked_block_count > 0 {
+        (
+            "Enforcement Locked".to_owned(),
+            format!("{} locked · {} active", status.locked_block_count, status.active_block_count),
+            "Active locks prevent weakening changes until proof or timer expiry.".to_owned(),
+            format!("{}/{}", status.active_block_count, status.block_count),
+            "blocks active".to_owned(),
+            p.accent,
+        )
+    } else if status.active_block_count > 0 {
+        (
+            "Guarding".to_owned(),
+            format!("{} active block(s) enforcing", status.active_block_count),
+            "Web, browser, and application rules are holding steady.".to_owned(),
+            format!("{}/{}", status.active_block_count, status.block_count),
+            "blocks active".to_owned(),
+            p.ok,
+        )
+    } else {
+        (
+            "Standby".to_owned(),
+            "All quiet · no blocks enforcing".to_owned(),
+            "Configure a block or arm Frozen Turkey to start an enforcement session.".to_owned(),
+            format!("{}", status.block_count),
+            "configured blocks".to_owned(),
+            p.idle,
+        )
+    };
+
+    let left = row![
+        theme::bastion_emblem(52.0, p, app.sidebar_eye_color()),
         column![
             row![
-                text(format!("bastiond v{}", status.daemon_version)).size(16).color(theme::TEXT_PRIMARY),
-                space::horizontal(),
-                pill_badge(format!("Protocol v{}", status.protocol_version), theme::ACCENT_BLUE),
+                theme::status_dot(6.0, dot_color),
+                text(eyebrow.to_uppercase()).size(11).font(theme::FONT_SEMIBOLD).color(dot_color),
             ]
+            .spacing(7)
             .align_y(Alignment::Center),
-            rule::horizontal(1),
-            row![
-                text("Boot ID").size(13).color(theme::TEXT_MUTED).width(120),
-                text(&status.boot_id).size(13).font(Font::MONOSPACE).color(theme::TEXT_PRIMARY),
-            ]
-            .spacing(8),
-            row![
-                text("Daemon Time").size(13).color(theme::TEXT_MUTED).width(120),
-                text(status.now.to_string()).size(13).font(Font::MONOSPACE).color(theme::TEXT_PRIMARY),
-            ]
-            .spacing(8),
+            text(heading).size(19).font(theme::FONT_SEMIBOLD).color(p.text_primary),
+            text(sub).size(13).color(p.text_secondary),
         ]
-        .spacing(10),
-    )
-    .width(Length::Fill)
-    .padding(18)
-    .style(theme::card_style)
-    .into()
-}
-
-fn view_summary_cards(status: &DaemonStatus) -> Element<'_, Message> {
-    let primary_row = row![
-        metric_card("Total Blocks", status.block_count, theme::ACCENT_BLUE),
-        metric_card(
-            "Active",
-            status.active_block_count,
-            if status.active_block_count > 0 { theme::AMBER_SCHEDULED } else { theme::GREEN_ACTIVE },
-        ),
-        metric_card(
-            "Locked",
-            status.locked_block_count,
-            if status.locked_block_count > 0 { theme::RED_LOCKED } else { theme::SLATE_DISABLED },
-        ),
+        .spacing(4),
     ]
-    .spacing(14)
+    .spacing(16)
+    .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let secondary_row = row![
-        metric_card(
-            "Active Allowances",
-            status.active_allowance_count,
-            if status.active_allowance_count > 0 { theme::ACCENT_BLUE } else { theme::SLATE_DISABLED },
-        ),
-        metric_card(
-            "Active Breaks",
-            status.active_break_count,
-            if status.active_break_count > 0 { theme::GREEN_ACTIVE } else { theme::SLATE_DISABLED },
-        ),
+    let right = column![
+        text(timer_val).size(26).font(theme::FONT_MONO).color(p.text_primary),
+        text(timer_label).size(11).color(p.text_muted),
     ]
-    .spacing(14)
-    .width(Length::Fill);
+    .spacing(2)
+    .align_x(Alignment::End);
 
-    column![primary_row, secondary_row].spacing(12).width(Length::Fill).into()
+    container(row![left, right].spacing(20).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding([20, 22])
+        .style(theme::hero_card_style(p))
+        .into()
 }
 
-fn metric_card(label: &str, count: usize, accent: Color) -> Element<'_, Message> {
+fn view_kpi_strip(p: Palette, status: &DaemonStatus) -> Element<'_, Message> {
     container(
-        column![text(label).size(13).color(theme::TEXT_MUTED), text(count.to_string()).size(28).color(accent),]
-            .spacing(6),
+        row![
+            kpi_cell(
+                p,
+                "Active Blocks",
+                status.active_block_count.to_string(),
+                format!("of {} configured", status.block_count),
+                if status.active_block_count > 0 { p.ok } else { p.idle },
+            ),
+            rule::vertical(1).style(theme::rule_style(p)),
+            kpi_cell(
+                p,
+                "Locked Rules",
+                status.locked_block_count.to_string(),
+                if status.locked_block_count > 0 { "protected by lock" } else { "none locked" }.to_owned(),
+                if status.locked_block_count > 0 { p.accent } else { p.idle },
+            ),
+            rule::vertical(1).style(theme::rule_style(p)),
+            kpi_cell(
+                p,
+                "Allowances",
+                status.active_allowance_count.to_string(),
+                "daily budgets active".to_owned(),
+                if status.active_allowance_count > 0 { p.warn } else { p.idle },
+            ),
+            rule::vertical(1).style(theme::rule_style(p)),
+            kpi_cell(
+                p,
+                "Active Breaks",
+                status.active_break_count.to_string(),
+                "Pomodoro cycles running".to_owned(),
+                if status.active_break_count > 0 { p.ok } else { p.idle },
+            ),
+        ]
+        .width(Length::Fill)
+        .height(Length::Shrink),
     )
     .width(Length::Fill)
-    .padding(18)
-    .style(theme::elevated_card_style)
+    .style(theme::kpi_strip_style(p))
     .into()
 }
 
-fn view_subsystems(status: &DaemonStatus, session_tracker: WindowTrackerStatus) -> Element<'_, Message> {
-    column![
-        text("Subsystems").size(18).color(theme::TEXT_PRIMARY),
-        view_frozen_and_session_locker(&status.frozen, &status.session_locker),
-        view_web_enforcer(&status.web_enforcer),
-        view_browser_enforcer(&status.browser_enforcer),
-        view_app_enforcer(&status.app_enforcer),
-        view_window_tracker(&status.window_tracker, session_tracker),
-        view_clock_guard(&status.clock_guard),
-        view_tamper_guard(&status.tamper_guard),
-    ]
-    .spacing(12)
-    .width(Length::Fill)
-    .into()
-}
-
-fn view_frozen_and_session_locker<'a>(
-    frozen: &'a FrozenStatus,
-    locker: &'a SessionLockerStatus,
-) -> Element<'a, Message> {
-    let frozen_badge = if frozen.active {
-        pill_badge("Active", theme::RED_LOCKED)
-    } else {
-        pill_badge("Inactive", theme::SLATE_DISABLED)
-    };
-    let mode_text = frozen.mode.map_or_else(|| "—".to_owned(), |m| format_frozen_mode(m).to_owned());
-    let remaining_text = if frozen.active { format_remaining_secs(frozen.remaining_secs) } else { "—".to_owned() };
-
-    let locker_kind = format_session_locker_kind(locker.kind);
-    let locker_state = if locker.active { "active" } else { "inactive" };
-
-    let mut body = column![
-        row![
-            text("Frozen Turkey & Session Locker").size(16).color(theme::TEXT_PRIMARY),
-            frozen_badge,
-            button(text("Manage Frozen Turkey").size(12))
-                .padding([5, 12])
-                .style(theme::secondary_button_style)
-                .on_press(Message::Navigate(Page::Frozen)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(6),
-        kv_row("Frozen State", if frozen.active { "Active" } else { "Inactive" }),
-        kv_row("Frozen Mode", mode_text),
-        kv_row("Remaining", remaining_text),
-        kv_row("Session Locker", format!("{locker_kind} ({locker_state})")),
-        kv_row("Relocks", locker.relock_count.to_string()),
-        kv_row("Terminated Sessions", locker.terminated_session_count.to_string()),
-    ]
-    .spacing(8);
-
-    if let Some(detail) = &locker.detail {
-        body = body.push(kv_row("Locker Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
-}
-
-fn view_web_enforcer(web: &WebEnforcerStatus) -> Element<'_, Message> {
-    let kind = match web.kind {
-        WebEnforcerKind::None => "none",
-        WebEnforcerKind::DnsNftables => "dns_nftables",
-        WebEnforcerKind::DnsPf => "dns_pf",
-        WebEnforcerKind::DnsWfp => "dns_wfp",
-        WebEnforcerKind::HostsFallback => "hosts_fallback",
-    };
-    let badge = active_badge(web.active);
-
-    let mut body = column![
-        subsystem_header("Web Enforcer", badge),
-        kv_row("Kind", kind),
-        kv_row("DNS Listen Addr", web.dns_listen_addr.as_deref().unwrap_or("—")),
-    ]
-    .spacing(8);
-
-    if let Some(detail) = &web.detail {
-        body = body.push(kv_row("Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
-}
-
-fn view_browser_enforcer(browser: &BrowserEnforcerStatus) -> Element<'_, Message> {
-    let policy_badge = if browser.policy_active {
-        pill_badge("Policy Active", theme::GREEN_ACTIVE)
-    } else {
-        pill_badge("Policy Inactive", theme::SLATE_DISABLED)
-    };
-    let hb_badge = if browser.heartbeat_enforcement_active {
-        pill_badge("Heartbeat Enforced", theme::GREEN_ACTIVE)
-    } else {
-        pill_badge("Heartbeat Off", theme::SLATE_DISABLED)
-    };
-
-    let managed = if browser.managed_browsers.is_empty() {
-        "—".to_owned()
-    } else {
-        let names: Vec<String> = browser.managed_browsers.iter().map(ToString::to_string).collect();
-        names.join(", ")
-    };
-
-    let mut body = column![
-        row![
-            text("Browser Enforcer").size(16).color(theme::TEXT_PRIMARY),
-            space::horizontal(),
-            policy_badge,
-            hb_badge,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        kv_row("Managed Browsers", managed),
-    ]
-    .spacing(8);
-
-    if browser.active_heartbeats.is_empty() {
-        body = body.push(kv_row("Active Heartbeats", "None"));
-    } else {
-        let mut hb_col = column![text("Active Heartbeats").size(13).color(theme::TEXT_MUTED)].spacing(6);
-        for hb in &browser.active_heartbeats {
-            let (health_label, health_color) =
-                if hb.healthy { ("healthy", theme::GREEN_ACTIVE) } else { ("stale", theme::RED_LOCKED) };
-            hb_col = hb_col.push(
-                row![
-                    text(format!("{} v{}", hb.browser, hb.extension_version)).size(13).color(theme::TEXT_PRIMARY),
-                    text(format!("age {}s", hb.age_secs)).size(12).color(theme::TEXT_MUTED),
-                    space::horizontal(),
-                    pill_badge(health_label, health_color),
-                ]
-                .spacing(10)
+fn kpi_cell(p: Palette, label: &str, value: String, meta: String, dot_color: Color) -> Element<'_, Message> {
+    container(
+        column![
+            text(label).size(12).color(p.text_muted),
+            text(value).size(28).font(theme::FONT_BOLD).color(p.text_primary),
+            row![theme::status_dot(6.0, dot_color), text(meta).size(11).color(p.text_secondary)]
+                .spacing(6)
                 .align_y(Alignment::Center),
-            );
-        }
-        body = body.push(hb_col);
-    }
-
-    if let Some(detail) = &browser.detail {
-        body = body.push(kv_row("Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
+        ]
+        .spacing(6),
+    )
+    .width(Length::Fill)
+    .padding([16, 18])
+    .style(theme::kpi_cell_style(p))
+    .into()
 }
 
-fn view_app_enforcer(app: &AppEnforcerStatus) -> Element<'_, Message> {
-    let kind = match app.kind {
-        AppEnforcerKind::None => "none",
-        AppEnforcerKind::Fanotify => "fanotify",
-        AppEnforcerKind::ProcConnector => "proc_connector",
-        AppEnforcerKind::MacosProcessMonitor => "macos_process_monitor",
-        AppEnforcerKind::WindowsProcessMonitor => "windows_process_monitor",
+fn view_subsystem_matrix(
+    p: Palette,
+    status: &DaemonStatus,
+    session_tracker: &WindowTrackerStatus,
+) -> Element<'static, Message> {
+    let web_detail = match status.web_enforcer.kind {
+        WebEnforcerKind::None => "Disabled".to_owned(),
+        WebEnforcerKind::DnsNftables => status
+            .web_enforcer
+            .dns_listen_addr
+            .as_deref()
+            .map_or_else(|| "DNS forwarder + nftables".to_owned(), |addr| format!("DNS {addr} + nftables")),
+        WebEnforcerKind::DnsPf => "DNS forwarder + pf".to_owned(),
+        WebEnforcerKind::DnsWfp => "DNS forwarder + WFP".to_owned(),
+        WebEnforcerKind::HostsFallback => "Hosts file fallback".to_owned(),
     };
-
-    let mut body = column![
-        subsystem_header("App Enforcer", active_badge(app.active)),
-        kv_row("Kind", kind),
-        kv_row("Blocked Executions", app.blocked_exec_count.to_string()),
-    ]
-    .spacing(8);
-
-    if let Some(detail) = &app.detail {
-        body = body.push(kv_row("Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
-}
-
-fn view_clock_guard(clock: &ClockGuardStatus) -> Element<'_, Message> {
-    let mut header_row = row![text("Clock Guard").size(16).color(theme::TEXT_PRIMARY), space::horizontal()].spacing(8);
-    if clock.tamper_detected {
-        header_row = header_row.push(pill_badge("TAMPER DETECTED", theme::RED_LOCKED));
-    }
-    header_row = header_row.push(active_badge(clock.active)).align_y(Alignment::Center);
-
-    let mut body = column![
-        header_row,
-        kv_row("Clock Jumps", clock.clock_jump_count.to_string()),
-        kv_row("Clock Skew", format!("{}s", clock.clock_skew_secs)),
-    ]
-    .spacing(8);
-
-    if let Some(detail) = &clock.detail {
-        body = body.push(kv_row("Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
-}
-
-fn view_tamper_guard(tamper: &TamperGuardStatus) -> Element<'_, Message> {
-    let mut body = column![
-        subsystem_header("Tamper Guard", active_badge(tamper.active)),
-        kv_row("Watched Paths", tamper.watched_paths.to_string()),
-        kv_row("Immutable Paths", tamper.immutable_paths.to_string()),
-        kv_row("Repairs Performed", tamper.repair_count.to_string()),
-    ]
-    .spacing(8);
-
-    if let Some(detail) = &tamper.detail {
-        body = body.push(kv_row("Detail", detail.as_str()));
-    }
-
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
-}
-
-fn view_window_tracker(daemon_wt: &WindowTrackerStatus, session_wt: WindowTrackerStatus) -> Element<'_, Message> {
-    let session_summary = if session_wt.active {
-        format!("{} (active)", session_wt.kind)
+    let (browser_detail, browser_active) = browser_summary(status);
+    let app_detail = app_enforcer_detail(status);
+    let tracker_active = status.window_tracker.active || session_tracker.active;
+    let tracker_detail = if status.window_tracker.active {
+        format!("Daemon: {}", status.window_tracker.kind)
+    } else if session_tracker.active {
+        format!("GUI session: {}", session_tracker.kind)
     } else {
-        format!("{} (inactive)", session_wt.kind)
+        "No active window tracker".to_owned()
     };
+    let tamper_detail = format!(
+        "{} watched · {} immutable · {} repairs",
+        status.tamper_guard.watched_paths, status.tamper_guard.immutable_paths, status.tamper_guard.repair_count
+    );
+    let clock_state = if status.clock_guard.tamper_detected {
+        ("Tamper", p.danger)
+    } else if status.clock_guard.active {
+        ("Verified", p.ok)
+    } else {
+        ("Standby", p.idle)
+    };
+    let clock_detail =
+        format!("{} jump(s) · {}s skew", status.clock_guard.clock_jump_count, status.clock_guard.clock_skew_secs);
+    let frozen_state = if status.frozen.active { ("Active", p.danger) } else { ("Standby", p.idle) };
+    let frozen_detail = if status.frozen.active {
+        status.frozen.mode.map_or_else(|| "Session locked".to_owned(), |m| format!("Mode: {}", format_frozen_mode(m)))
+    } else {
+        format!("Locker: {}", format_session_locker_kind(status.session_locker.kind))
+    };
+    let daemon_detail = format!("bastiond v{} · protocol v{}", status.daemon_version, status.protocol_version);
 
-    let mut body = column![
-        subsystem_header("Window Tracker", active_badge(daemon_wt.active)),
-        kv_row("Daemon Kind", daemon_wt.kind.to_string()),
-        kv_row("GUI Session Tracker", session_summary),
+    let head = row![
+        text("SYSTEM ENFORCEMENT").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+        space::horizontal(),
+        text("8 / 8 subsystems reported").size(12).color(p.text_muted),
     ]
-    .spacing(8);
+    .align_y(Alignment::Center);
 
-    if let Some(detail) = &daemon_wt.detail {
-        body = body.push(kv_row("Daemon Detail", detail.as_str()));
-    }
-    if let Some(detail) = session_wt.detail {
-        body = body.push(kv_row("Session Detail", detail));
-    }
+    let grid = column![
+        row![
+            subsystem_cell(p, "Web Enforcer", web_detail, active_state(p, status.web_enforcer.active)),
+            subsystem_cell(
+                p,
+                "Browser Extension",
+                browser_detail,
+                if browser_active { ("Synced", p.ok) } else { ("Standby", p.idle) },
+            ),
+        ]
+        .spacing(1),
+        rule::horizontal(1).style(theme::rule_style(p)),
+        row![
+            subsystem_cell(p, "App Enforcer", app_detail, active_state(p, status.app_enforcer.active)),
+            subsystem_cell(
+                p,
+                "Window Tracker",
+                tracker_detail,
+                if tracker_active { ("Tracking", p.ok) } else { ("Standby", p.idle) },
+            ),
+        ]
+        .spacing(1),
+        rule::horizontal(1).style(theme::rule_style(p)),
+        row![
+            subsystem_cell(
+                p,
+                "Tamper Guard",
+                tamper_detail,
+                if status.tamper_guard.active { ("Protected", p.ok) } else { ("Standby", p.idle) },
+            ),
+            subsystem_cell(p, "Clock Guard", clock_detail, clock_state),
+        ]
+        .spacing(1),
+        rule::horizontal(1).style(theme::rule_style(p)),
+        row![
+            subsystem_cell(p, "Frozen Turkey", frozen_detail, frozen_state),
+            subsystem_cell(p, "Daemon", daemon_detail, ("Healthy", p.ok)),
+        ]
+        .spacing(1),
+    ];
 
-    container(body).width(Length::Fill).padding(16).style(theme::card_style).into()
+    column![head, container(grid).width(Length::Fill).style(theme::list_container_style(p))]
+        .spacing(10)
+        .width(Length::Fill)
+        .into()
 }
 
-fn subsystem_header<'a>(title: &'a str, badge: Element<'a, Message>) -> Element<'a, Message> {
-    row![text(title).size(16).color(theme::TEXT_PRIMARY), space::horizontal(), badge].align_y(Alignment::Center).into()
+fn browser_summary(status: &DaemonStatus) -> (String, bool) {
+    let hb_count = status.browser_enforcer.active_heartbeats.len();
+    let healthy_count = status.browser_enforcer.active_heartbeats.iter().filter(|h| h.healthy).count();
+    let detail = if hb_count == 0 {
+        format!("{} managed browser(s) · no heartbeat", status.browser_enforcer.managed_browsers.len())
+    } else {
+        format!("{healthy_count}/{hb_count} extension heartbeat(s) healthy")
+    };
+    (detail, status.browser_enforcer.policy_active || healthy_count > 0)
 }
 
-fn active_badge<'a>(active: bool) -> Element<'a, Message> {
-    if active { pill_badge("Active", theme::GREEN_ACTIVE) } else { pill_badge("Inactive", theme::SLATE_DISABLED) }
+fn app_enforcer_detail(status: &DaemonStatus) -> String {
+    match status.app_enforcer.kind {
+        AppEnforcerKind::None => "Disabled".to_owned(),
+        AppEnforcerKind::Fanotify => format!("fanotify · {} blocked execs", status.app_enforcer.blocked_exec_count),
+        AppEnforcerKind::ProcConnector => {
+            format!("proc_connector · {} blocked execs", status.app_enforcer.blocked_exec_count)
+        }
+        AppEnforcerKind::MacosProcessMonitor | AppEnforcerKind::WindowsProcessMonitor => {
+            format!("Process monitor · {} blocked", status.app_enforcer.blocked_exec_count)
+        }
+    }
+}
+
+fn active_state(p: Palette, active: bool) -> (&'static str, Color) {
+    if active { ("Active", p.ok) } else { ("Standby", p.idle) }
+}
+
+fn subsystem_cell<'a>(p: Palette, name: &'a str, detail: String, state: (&'static str, Color)) -> Element<'a, Message> {
+    row![
+        theme::status_dot(7.0, state.1),
+        column![
+            text(name).size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            text(detail).size(11).color(p.text_muted),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        text(state.0).size(12).font(theme::FONT_MEDIUM).color(state.1),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .padding([13, 16])
+    .into()
 }
