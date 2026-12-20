@@ -238,11 +238,13 @@ mod tests {
             blocked: true,
             matched_blocks: vec![block_id],
             matched_block_names: vec!["Focus".to_owned()],
+            allowance_remaining_secs: None,
         };
         let url_resp_json = serde_json::to_value(&url_resp).unwrap();
         assert_eq!(url_resp_json["kind"], "url_check");
         assert_eq!(url_resp_json["blocked"], true);
         assert_eq!(url_resp_json["matched_block_names"], serde_json::json!(["Focus"]));
+        assert!(url_resp_json.get("allowance_remaining_secs").is_none());
         let url_resp_round: Response = serde_json::from_value(url_resp_json).unwrap();
         assert_eq!(url_resp_round, url_resp);
 
@@ -532,7 +534,16 @@ mod tests {
         };
 
         let responses = [
-            Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![block_id] },
+            Response::UsageRecorded {
+                recorded_secs: 30,
+                triggered_blocks: vec![block_id],
+                allowance_remaining_secs: None,
+            },
+            Response::UsageRecorded {
+                recorded_secs: 30,
+                triggered_blocks: vec![],
+                allowance_remaining_secs: Some(720),
+            },
             Response::DailyReport(report.clone()),
             Response::UsageRange { reports: vec![report] },
             Response::Allowances { allowances: vec![allowance.clone()] },
@@ -620,6 +631,27 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy_allowance.count_background);
+
+        let usage_none =
+            Response::UsageRecorded { recorded_secs: 15, triggered_blocks: vec![], allowance_remaining_secs: None };
+        let usage_none_json = serde_json::to_value(&usage_none).unwrap();
+        assert!(usage_none_json.get("allowance_remaining_secs").is_none());
+        let legacy_usage: Response = serde_json::from_value(serde_json::json!({
+            "kind": "usage_recorded",
+            "recorded_secs": 15,
+            "triggered_blocks": []
+        }))
+        .unwrap();
+        assert_eq!(legacy_usage, usage_none);
+
+        let usage_some = Response::UsageRecorded {
+            recorded_secs: 15,
+            triggered_blocks: vec![],
+            allowance_remaining_secs: Some(720),
+        };
+        let usage_some_json = serde_json::to_value(&usage_some).unwrap();
+        assert_eq!(usage_some_json["allowance_remaining_secs"], 720);
+        assert_eq!(serde_json::from_value::<Response>(usage_some_json).unwrap(), usage_some);
     }
 
     #[test]
@@ -699,5 +731,38 @@ mod tests {
         let minimal_val = serde_json::to_value(&minimal).unwrap();
         assert!(minimal_val.get("foreground_target").is_none());
         assert!(minimal_val["targets"][0].get("url").is_none());
+    }
+
+    #[test]
+    fn url_check_allowance_remaining_serde_compat() {
+        let with_remaining = Response::UrlCheck {
+            url: "https://reddit.com/".to_owned(),
+            blocked: false,
+            matched_blocks: vec![],
+            matched_block_names: vec![],
+            allowance_remaining_secs: Some(720),
+        };
+        let with_remaining_json = serde_json::to_value(&with_remaining).unwrap();
+        assert_eq!(with_remaining_json["allowance_remaining_secs"], 720);
+        assert_eq!(serde_json::from_value::<Response>(with_remaining_json).unwrap(), with_remaining);
+
+        let legacy: Response = serde_json::from_value(serde_json::json!({
+            "kind": "url_check",
+            "url": "https://reddit.com/",
+            "blocked": false,
+            "matched_blocks": [],
+            "matched_block_names": []
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy,
+            Response::UrlCheck {
+                url: "https://reddit.com/".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: None,
+            }
+        );
     }
 }
