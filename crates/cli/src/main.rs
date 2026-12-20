@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use bastion_core::schedule::parse_slots;
 use bastion_core::{
     AllowanceStatus, AppRule, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport, FrozenMode, Mode,
-    Schedule, UsageKind, WebRule,
+    RefillPeriod, Schedule, UsageKind, WebRule,
 };
 use bastion_ipc::{
     AppAllowanceTrackingMode, AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus,
@@ -279,10 +279,13 @@ enum BlockAction {
         /// Create the block in disabled state.
         #[arg(long)]
         disabled: bool,
-        /// Optional daily time allowance before enforcement engages (e.g. 30m, 1h).
+        /// Optional time allowance before enforcement engages (e.g. 30m, 1h, 2d).
         #[arg(long, value_name = "DUR")]
         allowance: Option<String>,
-        /// Count background/unfocused tabs and apps toward the daily allowance (requires `--allowance`).
+        /// Allowance refill period: `daily`, `weekly`, `rolling:<DUR>`, or `session` (requires `--allowance`).
+        #[arg(long, value_name = "PERIOD")]
+        allowance_period: Option<String>,
+        /// Count background/unfocused tabs and apps toward the allowance (requires `--allowance`).
         #[arg(long)]
         count_background: bool,
         /// Work interval duration for periodic breaks (requires `--break-duration`).
@@ -527,6 +530,7 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
             schedule_lock,
             disabled,
             allowance,
+            allowance_period,
             count_background,
             break_work,
             break_duration,
@@ -540,6 +544,7 @@ async fn dispatch_block(client: &mut Client, action: BlockAction) -> Result<Resp
                 schedule_lock,
                 disabled,
                 allowance.as_deref(),
+                allowance_period.as_deref(),
                 count_background,
                 break_work.as_deref(),
                 break_duration.as_deref(),
@@ -587,6 +592,7 @@ fn build_block_add_settings(
     schedule_lock: bool,
     disabled: bool,
     allowance: Option<&str>,
+    allowance_period: Option<&str>,
     count_background: bool,
     break_work: Option<&str>,
     break_duration: Option<&str>,
@@ -611,8 +617,20 @@ fn build_block_add_settings(
     if count_background && allowance.is_none() {
         bail!("--count-background requires --allowance");
     }
+    if allowance_period.is_some() && allowance.is_none() {
+        bail!("--allowance-period requires --allowance");
+    }
     let allowance = match allowance {
-        Some(dur) => Some(DailyAllowance { daily_limit_secs: parse_duration_u32(dur)?, count_background }),
+        Some(dur) => {
+            let refill_period = match allowance_period {
+                Some(period) => parse_refill_period(period)?,
+                None => RefillPeriod::Daily,
+            };
+            let cfg = DailyAllowance { daily_limit_secs: parse_duration_u32(dur)?, count_background, refill_period };
+            cfg.validate()
+                .with_context(|| format!("invalid allowance for period `{}`", format_refill_period(refill_period)))?;
+            Some(cfg)
+        }
         None => None,
     };
     let breaks = match (break_work, break_duration) {
@@ -755,6 +773,48 @@ fn parse_duration_secs(input: &str) -> Result<i64> {
 fn parse_duration_u32(input: &str) -> Result<u32> {
     let secs = parse_duration_secs(input)?;
     u32::try_from(secs).with_context(|| format!("duration `{input}` ({secs}s) is out of range"))
+}
+
+fn parse_refill_period(input: &str) -> Result<RefillPeriod> {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "daily" => Ok(RefillPeriod::Daily),
+        "weekly" => Ok(RefillPeriod::Weekly),
+        "session" | "per-block-session" | "per_block_session" => Ok(RefillPeriod::PerBlockSession),
+        _ => {
+            if let Some(dur) = lower.strip_prefix("rolling:") {
+                let window_secs = parse_duration_u32(dur)
+                    .with_context(|| format!("invalid rolling window duration `{dur}` in `{input}`"))?;
+                let period = RefillPeriod::RollingWindow { window_secs };
+                period.validate().with_context(|| format!("invalid rolling window `{input}`"))?;
+                Ok(period)
+            } else {
+                bail!("invalid allowance period `{input}` (expected daily, weekly, rolling:<DUR>, or session)")
+            }
+        }
+    }
+}
+
+fn format_window_compact(secs: u32) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_refill_period(period: RefillPeriod) -> String {
+    match period {
+        RefillPeriod::Daily => "daily".to_owned(),
+        RefillPeriod::Weekly => "weekly".to_owned(),
+        RefillPeriod::RollingWindow { window_secs } => format!("rolling {}", format_window_compact(window_secs)),
+        RefillPeriod::PerBlockSession => "per-session".to_owned(),
+    }
 }
 
 fn print_response(response: &Response, json: bool) {
@@ -1081,7 +1141,8 @@ fn format_block(b: &BlockInfo) -> String {
         lines.push(format!("allowance:     {}", format_allowance_summary(allowance)));
     } else if let Some(cfg) = &b.settings.allowance {
         let suffix = if cfg.count_background { " [counts background]" } else { "" };
-        lines.push(format!("allowance:     {}s daily limit{suffix}", cfg.daily_limit_secs));
+        let period = format_refill_period(cfg.refill_period);
+        lines.push(format!("allowance:     {}s ({period}){suffix}", cfg.daily_limit_secs));
     }
     if let Some(brk) = &b.break_status {
         lines.push(format!(
@@ -1107,7 +1168,8 @@ fn format_block(b: &BlockInfo) -> String {
 fn format_allowance_summary(a: &AllowanceStatus) -> String {
     let state = if a.exhausted { "exhausted".to_owned() } else { format!("{}s remaining", a.remaining_secs) };
     let suffix = if a.count_background { " [counts background]" } else { "" };
-    format!("{}s / {}s ({state}){suffix}", a.used_secs, a.daily_limit_secs)
+    let period = format_refill_period(a.refill_period);
+    format!("{}s / {}s [{period}] ({state}){suffix}", a.used_secs, a.daily_limit_secs)
 }
 
 fn format_break_summary(b: &BreakStatus) -> String {
@@ -1538,6 +1600,7 @@ mod tests {
                     schedule_lock,
                     disabled,
                     allowance,
+                    allowance_period,
                     count_background,
                     break_work,
                     break_duration,
@@ -1555,6 +1618,7 @@ mod tests {
             schedule_lock,
             disabled,
             allowance.as_deref(),
+            allowance_period.as_deref(),
             count_background,
             break_work.as_deref(),
             break_duration.as_deref(),
@@ -1578,7 +1642,14 @@ mod tests {
             "5m",
         ])
         .unwrap();
-        assert_eq!(settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
+        assert_eq!(
+            settings.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::Daily
+            })
+        );
         assert_eq!(settings.breaks, Some(BreakConfig { work_secs: 1500, break_secs: 300 }));
 
         let bg_settings = parse_block_add(&[
@@ -1593,7 +1664,10 @@ mod tests {
             "--count-background",
         ])
         .unwrap();
-        assert_eq!(bg_settings.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: true }));
+        assert_eq!(
+            bg_settings.allowance,
+            Some(DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: RefillPeriod::Daily })
+        );
 
         let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--count-background"]).unwrap_err();
         assert!(err.to_string().contains("--count-background requires --allowance"));
@@ -1603,6 +1677,92 @@ mod tests {
 
         let err = parse_block_add(&["bastionctl", "block", "add", "focus", "--break-duration", "5m"]).unwrap_err();
         assert!(err.to_string().contains("--break-work") && err.to_string().contains("--break-duration"));
+    }
+
+    #[test]
+    fn parses_block_add_allowance_refill_periods_and_rejects_invalid() {
+        let err =
+            parse_block_add(&["bastionctl", "block", "add", "focus", "--allowance-period", "weekly"]).unwrap_err();
+        assert!(err.to_string().contains("--allowance-period requires --allowance"));
+
+        let weekly = parse_block_add(&[
+            "bastionctl",
+            "block",
+            "add",
+            "weekly-block",
+            "--allowance",
+            "2d",
+            "--allowance-period",
+            "Weekly",
+        ])
+        .unwrap();
+        assert_eq!(
+            weekly.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 2 * 86_400,
+                count_background: false,
+                refill_period: RefillPeriod::Weekly,
+            })
+        );
+
+        let rolling = parse_block_add(&[
+            "bastionctl",
+            "block",
+            "add",
+            "rolling-block",
+            "--allowance",
+            "30m",
+            "--allowance-period",
+            "rolling:2h",
+        ])
+        .unwrap();
+        assert_eq!(
+            rolling.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::RollingWindow { window_secs: 7200 },
+            })
+        );
+
+        for alias in ["session", "per-block-session", "per_block_session", "SESSION"] {
+            let sess = parse_block_add(&[
+                "bastionctl",
+                "block",
+                "add",
+                "session-block",
+                "--allowance",
+                "1h",
+                "--allowance-period",
+                alias,
+            ])
+            .unwrap();
+            assert_eq!(
+                sess.allowance,
+                Some(DailyAllowance {
+                    daily_limit_secs: 3600,
+                    count_background: false,
+                    refill_period: RefillPeriod::PerBlockSession,
+                })
+            );
+        }
+
+        for bad in ["monthly", "rolling:0s", "rolling:8d", "rolling:abc"] {
+            assert!(
+                parse_block_add(&[
+                    "bastionctl",
+                    "block",
+                    "add",
+                    "bad-period",
+                    "--allowance",
+                    "10m",
+                    "--allowance-period",
+                    bad,
+                ])
+                .is_err(),
+                "expected `{bad}` to fail"
+            );
+        }
     }
 
     #[test]
@@ -1760,6 +1920,7 @@ mod tests {
             remaining_secs: 1200,
             exhausted: false,
             count_background: false,
+            refill_period: RefillPeriod::Daily,
         };
         let allowance_exhausted = AllowanceStatus {
             block_id: Uuid::from_u128(43),
@@ -1770,14 +1931,15 @@ mod tests {
             remaining_secs: 0,
             exhausted: true,
             count_background: true,
+            refill_period: RefillPeriod::RollingWindow { window_secs: 7200 },
         };
         assert_eq!(format_allowances(&[]), "No allowances configured.");
         let allowances_out = format_allowances(&[allowance_remaining.clone(), allowance_exhausted.clone()]);
         assert!(allowances_out.contains("social"));
-        assert!(allowances_out.contains("600s / 1800s (1200s remaining)"));
+        assert!(allowances_out.contains("600s / 1800s [daily] (1200s remaining)"));
         assert!(!allowances_out.lines().next().unwrap().contains("[counts background]"));
         assert!(allowances_out.contains("video"));
-        assert!(allowances_out.contains("600s / 600s (exhausted) [counts background]"));
+        assert!(allowances_out.contains("600s / 600s [rolling 2h] (exhausted) [counts background]"));
 
         let brk = BreakStatus {
             block_id: id,
@@ -1796,7 +1958,11 @@ mod tests {
         assert_eq!(format_break_status(&brk), breaks_out);
 
         let mut settings = BlockSettings::new("social");
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        settings.allowance = Some(DailyAllowance {
+            daily_limit_secs: 1800,
+            count_background: false,
+            refill_period: RefillPeriod::Daily,
+        });
         settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
         let block_info = BlockInfo {
             id,
@@ -1808,14 +1974,18 @@ mod tests {
             break_status: Some(brk),
         };
         let list_out = format_block_list(std::slice::from_ref(&block_info));
-        assert!(list_out.contains("allowance: 600s / 1800s (1200s remaining)"));
+        assert!(list_out.contains("allowance: 600s / 1800s [daily] (1200s remaining)"));
         assert!(list_out.contains("break: break (240s remaining)"));
         let detail_out = format_block(&block_info);
-        assert!(detail_out.contains("allowance:     600s / 1800s (1200s remaining)"));
+        assert!(detail_out.contains("allowance:     600s / 1800s [daily] (1200s remaining)"));
         assert!(detail_out.contains("breaks:        break (240s remaining) (work=1500s, break=300s)"));
 
         let mut bg_settings = BlockSettings::new("video");
-        bg_settings.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: true });
+        bg_settings.allowance = Some(DailyAllowance {
+            daily_limit_secs: 600,
+            count_background: true,
+            refill_period: RefillPeriod::RollingWindow { window_secs: 7200 },
+        });
         let bg_block = BlockInfo {
             id: Uuid::from_u128(43),
             settings: bg_settings.clone(),
@@ -1827,7 +1997,7 @@ mod tests {
         };
         assert!(format_block(&bg_block).contains("[counts background]"));
         let bg_block_no_status = BlockInfo { allowance_status: None, ..bg_block };
-        assert!(format_block(&bg_block_no_status).contains("allowance:     600s daily limit [counts background]"));
+        assert!(format_block(&bg_block_no_status).contains("allowance:     600s (rolling 2h) [counts background]"));
     }
 
     #[test]

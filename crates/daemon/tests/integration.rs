@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use bastion_core::schedule::MINUTES_PER_DAY;
 use bastion_core::{
-    Block, BlockSettings, BreakConfig, BreakPhase, DailyAllowance, FrozenError, FrozenMode, FrozenSession, Lock, Mode,
-    PolicyError, Schedule, StatsError, TimeSlot, UsageEntry, UsageKind, Weakening, Weekday, format_local_date,
+    Block, BlockSettings, BreakConfig, BreakPhase, DailyAllowance, FrozenError, FrozenMode, FrozenSession, Lock,
+    MAX_WEEKLY_SECS, Mode, PolicyError, RefillPeriod, Schedule, StatsError, TimeSlot, UsageEntry, UsageKind, Weakening,
+    Weekday, format_local_date,
 };
 use bastion_ipc::{
     ApiError, AppEnforcerKind, BrowserKind, Client, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response,
@@ -1782,7 +1783,8 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
 
     let mut settings = BlockSettings::new("social-allowance");
     settings.web_rules = vec!["reddit.com".parse().unwrap()];
-    settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+    settings.allowance =
+        Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
     let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
     let initial_allowance = created.allowance_status.expect("allowance status on BlockInfo");
     assert_eq!(initial_allowance.daily_limit_secs, 60);
@@ -2020,7 +2022,8 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
     // 1. Block with allowance + breaks, locked with a timer.
     let mut settings = BlockSettings::new("guarded");
     settings.web_rules = vec!["reddit.com".parse().unwrap()];
-    settings.allowance = Some(DailyAllowance { daily_limit_secs: 120, count_background: false });
+    settings.allowance =
+        Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Daily });
     settings.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
     let created = expect_block(
         client
@@ -2031,7 +2034,8 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Increasing daily_limit_secs weakens enforcement -> rejected.
     let mut higher_allowance = created.settings.clone();
-    higher_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 180, count_background: false });
+    higher_allowance.allowance =
+        Some(DailyAllowance { daily_limit_secs: 180, count_background: false, refill_period: RefillPeriod::Daily });
     let resp = client
         .call(&Request::UpdateBlock {
             id: created.id,
@@ -2062,7 +2066,8 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Tightening allowance (lower limit) and breaks (longer work, shorter break) -> accepted.
     let mut tightened = created.settings.clone();
-    tightened.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+    tightened.allowance =
+        Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
     tightened.breaks = Some(BreakConfig { work_secs: 1800, break_secs: 180 });
     let updated = expect_block(
         client
@@ -2098,7 +2103,8 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     // Re-adding allowance or breaks on a locked strict block is weakening -> rejected.
     let mut add_allowance = strict_block.settings.clone();
-    add_allowance.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
+    add_allowance.allowance =
+        Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily });
     let resp = client
         .call(&Request::UpdateBlock { id: created.id, settings: add_allowance, lock: None, proof: ClientProof::None })
         .await
@@ -2125,4 +2131,191 @@ async fn locked_block_rejects_allowance_and_break_weakening_and_allows_tightenin
 
     drop(client);
     daemon.stop_gracefully().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering rolling window, locked carryover, and session persistence"
+)]
+async fn flexible_allowance_refill_windows_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    std::fs::write(&hosts_file, "127.0.0.1 localhost\n").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-refill-e2e"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--window-tracker", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    // RollingWindow block that exhausts in 2s and refills after 2s.
+    let mut rolling_settings = BlockSettings::new("rolling-e2e");
+    rolling_settings.web_rules = vec!["news.example".parse().unwrap()];
+    rolling_settings.allowance = Some(DailyAllowance {
+        daily_limit_secs: 2,
+        count_background: false,
+        refill_period: RefillPeriod::RollingWindow { window_secs: 2 },
+    });
+    let rolling =
+        expect_block(client.call(&Request::CreateBlock { settings: rolling_settings, lock: None }).await.unwrap());
+    assert_eq!(
+        rolling.allowance_status.as_ref().map(|a| a.refill_period),
+        Some(RefillPeriod::RollingWindow { window_secs: 2 })
+    );
+
+    // Exhaust rolling window.
+    let resp = client
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "news.example".to_owned(),
+            url: None,
+            duration_secs: 2,
+            background: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(resp, Response::UsageRecorded { triggered_blocks, .. } if triggered_blocks == vec![rolling.id]));
+
+    let Response::DomainCheck { blocked, .. } =
+        client.call(&Request::CheckDomain { host: "news.example".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(blocked);
+
+    // Wait for rolling window expiry and schedule ticker wake-up.
+    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+    let Response::DomainCheck { blocked, .. } =
+        client.call(&Request::CheckDomain { host: "news.example".to_owned() }).await.unwrap()
+    else {
+        panic!("expected DomainCheck");
+    };
+    assert!(!blocked);
+
+    // Locked Daily block: reject weakening transition, allow tightening transition with usage carryover.
+    let mut locked_settings = BlockSettings::new("locked-refill");
+    locked_settings.web_rules = vec!["social.example".parse().unwrap()];
+    locked_settings.allowance =
+        Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Daily });
+    let locked = expect_block(
+        client
+            .call(&Request::CreateBlock {
+                settings: locked_settings,
+                lock: Some(LockSpec::Timer { duration_secs: 3600 }),
+            })
+            .await
+            .unwrap(),
+    );
+
+    let _ = client
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "social.example".to_owned(),
+            url: None,
+            duration_secs: 45,
+            background: false,
+        })
+        .await
+        .unwrap();
+
+    let mut weaken = locked.settings.clone();
+    weaken.allowance = Some(DailyAllowance {
+        daily_limit_secs: 120,
+        count_background: false,
+        refill_period: RefillPeriod::RollingWindow { window_secs: 3600 },
+    });
+    let resp = client
+        .call(&Request::UpdateBlock { id: locked.id, settings: weaken, lock: None, proof: ClientProof::None })
+        .await
+        .unwrap();
+    assert_eq!(expect_rejected(resp), Weakening::AllowanceWeakened);
+
+    let mut tighten = locked.settings.clone();
+    tighten.allowance =
+        Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Weekly });
+    let weekly = expect_block(
+        client
+            .call(&Request::UpdateBlock { id: locked.id, settings: tighten, lock: None, proof: ClientProof::None })
+            .await
+            .unwrap(),
+    );
+    let weekly_status = weekly.allowance_status.expect("weekly allowance status");
+    assert_eq!(weekly_status.refill_period, RefillPeriod::Weekly);
+    assert!(weekly_status.date.starts_with("week:"));
+    assert_eq!(weekly_status.used_secs, 45);
+    assert_eq!(weekly_status.remaining_secs, 75);
+
+    // Tighten Weekly -> RollingWindow(7d) preserves used_secs.
+    let mut tighten_rolling = weekly.settings.clone();
+    tighten_rolling.allowance = Some(DailyAllowance {
+        daily_limit_secs: 120,
+        count_background: false,
+        refill_period: RefillPeriod::RollingWindow { window_secs: MAX_WEEKLY_SECS },
+    });
+    let rolling_7d = expect_block(
+        client
+            .call(&Request::UpdateBlock {
+                id: locked.id,
+                settings: tighten_rolling,
+                lock: None,
+                proof: ClientProof::None,
+            })
+            .await
+            .unwrap(),
+    );
+    let rolling_status = rolling_7d.allowance_status.expect("rolling 7d allowance status");
+    assert_eq!(rolling_status.refill_period, RefillPeriod::RollingWindow { window_secs: MAX_WEEKLY_SECS });
+    assert_eq!(rolling_status.used_secs, 45);
+
+    // PerBlockSession block persists its session anchor across daemon restart.
+    let mut session_settings = BlockSettings::new("session-e2e");
+    session_settings.web_rules = vec!["video.example".parse().unwrap()];
+    session_settings.allowance = Some(DailyAllowance {
+        daily_limit_secs: 60,
+        count_background: false,
+        refill_period: RefillPeriod::PerBlockSession,
+    });
+    let session_block =
+        expect_block(client.call(&Request::CreateBlock { settings: session_settings, lock: None }).await.unwrap());
+    let first_session_key = session_block.allowance_status.expect("session status").date;
+    assert!(first_session_key.starts_with("session:"));
+
+    let _ = client
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "video.example".to_owned(),
+            url: None,
+            duration_secs: 60,
+            background: false,
+        })
+        .await
+        .unwrap();
+
+    drop(client);
+    daemon.stop_gracefully().await;
+
+    let daemon2 = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-refill-e2e-2"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--window-tracker", "none"],
+    )
+    .await;
+    let mut client2 = Client::connect(&socket).await.unwrap();
+    let Response::Allowances { allowances } = client2.call(&Request::GetAllowances).await.unwrap() else {
+        panic!("expected Allowances");
+    };
+    let persisted = allowances.into_iter().find(|a| a.block_id == session_block.id).expect("session block present");
+    assert_eq!(persisted.date, first_session_key);
+    assert_eq!(persisted.used_secs, 60);
+    assert!(persisted.exhausted);
+
+    drop(client2);
+    daemon2.stop_gracefully().await;
 }

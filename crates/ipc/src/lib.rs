@@ -459,8 +459,8 @@ mod tests {
     #[expect(clippy::too_many_lines, reason = "comprehensive serde round-trip test")]
     fn stats_allowance_and_break_serde_round_trip() {
         use bastion_core::{
-            AllowanceStatus, Block, BlockSettings, BreakPhase, BreakStatus, Context, DailyReport, StatsError,
-            UsageEntry, UsageKind,
+            AllowanceStatus, Block, BlockSettings, BreakPhase, BreakStatus, Context, DailyReport, RefillPeriod,
+            StatsError, UsageEntry, UsageKind,
         };
         use jiff::civil::date;
 
@@ -522,6 +522,7 @@ mod tests {
             remaining_secs: 1680,
             exhausted: false,
             count_background: true,
+            refill_period: RefillPeriod::Daily,
         };
         let break_status = BreakStatus {
             block_id,
@@ -585,7 +586,11 @@ mod tests {
         assert_eq!(legacy_info.break_status, None);
         assert_eq!(
             legacy_info.settings.allowance,
-            Some(bastion_core::DailyAllowance { daily_limit_secs: 1800, count_background: false })
+            Some(bastion_core::DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::Daily,
+            })
         );
 
         let create_bg: Request = serde_json::from_value(serde_json::json!({
@@ -614,7 +619,11 @@ mod tests {
             Request::CreateBlock { settings, .. } => {
                 assert_eq!(
                     settings.allowance,
-                    Some(bastion_core::DailyAllowance { daily_limit_secs: 900, count_background: false })
+                    Some(bastion_core::DailyAllowance {
+                        daily_limit_secs: 900,
+                        count_background: false,
+                        refill_period: RefillPeriod::Daily,
+                    })
                 );
             }
             other => panic!("unexpected request: {other:?}"),
@@ -631,6 +640,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy_allowance.count_background);
+        assert_eq!(legacy_allowance.refill_period, RefillPeriod::Daily);
 
         let usage_none =
             Response::UsageRecorded { recorded_secs: 15, triggered_blocks: vec![], allowance_remaining_secs: None };
@@ -764,5 +774,62 @@ mod tests {
                 allowance_remaining_secs: None,
             }
         );
+    }
+
+    #[test]
+    fn refill_period_serde_round_trip_and_legacy_defaults() {
+        use bastion_core::{AllowanceStatus, BlockSettings, DailyAllowance, RefillPeriod};
+
+        let block_id = Uuid::from_u128(123);
+        let periods = [
+            RefillPeriod::Daily,
+            RefillPeriod::Weekly,
+            RefillPeriod::RollingWindow { window_secs: 7200 },
+            RefillPeriod::PerBlockSession,
+        ];
+
+        for period in periods {
+            let mut settings = BlockSettings::new("Flexible");
+            settings.allowance =
+                Some(DailyAllowance { daily_limit_secs: 1800, count_background: false, refill_period: period });
+            let settings_val = serde_json::to_value(&settings).unwrap();
+            let settings_round: BlockSettings = serde_json::from_value(settings_val).unwrap();
+            assert_eq!(settings_round, settings);
+
+            let status = AllowanceStatus {
+                block_id,
+                block_name: "Flexible".to_owned(),
+                date: "2026-12-20".to_owned(),
+                daily_limit_secs: 1800,
+                used_secs: 300,
+                remaining_secs: 1500,
+                exhausted: false,
+                count_background: false,
+                refill_period: period,
+            };
+            let status_val = serde_json::to_value(&status).unwrap();
+            let status_round: AllowanceStatus = serde_json::from_value(status_val).unwrap();
+            assert_eq!(status_round, status);
+        }
+
+        let legacy_settings: BlockSettings = serde_json::from_value(serde_json::json!({
+            "name": "Legacy",
+            "enabled": true,
+            "allowance": { "daily_limit_secs": 900 }
+        }))
+        .unwrap();
+        assert_eq!(legacy_settings.allowance.unwrap().refill_period, RefillPeriod::Daily);
+
+        let legacy_status: AllowanceStatus = serde_json::from_value(serde_json::json!({
+            "block_id": block_id,
+            "block_name": "Legacy",
+            "date": "2026-12-20",
+            "daily_limit_secs": 900,
+            "used_secs": 0,
+            "remaining_secs": 900,
+            "exhausted": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_status.refill_period, RefillPeriod::Daily);
     }
 }

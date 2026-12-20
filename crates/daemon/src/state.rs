@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bastion_core::{
     AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, FrozenError, FrozenMode,
-    FrozenSession, Lock, LockError, PolicySnapshot, Proof, RuntimeBlockState, UsageKind, check_change, evaluate_break,
-    format_local_date, normalize_app_target, normalize_site_target, rules::normalize_host, validate_date,
-    validate_usage_duration,
+    FrozenSession, Lock, LockError, PolicySnapshot, Proof, RefillPeriod, RuntimeBlockState, UsageKind, check_change,
+    evaluate_break, format_local_date, format_local_week_key, format_session_key, normalize_app_target,
+    normalize_site_target, rules::normalize_host, validate_date, validate_usage_duration,
 };
 use bastion_ipc::{
     ApiError, AppAllowanceTrackingMode, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION,
@@ -44,6 +44,7 @@ pub struct DaemonState {
     challenges: HashMap<Uuid, PendingChallenge>,
     allowance_date: String,
     allowance_usage: HashMap<BlockId, u32>,
+    allowance_sessions: HashMap<BlockId, Timestamp>,
     break_anchors: HashMap<BlockId, Timestamp>,
     store: Store,
     boot_id: String,
@@ -88,8 +89,33 @@ impl DaemonState {
             store.save_clock_anchor(&clock.persisted_anchor())?;
         }
         let now = clock.effective_now();
-        let today = format_local_date(clock.effective_local());
+        let local = clock.effective_local();
+        let today = format_local_date(local);
         let allowance_usage = store.load_allowance_usage(&today)?;
+        let mut allowance_sessions = store.load_allowance_sessions()?;
+        let mut stale_sessions = Vec::new();
+        for &id in allowance_sessions.keys() {
+            let still_active_session = blocks.get(&id).is_some_and(|block| {
+                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                    && block.is_active(local)
+            });
+            if !still_active_session {
+                stale_sessions.push(id);
+            }
+        }
+        for id in stale_sessions {
+            allowance_sessions.remove(&id);
+            store.delete_allowance_session(id)?;
+        }
+        for (&id, block) in &blocks {
+            if block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                && block.is_active(local)
+                && !allowance_sessions.contains_key(&id)
+            {
+                store.save_allowance_session(id, now)?;
+                allowance_sessions.insert(id, now);
+            }
+        }
         let mut break_anchors = store.load_break_anchors()?;
         for (&id, block) in &blocks {
             if block.settings.breaks.is_some() && !break_anchors.contains_key(&id) {
@@ -103,6 +129,7 @@ impl DaemonState {
             challenges: HashMap::new(),
             allowance_date: today,
             allowance_usage,
+            allowance_sessions,
             break_anchors,
             store,
             boot_id,
@@ -152,14 +179,148 @@ impl DaemonState {
     pub fn ensure_current_allowance_date(&mut self) -> String {
         let today = format_local_date(self.clock.effective_local());
         self.ensure_allowance_date(&today);
+        self.sync_allowance_sessions();
         today
     }
 
-    fn allowance_used_for(&self, block_id: BlockId, today: &str) -> u32 {
-        if self.allowance_date == today { self.allowance_usage.get(&block_id).copied().unwrap_or(0) } else { 0 }
+    pub fn sync_allowance_sessions(&mut self) {
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let mut to_remove = Vec::new();
+        for &id in self.allowance_sessions.keys() {
+            let active_session = self.blocks.get(&id).is_some_and(|block| {
+                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                    && block.is_active(local)
+            });
+            if !active_session {
+                to_remove.push(id);
+            }
+        }
+        for id in to_remove {
+            self.allowance_sessions.remove(&id);
+            if let Err(err) = self.store.delete_allowance_session(id) {
+                warn!(error = %err, block_id = %id, "failed to delete inactive allowance session");
+            }
+        }
+        for (&id, block) in &self.blocks {
+            if block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                && block.is_active(local)
+                && !self.allowance_sessions.contains_key(&id)
+            {
+                match self.store.save_allowance_session(id, now) {
+                    Ok(()) => {
+                        self.allowance_sessions.insert(id, now);
+                    }
+                    Err(err) => {
+                        warn!(error = %err, block_id = %id, "failed to save new allowance session");
+                    }
+                }
+            }
+        }
     }
 
-    fn allowance_remaining_secs_for_url(&self, url: &str, local: jiff::civil::DateTime, today: &str) -> Option<u32> {
+    fn allowance_used_for(&self, block: &Block, now: Timestamp, local: jiff::civil::DateTime) -> u32 {
+        let Some(allowance) = block.settings.allowance else {
+            return 0;
+        };
+        match allowance.refill_period {
+            RefillPeriod::Daily => {
+                let today = format_local_date(local);
+                if self.allowance_date == today {
+                    self.allowance_usage.get(&block.id).copied().unwrap_or(0)
+                } else {
+                    self.store.load_allowance_usage_for_block(block.id, &today).unwrap_or(0)
+                }
+            }
+            RefillPeriod::Weekly => {
+                let key = format_local_week_key(local);
+                self.store.load_allowance_usage_for_block(block.id, &key).unwrap_or(0)
+            }
+            RefillPeriod::RollingWindow { window_secs } => {
+                self.store.load_rolling_allowance_usage(block.id, now, window_secs).unwrap_or(0)
+            }
+            RefillPeriod::PerBlockSession => self.allowance_sessions.get(&block.id).map_or(0, |&started_at| {
+                let key = format_session_key(started_at);
+                self.store.load_allowance_usage_for_block(block.id, &key).unwrap_or(0)
+            }),
+        }
+    }
+
+    fn add_block_allowance_usage(
+        &mut self,
+        block_id: BlockId,
+        period: RefillPeriod,
+        now: Timestamp,
+        local: jiff::civil::DateTime,
+        duration_secs: u32,
+    ) -> Result<(u32, u32), ApiError> {
+        match period {
+            RefillPeriod::Daily => {
+                let today = format_local_date(local);
+                let prev_used = if self.allowance_date == today {
+                    self.allowance_usage.get(&block_id).copied().unwrap_or(0)
+                } else {
+                    self.store
+                        .load_allowance_usage_for_block(block_id, &today)
+                        .map_err(|e| ApiError::Internal { message: e.to_string() })?
+                };
+                let new_used = self
+                    .store
+                    .add_allowance_usage(block_id, &today, duration_secs)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                if self.allowance_date == today {
+                    self.allowance_usage.insert(block_id, new_used);
+                }
+                Ok((prev_used, new_used))
+            }
+            RefillPeriod::Weekly => {
+                let key = format_local_week_key(local);
+                let prev_used = self
+                    .store
+                    .load_allowance_usage_for_block(block_id, &key)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                let new_used = self
+                    .store
+                    .add_allowance_usage(block_id, &key, duration_secs)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                Ok((prev_used, new_used))
+            }
+            RefillPeriod::RollingWindow { window_secs } => {
+                let prev_used = self
+                    .store
+                    .load_rolling_allowance_usage(block_id, now, window_secs)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                let new_used = self
+                    .store
+                    .record_rolling_allowance_usage(block_id, now, duration_secs, window_secs)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                Ok((prev_used, new_used))
+            }
+            RefillPeriod::PerBlockSession => {
+                let started_at = if let Some(ts) = self.allowance_sessions.get(&block_id).copied() {
+                    ts
+                } else {
+                    self.store
+                        .save_allowance_session(block_id, now)
+                        .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                    self.allowance_sessions.insert(block_id, now);
+                    now
+                };
+                let key = format_session_key(started_at);
+                let prev_used = self
+                    .store
+                    .load_allowance_usage_for_block(block_id, &key)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                let new_used = self
+                    .store
+                    .add_allowance_usage(block_id, &key, duration_secs)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                Ok((prev_used, new_used))
+            }
+        }
+    }
+
+    fn allowance_remaining_secs_for_url(&self, url: &str, now: Timestamp, local: jiff::civil::DateTime) -> Option<u32> {
         self.blocks
             .values()
             .filter(|block| block.is_active(local))
@@ -168,21 +329,20 @@ impl DaemonState {
                 if !block.settings.blocks_url(url) {
                     return None;
                 }
-                let used = self.allowance_used_for(block.id, today);
+                let used = self.allowance_used_for(block, now, local);
                 (used < allowance.daily_limit_secs).then(|| allowance.daily_limit_secs.saturating_sub(used))
             })
             .min()
     }
 
     pub fn runtime_block_state(&self, ctx: &Context<'_>) -> RuntimeBlockState {
-        let today = format_local_date(ctx.local);
         let mut runtime = RuntimeBlockState::default();
         for block in self.blocks.values() {
             if !block.is_active(ctx.local) {
                 continue;
             }
             if let Some(allowance) = block.settings.allowance {
-                let used = self.allowance_used_for(block.id, &today);
+                let used = self.allowance_used_for(block, ctx.now, ctx.local);
                 if used < allowance.daily_limit_secs {
                     runtime.allowance_remaining.insert(block.id);
                 }
@@ -196,6 +356,26 @@ impl DaemonState {
             }
         }
         runtime
+    }
+
+    pub fn next_allowance_refill_delay(&self, now: Timestamp, local: jiff::civil::DateTime) -> Option<Duration> {
+        self.blocks
+            .values()
+            .filter(|block| block.is_active(local))
+            .filter_map(|block| {
+                let allowance = block.settings.allowance?;
+                let RefillPeriod::RollingWindow { window_secs } = allowance.refill_period else {
+                    return None;
+                };
+                let used = self.allowance_used_for(block, now, local);
+                if used < allowance.daily_limit_secs {
+                    return None;
+                }
+                let expiry = self.store.next_rolling_allowance_expiry(block.id, now, window_secs).ok()??;
+                let secs = (expiry - now).as_secs().max(0);
+                Some(Duration::from_secs(u64::try_from(secs).unwrap_or(0).saturating_add(1).max(1)))
+            })
+            .min()
     }
 
     pub fn next_break_transition_delay(&self, now: Timestamp, local: jiff::civil::DateTime) -> Option<Duration> {
@@ -227,19 +407,33 @@ impl DaemonState {
         Duration::from_secs(86_400u64.saturating_sub(secs_today).saturating_add(1))
     }
 
-    pub fn allowance_status_for(&self, block: &Block, today: &str) -> Option<AllowanceStatus> {
+    pub fn allowance_status_for(
+        &self,
+        block: &Block,
+        now: Timestamp,
+        local: jiff::civil::DateTime,
+    ) -> Option<AllowanceStatus> {
         let allowance = block.settings.allowance?;
-        let used_secs = self.allowance_used_for(block.id, today);
+        let used_secs = self.allowance_used_for(block, now, local);
         let remaining_secs = allowance.daily_limit_secs.saturating_sub(used_secs);
+        let date = match allowance.refill_period {
+            RefillPeriod::Daily | RefillPeriod::RollingWindow { .. } => format_local_date(local),
+            RefillPeriod::Weekly => format_local_week_key(local),
+            RefillPeriod::PerBlockSession => self
+                .allowance_sessions
+                .get(&block.id)
+                .map_or_else(|| "session:inactive".to_owned(), |&ts| format_session_key(ts)),
+        };
         Some(AllowanceStatus {
             block_id: block.id,
             block_name: block.settings.name.clone(),
-            date: today.to_owned(),
+            date,
             daily_limit_secs: allowance.daily_limit_secs,
             used_secs,
             remaining_secs,
             exhausted: used_secs >= allowance.daily_limit_secs,
             count_background: allowance.count_background,
+            refill_period: allowance.refill_period,
         })
     }
 
@@ -258,8 +452,8 @@ impl DaemonState {
         })
     }
 
-    fn make_block_info(&self, block: &Block, ctx: &Context<'_>, today: &str) -> BlockInfo {
-        let allowance_status = self.allowance_status_for(block, today);
+    fn make_block_info(&self, block: &Block, ctx: &Context<'_>) -> BlockInfo {
+        let allowance_status = self.allowance_status_for(block, ctx.now, ctx.local);
         let break_status = self.break_status_for(block, ctx.now);
         BlockInfo::from_block(block, ctx).with_runtime_status(allowance_status, break_status)
     }
@@ -597,12 +791,8 @@ impl DaemonState {
         let blocked = !blocks.is_empty();
         let matched_blocks = blocks.iter().map(|b| b.id).collect();
         let matched_block_names = blocks.iter().map(|b| b.settings.name.clone()).collect();
-        let allowance_remaining_secs = if blocked {
-            None
-        } else {
-            let today = format_local_date(ctx.local);
-            self.allowance_remaining_secs_for_url(trimmed, ctx.local, &today)
-        };
+        let allowance_remaining_secs =
+            if blocked { None } else { self.allowance_remaining_secs_for_url(trimmed, ctx.now, ctx.local) };
         Ok(Response::UrlCheck {
             url: trimmed.to_owned(),
             blocked,
@@ -841,9 +1031,10 @@ impl DaemonState {
     ) -> Result<Vec<BlockId>, ApiError> {
         validate_usage_duration(duration_secs)?;
         let today = self.ensure_current_allowance_date();
+        let now = self.clock.effective_now();
         let local = self.clock.effective_local();
 
-        let mut matching_blocks: Vec<(BlockId, u32)> = Vec::new();
+        let mut matching_blocks: Vec<(BlockId, u32, RefillPeriod)> = Vec::new();
         let mut matched_targets = std::collections::BTreeSet::new();
 
         for block in self.blocks.values() {
@@ -869,10 +1060,10 @@ impl DaemonState {
                 }
             }
             if block_matched {
-                matching_blocks.push((block.id, allowance.daily_limit_secs));
+                matching_blocks.push((block.id, allowance.daily_limit_secs, allowance.refill_period));
             }
         }
-        matching_blocks.sort_by_key(|(id, _)| *id);
+        matching_blocks.sort_by_key(|(id, _, _)| *id);
 
         for target in matched_targets {
             self.store
@@ -881,13 +1072,9 @@ impl DaemonState {
         }
 
         let mut triggered_blocks = Vec::new();
-        for (block_id, daily_limit_secs) in matching_blocks {
-            let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
-            let new_used = self
-                .store
-                .add_allowance_usage(block_id, &today, duration_secs)
-                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
-            self.allowance_usage.insert(block_id, new_used);
+        for (block_id, daily_limit_secs, refill_period) in matching_blocks {
+            let (prev_used, new_used) =
+                self.add_block_allowance_usage(block_id, refill_period, now, local, duration_secs)?;
             if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
                 triggered_blocks.push(block_id);
             }
@@ -1004,6 +1191,7 @@ impl DaemonState {
         }
 
         let today = self.ensure_current_allowance_date();
+        let now = self.clock.effective_now();
         let local = self.clock.effective_local();
 
         let mut excluded_blocks: HashSet<BlockId> = HashSet::new();
@@ -1026,7 +1214,7 @@ impl DaemonState {
         }
 
         let mut matched_domains: BTreeSet<String> = BTreeSet::new();
-        let mut matching_blocks: BTreeMap<BlockId, u32> = BTreeMap::new();
+        let mut matching_blocks: BTreeMap<BlockId, (u32, RefillPeriod)> = BTreeMap::new();
         for target in targets {
             let normalized_domain = normalize_site_target(&target.domain)?;
             let normalized_url = non_empty_trimmed(target.url.as_deref());
@@ -1045,7 +1233,7 @@ impl DaemonState {
                 if matches {
                     matched_any = true;
                     if !excluded_blocks.contains(&block.id) {
-                        matching_blocks.insert(block.id, allowance.daily_limit_secs);
+                        matching_blocks.insert(block.id, (allowance.daily_limit_secs, allowance.refill_period));
                     }
                 }
             }
@@ -1061,13 +1249,9 @@ impl DaemonState {
         }
 
         let mut triggered_blocks = Vec::new();
-        for (block_id, daily_limit_secs) in matching_blocks {
-            let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
-            let new_used = self
-                .store
-                .add_allowance_usage(block_id, &today, duration_secs)
-                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
-            self.allowance_usage.insert(block_id, new_used);
+        for (block_id, (daily_limit_secs, refill_period)) in matching_blocks {
+            let (prev_used, new_used) =
+                self.add_block_allowance_usage(block_id, refill_period, now, local, duration_secs)?;
             if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
                 triggered_blocks.push(block_id);
             }
@@ -1116,7 +1300,8 @@ impl DaemonState {
         today: &str,
         local: jiff::civil::DateTime,
     ) -> Result<UsageRecordOutcome, ApiError> {
-        let mut matching_blocks: Vec<(BlockId, u32)> = Vec::new();
+        let now = self.clock.effective_now();
+        let mut matching_blocks: Vec<(BlockId, u32, RefillPeriod)> = Vec::new();
         for block in self.blocks.values() {
             if !block.is_active(local) {
                 continue;
@@ -1135,10 +1320,10 @@ impl DaemonState {
                 UsageKind::App => app_identity.is_some_and(|id| block.settings.blocks_app_identity(id)),
             };
             if matches {
-                matching_blocks.push((block.id, allowance.daily_limit_secs));
+                matching_blocks.push((block.id, allowance.daily_limit_secs, allowance.refill_period));
             }
         }
-        matching_blocks.sort_by_key(|(id, _)| *id);
+        matching_blocks.sort_by_key(|(id, _, _)| *id);
 
         if !background || !matching_blocks.is_empty() {
             self.store
@@ -1147,22 +1332,18 @@ impl DaemonState {
         }
 
         if !background && kind == UsageKind::App {
-            let now = Instant::now();
-            for &(block_id, _) in &matching_blocks {
-                self.last_foreground_block_credit.insert(block_id, now);
+            let instant = Instant::now();
+            for &(block_id, _, _) in &matching_blocks {
+                self.last_foreground_block_credit.insert(block_id, instant);
             }
         }
 
-        let matched_ids: HashSet<BlockId> = matching_blocks.iter().map(|&(id, _)| id).collect();
+        let matched_ids: HashSet<BlockId> = matching_blocks.iter().map(|&(id, _, _)| id).collect();
         let mut triggered_blocks = Vec::new();
         let mut min_remaining: Option<u32> = None;
-        for (block_id, daily_limit_secs) in matching_blocks {
-            let prev_used = self.allowance_usage.get(&block_id).copied().unwrap_or(0);
-            let new_used = self
-                .store
-                .add_allowance_usage(block_id, today, duration_secs)
-                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
-            self.allowance_usage.insert(block_id, new_used);
+        for (block_id, daily_limit_secs, refill_period) in matching_blocks {
+            let (prev_used, new_used) =
+                self.add_block_allowance_usage(block_id, refill_period, now, local, duration_secs)?;
             let remaining = daily_limit_secs.saturating_sub(new_used);
             min_remaining = Some(min_remaining.map_or(remaining, |m| m.min(remaining)));
             if prev_used < daily_limit_secs && new_used >= daily_limit_secs {
@@ -1199,9 +1380,10 @@ impl DaemonState {
     }
 
     fn handle_get_allowances(&self) -> Response {
-        let today = format_local_date(self.clock.effective_local());
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
         let mut allowances: Vec<AllowanceStatus> =
-            self.blocks.values().filter_map(|b| self.allowance_status_for(b, &today)).collect();
+            self.blocks.values().filter_map(|b| self.allowance_status_for(b, now, local)).collect();
         allowances.sort_by(|a, b| a.block_name.cmp(&b.block_name).then_with(|| a.block_id.cmp(&b.block_id)));
         Response::Allowances { allowances }
     }
@@ -1227,17 +1409,15 @@ impl DaemonState {
 
     fn handle_list_blocks(&self) -> Response {
         let ctx = self.now_context();
-        let today = format_local_date(ctx.local);
-        let mut infos: Vec<BlockInfo> = self.blocks.values().map(|b| self.make_block_info(b, &ctx, &today)).collect();
+        let mut infos: Vec<BlockInfo> = self.blocks.values().map(|b| self.make_block_info(b, &ctx)).collect();
         infos.sort_by(|a, b| a.settings.name.cmp(&b.settings.name).then_with(|| a.id.cmp(&b.id)));
         Response::Blocks { blocks: infos }
     }
 
     fn handle_get_block(&self, id: BlockId) -> Result<Response, ApiError> {
         let ctx = self.now_context();
-        let today = format_local_date(ctx.local);
         let block = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?;
-        Ok(Response::Block(self.make_block_info(block, &ctx, &today)))
+        Ok(Response::Block(self.make_block_info(block, &ctx)))
     }
 
     fn handle_create_block(
@@ -1247,7 +1427,6 @@ impl DaemonState {
     ) -> Result<Response, ApiError> {
         let now = self.clock.effective_now();
         let local = self.clock.effective_local();
-        let today = format_local_date(local);
         settings.normalize();
         settings.validate()?;
         let lock = {
@@ -1260,12 +1439,20 @@ impl DaemonState {
         let block = Block { id: Uuid::new_v4(), settings, lock };
         block.validate()?;
         self.store.upsert(&block).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        if block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+            && block.is_active(local)
+        {
+            self.store
+                .save_allowance_session(block.id, now)
+                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.allowance_sessions.insert(block.id, now);
+        }
         if block.settings.breaks.is_some() {
             self.store.save_break_anchor(block.id, now).map_err(|e| ApiError::Internal { message: e.to_string() })?;
             self.break_anchors.insert(block.id, now);
         }
         let ctx = Context { now, local, boot_id: &self.boot_id };
-        let info = self.make_block_info(&block, &ctx, &today);
+        let info = self.make_block_info(&block, &ctx);
         self.blocks.insert(block.id, block);
         Ok(Response::Block(info))
     }
@@ -1280,7 +1467,6 @@ impl DaemonState {
         let current = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?.clone();
         let now = self.clock.effective_now();
         let local = self.clock.effective_local();
-        let today = format_local_date(local);
         settings.normalize();
         let proposed = {
             let ctx = Context { now, local, boot_id: &self.boot_id };
@@ -1296,6 +1482,44 @@ impl DaemonState {
         let (proposed, used_challenge) = proposed;
 
         self.store.upsert(&proposed).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+
+        // Carry over accumulated usage when switching refill periods so changing windows cannot reset usage.
+        if let (Some(old_allowance), Some(new_allowance)) = (current.settings.allowance, proposed.settings.allowance)
+            && old_allowance.refill_period != new_allowance.refill_period
+            && (new_allowance.refill_period != RefillPeriod::PerBlockSession || proposed.is_active(local))
+        {
+            let old_used = self.allowance_used_for(&current, now, local);
+            if new_allowance.refill_period == RefillPeriod::PerBlockSession
+                && proposed.is_active(local)
+                && !self.allowance_sessions.contains_key(&id)
+            {
+                self.store
+                    .save_allowance_session(id, now)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                self.allowance_sessions.insert(id, now);
+            }
+            if old_used > 0 {
+                let new_used = self.allowance_used_for(&proposed, now, local);
+                if new_used < old_used {
+                    self.add_block_allowance_usage(id, new_allowance.refill_period, now, local, old_used - new_used)?;
+                }
+            }
+        }
+
+        let needs_session =
+            proposed.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                && proposed.is_active(local);
+        if needs_session {
+            if !self.allowance_sessions.contains_key(&id) {
+                self.store
+                    .save_allowance_session(id, now)
+                    .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+                self.allowance_sessions.insert(id, now);
+            }
+        } else if self.allowance_sessions.remove(&id).is_some() {
+            self.store.delete_allowance_session(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        }
+
         match (current.settings.breaks, proposed.settings.breaks) {
             (_, Some(_)) => {
                 if current.settings.breaks != proposed.settings.breaks || !self.break_anchors.contains_key(&id) {
@@ -1314,7 +1538,7 @@ impl DaemonState {
             }
         }
         let ctx = Context { now, local, boot_id: &self.boot_id };
-        let info = self.make_block_info(&proposed, &ctx, &today);
+        let info = self.make_block_info(&proposed, &ctx);
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -1325,14 +1549,13 @@ impl DaemonState {
     fn handle_set_lock(&mut self, id: BlockId, lock_spec: LockSpec, proof: ClientProof) -> Result<Response, ApiError> {
         let current = self.blocks.get(&id).ok_or(ApiError::NotFound { id })?.clone();
         let ctx = self.now_context();
-        let today = format_local_date(ctx.local);
         let new_lock = resolve_lock(lock_spec, &ctx)?;
         let proposed = Block { id, settings: current.settings.clone(), lock: new_lock };
         let (core_proof, used_challenge) = self.resolve_proof(id, proof)?;
         check_change(&current, Some(&proposed), &ctx, &core_proof)?;
 
         self.store.upsert(&proposed).map_err(|e| ApiError::Internal { message: e.to_string() })?;
-        let info = self.make_block_info(&proposed, &ctx, &today);
+        let info = self.make_block_info(&proposed, &ctx);
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -1350,6 +1573,10 @@ impl DaemonState {
         if self.break_anchors.remove(&id).is_some() {
             self.store.delete_break_anchor(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
         }
+        if self.allowance_sessions.remove(&id).is_some() {
+            self.store.delete_allowance_session(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        }
+        self.store.delete_rolling_allowance_events(id).map_err(|e| ApiError::Internal { message: e.to_string() })?;
         if let Some(challenge_id) = used_challenge {
             self.challenges.remove(&challenge_id);
         }
@@ -1909,7 +2136,8 @@ mod tests {
         let mut allowance_settings = BlockSettings::new("social-allowance");
         allowance_settings.web_rules = vec!["reddit.com".parse().unwrap()];
         allowance_settings.app_rules = vec!["steam".parse().unwrap()];
-        allowance_settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+        allowance_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: allowance_settings, lock: None });
         let Response::Block(allowance_block) = resp else {
             panic!("expected block");
@@ -2002,7 +2230,8 @@ mod tests {
 
         let mut exe_settings = BlockSettings::new("custom-exe");
         exe_settings.app_rules = vec!["/opt/custom/launcher".parse().unwrap()];
-        exe_settings.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
+        exe_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: exe_settings, lock: None });
         let Response::Block(exe_block) = resp else {
             panic!("expected exe block");
@@ -2010,7 +2239,8 @@ mod tests {
 
         let mut flatpak_settings = BlockSettings::new("flatpak-app");
         flatpak_settings.app_rules = vec!["flatpak:com.valvesoftware.Steam".parse().unwrap()];
-        flatpak_settings.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
+        flatpak_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: flatpak_settings, lock: None });
         let Response::Block(flatpak_block) = resp else {
             panic!("expected flatpak block");
@@ -2060,7 +2290,8 @@ mod tests {
 
         let mut settings = BlockSettings::new("youtube-allowance");
         settings.web_rules = vec!["youtube.com".parse().unwrap()];
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: false });
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 600, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         assert!(matches!(resp, Response::Block(_)));
 
@@ -2083,7 +2314,8 @@ mod tests {
 
         let mut settings = BlockSettings::new("shorts-limit");
         settings.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         let Response::Block(shorts_block) = resp else {
             panic!("expected shorts block");
@@ -2156,7 +2388,8 @@ mod tests {
 
         let mut settings = BlockSettings::new("firefox-limit");
         settings.app_rules = vec!["firefox".parse().unwrap()];
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 20, count_background: false });
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 20, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         let Response::Block(block) = resp else {
             panic!("expected block");
@@ -2177,7 +2410,8 @@ mod tests {
         let (_dir, mut state) = test_state();
         let mut settings = BlockSettings::new("idle-heartbeat-limit");
         settings.app_rules = vec!["firefox".parse().unwrap()];
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         let Response::Block(block) = resp else {
             panic!("expected block");
@@ -2218,7 +2452,8 @@ mod tests {
 
         let mut settings = BlockSettings::new("steam-limit");
         settings.app_rules = vec!["steam".parse().unwrap()];
-        settings.allowance = Some(DailyAllowance { daily_limit_secs: 10, count_background: false });
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 10, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
         let Response::Block(block) = resp else {
             panic!("expected block");
@@ -2254,7 +2489,8 @@ mod tests {
 
         let mut fg_settings = BlockSettings::new("fg-only");
         fg_settings.web_rules = vec!["reddit.com".parse().unwrap()];
-        fg_settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+        fg_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: fg_settings, lock: None });
         let Response::Block(fg_block) = resp else {
             panic!("expected fg block");
@@ -2262,7 +2498,8 @@ mod tests {
 
         let mut bg_settings = BlockSettings::new("bg-enabled");
         bg_settings.web_rules = vec!["youtube.com".parse().unwrap()];
-        bg_settings.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: true });
+        bg_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: true, refill_period: RefillPeriod::Daily });
         let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: bg_settings, lock: None });
         let Response::Block(bg_block) = resp else {
             panic!("expected bg block");
@@ -2342,7 +2579,8 @@ mod tests {
         // Foreground-only web allowance does not enable background tracking.
         let mut fg_settings = BlockSettings::new("fg-web");
         fg_settings.web_rules = vec!["reddit.com".parse().unwrap()];
-        fg_settings.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: false });
+        fg_settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 600, count_background: false, refill_period: RefillPeriod::Daily });
         let _ = handle_req(&mut state, Request::CreateBlock { settings: fg_settings, lock: None });
 
         let (resp, _) = handle_req(
@@ -2358,7 +2596,8 @@ mod tests {
         // Desktop-only count_background block does not enable browser background tracking.
         let mut app_bg = BlockSettings::new("bg-app");
         app_bg.app_rules = vec!["spotify".parse().unwrap()];
-        app_bg.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: true });
+        app_bg.allowance =
+            Some(DailyAllowance { daily_limit_secs: 600, count_background: true, refill_period: RefillPeriod::Daily });
         let _ = handle_req(&mut state, Request::CreateBlock { settings: app_bg, lock: None });
 
         let (resp, _) = handle_req(
@@ -2374,7 +2613,8 @@ mod tests {
         // Active web block with count_background: true enables it.
         let mut web_bg = BlockSettings::new("bg-web");
         web_bg.web_rules = vec!["youtube.com".parse().unwrap()];
-        web_bg.allowance = Some(DailyAllowance { daily_limit_secs: 600, count_background: true });
+        web_bg.allowance =
+            Some(DailyAllowance { daily_limit_secs: 600, count_background: true, refill_period: RefillPeriod::Daily });
         let _ = handle_req(&mut state, Request::CreateBlock { settings: web_bg, lock: None });
 
         let (resp, _) = handle_req(
@@ -2447,7 +2687,8 @@ mod tests {
 
         let mut social = BlockSettings::new("Social");
         social.web_rules = vec!["youtube.com".parse().unwrap(), "reddit.com".parse().unwrap()];
-        social.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: true });
+        social.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: true, refill_period: RefillPeriod::Daily });
         let Response::Block(social_block) =
             handle_req(&mut state, Request::CreateBlock { settings: social, lock: None }).0
         else {
@@ -2456,7 +2697,8 @@ mod tests {
 
         let mut fg_only = BlockSettings::new("FgOnly");
         fg_only.web_rules = vec!["news.com".parse().unwrap()];
-        fg_only.allowance = Some(DailyAllowance { daily_limit_secs: 60, count_background: false });
+        fg_only.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Daily });
         let Response::Block(fg_block) =
             handle_req(&mut state, Request::CreateBlock { settings: fg_only, lock: None }).0
         else {
@@ -2525,7 +2767,8 @@ mod tests {
 
         let mut wide = BlockSettings::new("social-wide");
         wide.web_rules = vec!["youtube.com".parse().unwrap()];
-        wide.allowance = Some(DailyAllowance { daily_limit_secs: 120, count_background: false });
+        wide.allowance =
+            Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Daily });
         let Response::Block(_wide_block) =
             handle_req(&mut state, Request::CreateBlock { settings: wide, lock: None }).0
         else {
@@ -2534,7 +2777,8 @@ mod tests {
 
         let mut tight = BlockSettings::new("shorts-tight");
         tight.web_rules = vec!["youtube.com/shorts".parse().unwrap()];
-        tight.allowance = Some(DailyAllowance { daily_limit_secs: 45, count_background: false });
+        tight.allowance =
+            Some(DailyAllowance { daily_limit_secs: 45, count_background: false, refill_period: RefillPeriod::Daily });
         let Response::Block(tight_block) =
             handle_req(&mut state, Request::CreateBlock { settings: tight, lock: None }).0
         else {
@@ -2659,5 +2903,400 @@ mod tests {
                 allowance_remaining_secs: Some(70),
             }
         );
+    }
+
+    fn make_mock_state(db_path: &Path, boot_id: &str, base_wall: i64) -> (Arc<MockClockGuard>, DaemonState) {
+        let store = Store::open(db_path).expect("open store");
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock = Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, boot_id.to_owned(), None));
+        let state = DaemonState::load_with_config(store, boot_id.to_owned(), clock, HeartbeatConfig::default(), false)
+            .expect("load state");
+        (guard, state)
+    }
+
+    fn local_to_timestamp(date: jiff::civil::Date, hour: i8, minute: i8, second: i8) -> Timestamp {
+        jiff::tz::TimeZone::system()
+            .to_ambiguous_zoned_datetime(date.at(hour, minute, second, 0))
+            .compatible()
+            .expect("zoned")
+            .timestamp()
+    }
+
+    #[test]
+    fn weekly_allowance_persists_across_days_and_resets_monday() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("weekly.db");
+        // Wednesday 2026-12-16 12:00 local -> same week through Sunday 2026-12-20; Monday 2026-12-21 resets.
+        let wed = local_to_timestamp(jiff::civil::date(2026, 12, 16), 12, 0, 0);
+        let fri = local_to_timestamp(jiff::civil::date(2026, 12, 18), 12, 0, 0);
+        let sun = local_to_timestamp(jiff::civil::date(2026, 12, 20), 23, 59, 0);
+        let mon = local_to_timestamp(jiff::civil::date(2026, 12, 21), 0, 0, 1);
+
+        let (guard, mut state) = make_mock_state(&db_path, "boot-weekly", wed.as_second());
+        let mut settings = BlockSettings::new("weekly-social");
+        settings.web_rules = vec!["reddit.com".parse().unwrap()];
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 60, count_background: false, refill_period: RefillPeriod::Weekly });
+        let Response::Block(created) = handle_req(&mut state, Request::CreateBlock { settings, lock: None }).0 else {
+            panic!("expected block");
+        };
+        let status = created.allowance_status.expect("allowance status");
+        assert_eq!(status.refill_period, RefillPeriod::Weekly);
+        assert_eq!(status.date, "week:2026-12-14");
+
+        // Record 40s on Wednesday.
+        let _ = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 40,
+                background: false,
+            },
+        );
+
+        // Friday: still 40s used (20s left), not blocked.
+        guard.wall_secs.store(fri.as_second(), Ordering::Release);
+        guard.boottime_secs.store(100 + (fri.as_second() - wed.as_second()), Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://reddit.com/".to_owned() });
+        assert!(matches!(resp, Response::UrlCheck { blocked: false, allowance_remaining_secs: Some(20), .. }));
+
+        // Exhaust on Friday (+20s -> 60s used).
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 20,
+                background: false,
+            },
+        );
+        assert!(mutated);
+        assert!(
+            matches!(resp, Response::UsageRecorded { triggered_blocks, .. } if triggered_blocks == vec![created.id])
+        );
+
+        // Sunday night: still exhausted and blocked.
+        guard.wall_secs.store(sun.as_second(), Ordering::Release);
+        guard.boottime_secs.store(100 + (sun.as_second() - wed.as_second()), Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "reddit.com".to_owned() });
+        assert!(matches!(resp, Response::DomainCheck { blocked: true, .. }));
+
+        // Monday 00:00:01: week key flips to week:2026-12-21 and resets to 0 used.
+        guard.wall_secs.store(mon.as_second(), Ordering::Release);
+        guard.boottime_secs.store(100 + (mon.as_second() - wed.as_second()), Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://reddit.com/".to_owned() });
+        assert!(matches!(resp, Response::UrlCheck { blocked: false, allowance_remaining_secs: Some(60), .. }));
+        let Response::Allowances { allowances } = handle_req(&mut state, Request::GetAllowances).0 else {
+            panic!("expected allowances");
+        };
+        assert_eq!(allowances[0].date, "week:2026-12-21");
+        assert_eq!(allowances[0].used_secs, 0);
+    }
+
+    #[test]
+    fn rolling_window_allowance_exhausts_reports_refill_delay_and_refills() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("rolling.db");
+        let base_wall = 1_800_000_000i64;
+        let (guard, mut state) = make_mock_state(&db_path, "boot-rolling", base_wall);
+
+        let mut settings = BlockSettings::new("rolling-news");
+        settings.web_rules = vec!["news.com".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance {
+            daily_limit_secs: 60,
+            count_background: false,
+            refill_period: RefillPeriod::RollingWindow { window_secs: 300 },
+        });
+        let Response::Block(created) = handle_req(&mut state, Request::CreateBlock { settings, lock: None }).0 else {
+            panic!("expected block");
+        };
+        assert_eq!(
+            created.allowance_status.as_ref().map(|a| a.refill_period),
+            Some(RefillPeriod::RollingWindow { window_secs: 300 })
+        );
+
+        // Record 40s at t=0, not exhausted -> no refill wakeup delay.
+        let _ = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "news.com".to_owned(),
+                url: None,
+                duration_secs: 40,
+                background: false,
+            },
+        );
+        assert_eq!(state.next_allowance_refill_delay(state.effective_now(), state.effective_local()), None);
+
+        // Record 20s at t=100 -> total 60s, exhausted! Oldest event at t=0 expires at t=300 (delay = 200 + 1 = 201s).
+        guard.wall_secs.store(base_wall + 100, Ordering::Release);
+        guard.boottime_secs.store(200, Ordering::Release);
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "news.com".to_owned(),
+                url: None,
+                duration_secs: 20,
+                background: false,
+            },
+        );
+        assert!(mutated);
+        assert!(
+            matches!(resp, Response::UsageRecorded { triggered_blocks, .. } if triggered_blocks == vec![created.id])
+        );
+        assert_eq!(
+            state.next_allowance_refill_delay(state.effective_now(), state.effective_local()),
+            Some(Duration::from_secs(201))
+        );
+        let (resp, _) = handle_req(&mut state, Request::CheckDomain { host: "news.com".to_owned() });
+        assert!(matches!(resp, Response::DomainCheck { blocked: true, .. }));
+
+        // At t=301, the 40s event from t=0 has aged out; only 20s remain -> unblocked with 40s left.
+        guard.wall_secs.store(base_wall + 301, Ordering::Release);
+        guard.boottime_secs.store(401, Ordering::Release);
+        let (resp, _) = handle_req(&mut state, Request::CheckUrl { url: "https://news.com/".to_owned() });
+        assert!(matches!(resp, Response::UrlCheck { blocked: false, allowance_remaining_secs: Some(40), .. }));
+    }
+
+    #[test]
+    fn per_block_session_persists_across_reload_and_resets_after_inactive_gap() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("session.db");
+        let day = jiff::civil::date(2026, 12, 16); // Wednesday
+        let t_active = local_to_timestamp(day, 10, 0, 0);
+        let t_still_active = local_to_timestamp(day, 10, 30, 0);
+        let t_inactive = local_to_timestamp(day, 12, 0, 0);
+        let t_reenter = local_to_timestamp(day, 14, 0, 0);
+
+        let (guard, mut state) = make_mock_state(&db_path, "boot-session", t_active.as_second());
+        let mut settings = BlockSettings::new("session-focus");
+        settings.web_rules = vec!["youtube.com".parse().unwrap()];
+        settings.schedule = bastion_core::Schedule::Weekly(vec![
+            bastion_core::TimeSlot::new(bastion_core::Weekday::Wed, 9 * 60, 11 * 60).expect("slot 1"),
+            bastion_core::TimeSlot::new(bastion_core::Weekday::Wed, 13 * 60, 15 * 60).expect("slot 2"),
+        ]);
+        settings.allowance = Some(DailyAllowance {
+            daily_limit_secs: 60,
+            count_background: false,
+            refill_period: RefillPeriod::PerBlockSession,
+        });
+        let Response::Block(created) = handle_req(&mut state, Request::CreateBlock { settings, lock: None }).0 else {
+            panic!("expected block");
+        };
+        assert_eq!(
+            created.allowance_status.as_ref().map(|a| a.date.as_str()),
+            Some(format!("session:{}", t_active.as_second()).as_str())
+        );
+
+        // Exhaust during first active slot.
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "youtube.com".to_owned(),
+                url: None,
+                duration_secs: 60,
+                background: false,
+            },
+        );
+        assert!(mutated);
+        assert!(
+            matches!(resp, Response::UsageRecorded { triggered_blocks, .. } if triggered_blocks == vec![created.id])
+        );
+        drop(state);
+        drop(guard);
+
+        // Reload while still in the first active slot -> session and exhausted usage persist.
+        let (_guard2, mut state2) = make_mock_state(&db_path, "boot-session-2", t_still_active.as_second());
+        let (resp, _) = handle_req(&mut state2, Request::CheckDomain { host: "youtube.com".to_owned() });
+        assert!(matches!(resp, Response::DomainCheck { blocked: true, .. }));
+        let Response::Allowances { allowances } = handle_req(&mut state2, Request::GetAllowances).0 else {
+            panic!("expected allowances");
+        };
+        assert_eq!(allowances[0].date, format!("session:{}", t_active.as_second()));
+        assert_eq!(allowances[0].used_secs, 60);
+        drop(state2);
+
+        // Enter inactive gap at 12:00 -> session cleared.
+        let (guard3, mut state3) = make_mock_state(&db_path, "boot-session-3", t_inactive.as_second());
+        state3.sync_allowance_sessions();
+        let Response::Allowances { allowances } = handle_req(&mut state3, Request::GetAllowances).0 else {
+            panic!("expected allowances");
+        };
+        assert_eq!(allowances[0].date, "session:inactive");
+        assert_eq!(allowances[0].used_secs, 0);
+
+        // Re-enter second active slot at 14:00 -> fresh session starts with 60s remaining.
+        guard3.wall_secs.store(t_reenter.as_second(), Ordering::Release);
+        guard3.boottime_secs.store(100 + (t_reenter.as_second() - t_inactive.as_second()), Ordering::Release);
+        state3.sync_allowance_sessions();
+        let (resp, _) = handle_req(&mut state3, Request::CheckUrl { url: "https://youtube.com/".to_owned() });
+        assert!(matches!(resp, Response::UrlCheck { blocked: false, allowance_remaining_secs: Some(60), .. }));
+        let Response::Allowances { allowances } = handle_req(&mut state3, Request::GetAllowances).0 else {
+            panic!("expected allowances");
+        };
+        assert_eq!(allowances[0].date, format!("session:{}", t_reenter.as_second()));
+        assert_eq!(allowances[0].used_secs, 0);
+    }
+
+    #[test]
+    fn updating_locked_block_refill_period_carries_over_usage_and_rejects_weakening() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("carryover.db");
+        let base_wall = 1_800_000_000i64;
+        let (_guard, mut state) = make_mock_state(&db_path, "boot-carry", base_wall);
+
+        let mut settings = BlockSettings::new("locked-carry");
+        settings.web_rules = vec!["reddit.com".parse().unwrap()];
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Daily });
+        let Response::Block(created) = handle_req(
+            &mut state,
+            Request::CreateBlock { settings, lock: Some(LockSpec::Timer { duration_secs: 3600 }) },
+        )
+        .0
+        else {
+            panic!("expected block");
+        };
+
+        // Accumulate 75s under Daily.
+        let _ = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 75,
+                background: false,
+            },
+        );
+
+        // Weakening Daily -> RollingWindow(1h) is rejected.
+        let mut weakened = created.settings.clone();
+        weakened.allowance = Some(DailyAllowance {
+            daily_limit_secs: 120,
+            count_background: false,
+            refill_period: RefillPeriod::RollingWindow { window_secs: 3600 },
+        });
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: created.id, settings: weakened, lock: None, proof: ClientProof::None },
+        );
+        assert!(!mutated);
+        assert!(matches!(resp, Response::Error { error: ApiError::Policy { .. } }));
+
+        // Tightening Daily -> Weekly is accepted and carries over the 75s used.
+        let mut to_weekly = created.settings.clone();
+        to_weekly.allowance = Some(DailyAllowance {
+            daily_limit_secs: 120,
+            count_background: false,
+            refill_period: RefillPeriod::Weekly,
+        });
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: created.id, settings: to_weekly, lock: None, proof: ClientProof::None },
+        );
+        assert!(mutated);
+        let Response::Block(updated_weekly) = resp else {
+            panic!("expected updated block");
+        };
+        let weekly_status = updated_weekly.allowance_status.expect("weekly allowance status");
+        assert_eq!(weekly_status.refill_period, RefillPeriod::Weekly);
+        assert_eq!(weekly_status.used_secs, 75);
+        assert_eq!(weekly_status.remaining_secs, 45);
+
+        // Tightening Weekly -> RollingWindow(7d) is accepted and carries over the 75s used.
+        let mut to_rolling = updated_weekly.settings.clone();
+        to_rolling.allowance = Some(DailyAllowance {
+            daily_limit_secs: 120,
+            count_background: false,
+            refill_period: RefillPeriod::RollingWindow { window_secs: bastion_core::MAX_WEEKLY_SECS },
+        });
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: created.id, settings: to_rolling, lock: None, proof: ClientProof::None },
+        );
+        assert!(mutated);
+        let Response::Block(updated_rolling) = resp else {
+            panic!("expected updated block");
+        };
+        let rolling_status = updated_rolling.allowance_status.expect("rolling allowance status");
+        assert_eq!(
+            rolling_status.refill_period,
+            RefillPeriod::RollingWindow { window_secs: bastion_core::MAX_WEEKLY_SECS }
+        );
+        assert_eq!(rolling_status.used_secs, 75);
+        assert_eq!(rolling_status.remaining_secs, 45);
+    }
+
+    #[test]
+    fn updating_inactive_block_daily_to_per_block_session_does_not_orphan_usage_row() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("inactive-session.db");
+        let day = jiff::civil::date(2026, 12, 16); // Wednesday
+        let t_active = local_to_timestamp(day, 10, 0, 0);
+        let t_inactive = local_to_timestamp(day, 12, 0, 0);
+
+        let (guard, mut state) = make_mock_state(&db_path, "boot-inactive-session", t_active.as_second());
+        let mut settings = BlockSettings::new("daily-to-session");
+        settings.web_rules = vec!["example.com".parse().unwrap()];
+        settings.schedule = bastion_core::Schedule::Weekly(vec![
+            bastion_core::TimeSlot::new(bastion_core::Weekday::Wed, 9 * 60, 11 * 60).expect("slot"),
+        ]);
+        settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 120, count_background: false, refill_period: RefillPeriod::Daily });
+        let Response::Block(created) = handle_req(&mut state, Request::CreateBlock { settings, lock: None }).0 else {
+            panic!("expected block");
+        };
+
+        // Accumulate 45s under Daily while the block is active.
+        let (usage_resp, _) = handle_req(
+            &mut state,
+            Request::ReportUsage {
+                kind: UsageKind::Site,
+                target: "example.com".to_owned(),
+                url: None,
+                duration_secs: 45,
+                background: false,
+            },
+        );
+        assert!(matches!(usage_resp, Response::UsageRecorded { .. }));
+
+        // Advance into the inactive window and switch refill_period to PerBlockSession.
+        guard.wall_secs.store(t_inactive.as_second(), Ordering::Release);
+        guard.boottime_secs.store(100 + (t_inactive.as_second() - t_active.as_second()), Ordering::Release);
+        let mut to_session = created.settings.clone();
+        to_session.allowance = Some(DailyAllowance {
+            daily_limit_secs: 120,
+            count_background: false,
+            refill_period: RefillPeriod::PerBlockSession,
+        });
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: created.id, settings: to_session, lock: None, proof: ClientProof::None },
+        );
+        assert!(mutated);
+        let Response::Block(updated) = resp else {
+            panic!("expected updated block");
+        };
+        let status = updated.allowance_status.expect("allowance status");
+        assert_eq!(status.date, "session:inactive");
+        assert_eq!(status.used_secs, 0);
+        assert!(!state.allowance_sessions.contains_key(&created.id));
+        assert!(state.store.load_allowance_sessions().expect("load sessions").is_empty());
+
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let orphaned_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM allowance_usage WHERE block_id = ?1 AND date LIKE 'session:%'",
+                [created.id.to_string()],
+                |row| row.get(0),
+            )
+            .expect("count orphaned rows");
+        assert_eq!(orphaned_count, 0);
     }
 }

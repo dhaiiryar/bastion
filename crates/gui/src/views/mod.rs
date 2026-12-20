@@ -9,7 +9,7 @@ mod settings;
 mod stats;
 mod tester;
 
-use bastion_core::FrozenMode;
+use bastion_core::{FrozenMode, RefillPeriod};
 use bastion_ipc::{BlockInfo, LockInfo, SessionLockerKind};
 use iced::widget::{button, column, container, opaque, row, rule, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Length};
@@ -334,6 +334,26 @@ pub(super) fn format_remaining_secs(secs: i64) -> String {
         format!("{mins:02}:{rem:02}")
     } else {
         format!("{rem}s")
+    }
+}
+
+/// Human-readable label for a [`RefillPeriod`].
+pub(super) fn format_refill_period(period: RefillPeriod) -> String {
+    match period {
+        RefillPeriod::Daily => "Daily".to_owned(),
+        RefillPeriod::Weekly => "Weekly".to_owned(),
+        RefillPeriod::RollingWindow { window_secs } => {
+            if window_secs.is_multiple_of(86_400) {
+                format!("Rolling {}d", window_secs / 86_400)
+            } else if window_secs.is_multiple_of(3600) {
+                format!("Rolling {}h", window_secs / 3600)
+            } else if window_secs.is_multiple_of(60) {
+                format!("Rolling {}m", window_secs / 60)
+            } else {
+                format!("Rolling {window_secs}s")
+            }
+        }
+        RefillPeriod::PerBlockSession => "Per-Session".to_owned(),
     }
 }
 
