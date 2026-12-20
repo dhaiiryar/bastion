@@ -17,6 +17,11 @@ export interface StatusRequest {
   type: "status";
 }
 
+export interface GetAllowancesRequest {
+  id: number;
+  type: "get_allowances";
+}
+
 export interface ReportUsageRequest {
   id?: number;
   type: "report_usage";
@@ -43,6 +48,7 @@ export type NativeRequest =
   | HeartbeatRequest
   | CheckUrlRequest
   | StatusRequest
+  | GetAllowancesRequest
   | ReportUsageRequest
   | ReportBackgroundUsageRequest;
 
@@ -62,6 +68,24 @@ export interface UrlCheckResponse {
   blocked: boolean;
   matched_blocks: string[];
   matched_block_names: string[];
+  allowance_remaining_secs?: number | null;
+}
+
+export interface AllowanceStatus {
+  block_id: string;
+  block_name: string;
+  date: string;
+  daily_limit_secs: number;
+  used_secs: number;
+  remaining_secs: number;
+  exhausted: boolean;
+  count_background?: boolean;
+}
+
+export interface AllowancesResponse {
+  id: number;
+  type: "allowances";
+  allowances: AllowanceStatus[];
 }
 
 export interface StatusResponse {
@@ -77,6 +101,7 @@ export interface UsageAckResponse {
   type: "usage_ack";
   recorded_secs: number;
   triggered_blocks: string[];
+  allowance_remaining_secs?: number | null;
 }
 
 export interface ErrorResponse {
@@ -90,6 +115,7 @@ export type NativeResponse =
   | HeartbeatAckResponse
   | UrlCheckResponse
   | StatusResponse
+  | AllowancesResponse
   | UsageAckResponse
   | ErrorResponse;
 
@@ -103,6 +129,7 @@ export interface ExtensionState {
   daemonVersion: string | null;
   activeBlockCount: number | null;
   lockedBlockCount: number | null;
+  allowances: AllowanceStatus[];
 }
 
 export type PopupMessage = { type: "get_state" } | { type: "ping_daemon" };

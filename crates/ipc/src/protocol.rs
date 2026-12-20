@@ -354,6 +354,8 @@ pub enum Response {
         blocked: bool,
         matched_blocks: Vec<BlockId>,
         matched_block_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_remaining_secs: Option<u32>,
     },
     HeartbeatAck {
         server_time: Timestamp,
@@ -378,6 +380,8 @@ pub enum Response {
     UsageRecorded {
         recorded_secs: u32,
         triggered_blocks: Vec<BlockId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_remaining_secs: Option<u32>,
     },
     DailyReport(DailyReport),
     UsageRange {

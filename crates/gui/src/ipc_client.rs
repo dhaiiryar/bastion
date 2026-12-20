@@ -381,7 +381,7 @@ pub async fn report_usage(
         socket_path,
         &Request::ReportUsage { kind, target, url: None, duration_secs, background: false },
         |resp| match resp {
-            Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
+            Response::UsageRecorded { recorded_secs, triggered_blocks, .. } => Ok((recorded_secs, triggered_blocks)),
             other => unexpected(other),
         },
     )
@@ -395,7 +395,7 @@ pub async fn report_window_usage(
     duration_secs: u32,
 ) -> Result<(u32, Vec<BlockId>), String> {
     call_once(socket_path, &Request::ReportWindowUsage { window, duration_secs }, |resp| match resp {
-        Response::UsageRecorded { recorded_secs, triggered_blocks } => Ok((recorded_secs, triggered_blocks)),
+        Response::UsageRecorded { recorded_secs, triggered_blocks, .. } => Ok((recorded_secs, triggered_blocks)),
         other => unexpected(other),
     })
     .await
@@ -643,6 +643,7 @@ mod unix_tests {
                 blocked: true,
                 matched_blocks: vec![id],
                 matched_block_names: vec!["Focus".to_owned()],
+                allowance_remaining_secs: None,
             }]
         });
         assert!(matches!(
@@ -919,7 +920,11 @@ mod unix_tests {
                     background: false,
                 }
             );
-            vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]
+            vec![Response::UsageRecorded {
+                recorded_secs: 5,
+                triggered_blocks: vec![block_id],
+                allowance_remaining_secs: None,
+            }]
         });
         assert_eq!(report_usage(&sock, UsageKind::App, "firefox".to_owned(), 5).await.unwrap(), (5, vec![block_id]));
         srv.await.unwrap();
@@ -956,7 +961,11 @@ mod unix_tests {
         let expected_win = sample_win.clone();
         let srv = spawn_mock_server(&sock, move |req| async move {
             assert_eq!(req, Request::ReportWindowUsage { window: expected_win, duration_secs: 5 });
-            vec![Response::UsageRecorded { recorded_secs: 5, triggered_blocks: vec![block_id] }]
+            vec![Response::UsageRecorded {
+                recorded_secs: 5,
+                triggered_blocks: vec![block_id],
+                allowance_remaining_secs: None,
+            }]
         });
         assert_eq!(report_window_usage(&sock, sample_win, 5).await.unwrap(), (5, vec![block_id]));
         srv.await.unwrap();

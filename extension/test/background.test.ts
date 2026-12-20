@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NativePort } from "../src/native.js";
+import type { AllowanceStatus, PopupResponse } from "../src/types.js";
 
 type NativeRequestPayload =
   | { id: number; type: "heartbeat" }
   | { id: number; type: "status" }
+  | { id: number; type: "get_allowances" }
   | { id: number; type: "check_url"; url: string }
   | {
       id: number;
@@ -29,9 +31,16 @@ interface TestHarness {
   windowsGet: ReturnType<typeof vi.fn>;
   windowsGetLastFocused: ReturnType<typeof vi.fn>;
   idleSetDetectionInterval: ReturnType<typeof vi.fn>;
+  setBadgeText: ReturnType<typeof vi.fn>;
+  setBadgeBackgroundColor: ReturnType<typeof vi.fn>;
+  setBadgeTextColor: ReturnType<typeof vi.fn>;
   storage: Map<string, unknown>;
   sentRequests: NativeRequestPayload[];
   setBlockedUrls: (urls: Record<string, string[]>) => void;
+  setUrlAllowanceRemaining: (url: string, remainingSecs: number | null) => void;
+  setAllowances: (allowances: AllowanceStatus[]) => void;
+  setFailGetAllowances: (fail: boolean) => void;
+  setNextUsageAllowanceRemaining: (remainingSecs: number | null | undefined) => void;
   setHeartbeatAck: (
     ack: Partial<{
       active_web_blocks: boolean;
@@ -79,6 +88,10 @@ async function setupBackgroundHarness(options?: {
   const storage = new Map<string, unknown>();
   const sentRequests: NativeRequestPayload[] = [];
   let blockedUrls: Record<string, string[]> = {};
+  const urlAllowanceRemaining = new Map<string, number | null>();
+  let allowances: AllowanceStatus[] = [];
+  let failGetAllowances = false;
+  let nextUsageAllowanceRemaining: number | null | undefined = undefined;
   let heartbeatAck = {
     active_web_blocks: false,
     next_heartbeat_secs: 5,
@@ -160,6 +173,21 @@ async function setupBackgroundHarness(options?: {
               active_block_count: 1,
               locked_block_count: 0,
             };
+          } else if (req.type === "get_allowances") {
+            if (failGetAllowances) {
+              response = {
+                id: req.id,
+                type: "error",
+                code: "daemon_unavailable",
+                message: "Allowances unavailable",
+              };
+            } else {
+              response = {
+                id: req.id,
+                type: "allowances",
+                allowances,
+              };
+            }
           } else if (req.type === "report_usage") {
             if (failNextReportUsage) {
               failNextReportUsage = false;
@@ -175,6 +203,9 @@ async function setupBackgroundHarness(options?: {
                 type: "usage_ack",
                 recorded_secs: req.duration_secs,
                 triggered_blocks: triggeredBlocks,
+                ...(nextUsageAllowanceRemaining !== undefined
+                  ? { allowance_remaining_secs: nextUsageAllowanceRemaining }
+                  : {}),
               };
             }
           } else if (req.type === "report_background_usage") {
@@ -186,6 +217,7 @@ async function setupBackgroundHarness(options?: {
             };
           } else if (req.type === "check_url") {
             const matchedNames = blockedUrls[req.url] ?? [];
+            const remaining = urlAllowanceRemaining.get(req.url);
             response = {
               id: req.id,
               type: "url_check",
@@ -193,6 +225,7 @@ async function setupBackgroundHarness(options?: {
               blocked: matchedNames.length > 0,
               matched_blocks: matchedNames.map((_, idx) => `blk-${idx + 1}`),
               matched_block_names: matchedNames,
+              ...(remaining !== undefined ? { allowance_remaining_secs: remaining } : {}),
             };
           }
 
@@ -210,6 +243,10 @@ async function setupBackgroundHarness(options?: {
   };
 
   const noopListener = { addListener: vi.fn() };
+
+  const setBadgeText = vi.fn(async () => undefined);
+  const setBadgeBackgroundColor = vi.fn(async () => undefined);
+  const setBadgeTextColor = vi.fn(async () => undefined);
 
   const mockChrome = {
     runtime: {
@@ -251,9 +288,9 @@ async function setupBackgroundHarness(options?: {
       },
     },
     action: {
-      setBadgeText: vi.fn(async () => undefined),
-      setBadgeBackgroundColor: vi.fn(async () => undefined),
-      setBadgeTextColor: vi.fn(async () => undefined),
+      setBadgeText,
+      setBadgeBackgroundColor,
+      setBadgeTextColor,
     },
     alarms: {
       create: vi.fn(async () => undefined),
@@ -315,7 +352,7 @@ async function setupBackgroundHarness(options?: {
 
   const bg = await import("../src/background.js");
   await vi.waitFor(() => {
-    expect(sentRequests.some((r) => r.type === "status")).toBe(true);
+    expect(sentRequests.some((r) => r.type === "get_allowances")).toBe(true);
   });
   await flushMicrotasks();
 
@@ -325,6 +362,9 @@ async function setupBackgroundHarness(options?: {
     tabsQuery.mockClear();
     tabsUpdate.mockClear();
     windowsGet.mockClear();
+    setBadgeText.mockClear();
+    setBadgeBackgroundColor.mockClear();
+    setBadgeTextColor.mockClear();
   };
 
   resetRecordedCalls();
@@ -337,10 +377,25 @@ async function setupBackgroundHarness(options?: {
     windowsGet,
     windowsGetLastFocused,
     idleSetDetectionInterval,
+    setBadgeText,
+    setBadgeBackgroundColor,
+    setBadgeTextColor,
     storage,
     sentRequests,
     setBlockedUrls: (urls) => {
       blockedUrls = urls;
+    },
+    setUrlAllowanceRemaining: (url, remainingSecs) => {
+      urlAllowanceRemaining.set(url, remainingSecs);
+    },
+    setAllowances: (next) => {
+      allowances = next;
+    },
+    setFailGetAllowances: (fail) => {
+      failGetAllowances = fail;
+    },
+    setNextUsageAllowanceRemaining: (remainingSecs) => {
+      nextUsageAllowanceRemaining = remainingSecs;
     },
     setHeartbeatAck: (ack) => {
       heartbeatAck = { ...heartbeatAck, ...ack };
@@ -1327,5 +1382,188 @@ describe("background enforcement", () => {
       activeDomain: null,
       activeSinceMs: null,
     });
+  });
+});
+
+describe("allowance badge and state refresh", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-20T11:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("formats allowance badge text for all boundary values", async () => {
+    const harness = await setupBackgroundHarness();
+    const { formatAllowanceBadge } = harness.bg;
+
+    expect(formatAllowanceBadge(0)).toBe("");
+    expect(formatAllowanceBadge(-5)).toBe("");
+    expect(formatAllowanceBadge(1)).toBe("<1m");
+    expect(formatAllowanceBadge(59)).toBe("<1m");
+    expect(formatAllowanceBadge(60)).toBe("1m");
+    expect(formatAllowanceBadge(720)).toBe("12m");
+    expect(formatAllowanceBadge(5999)).toBe("99m");
+    expect(formatAllowanceBadge(6000)).toBe("1h");
+    expect(formatAllowanceBadge(7200)).toBe("2h");
+  });
+
+  it("shows yellow badge with dark text on allowance-limited active tab and updates after report_usage", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setUrlAllowanceRemaining("https://youtube.com/watch?v=1", 720);
+
+    await harness.bg.checkAndEnforceTab(5, "https://youtube.com/watch?v=1");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "12m" });
+    expect(harness.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#eab308" });
+    expect(harness.setBadgeTextColor).toHaveBeenLastCalledWith({ color: "#111827" });
+
+    harness.setNextUsageAllowanceRemaining(45);
+    vi.setSystemTime(Date.now() + 15_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "<1m" });
+    expect(harness.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#eab308" });
+    expect(harness.setBadgeTextColor).toHaveBeenLastCalledWith({ color: "#111827" });
+  });
+
+  it("clears badge on non-limited, internal, blocked, unfocused, and removed tabs and restores on tab switch", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+    harness.setUrlAllowanceRemaining("https://youtube.com/watch?v=1", 900);
+    harness.setUrlAllowanceRemaining("https://docs.rs/", null);
+
+    await harness.bg.checkAndEnforceTab(5, "https://youtube.com/watch?v=1");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "15m" });
+
+    // Switching to an internal URL clears the badge immediately.
+    harness.tabsGet.mockResolvedValueOnce({
+      id: 6,
+      windowId: 1,
+      active: true,
+      url: "chrome://settings",
+    });
+    harness.windowsGet.mockResolvedValueOnce({ id: 1, focused: true });
+    await harness.bg.handleTabActivated(6, 1);
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+    expect(harness.setBadgeTextColor).toHaveBeenLastCalledWith({ color: "#ffffff" });
+
+    // Switching back to cached tab 5 restores its badge even before check_url returns.
+    harness.tabsGet.mockResolvedValueOnce({
+      id: 5,
+      windowId: 1,
+      active: true,
+      url: "https://youtube.com/watch?v=1",
+    });
+    harness.windowsGet.mockResolvedValueOnce({ id: 1, focused: true });
+    await harness.bg.handleTabActivated(5, 1);
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "15m" });
+    expect(harness.setBadgeBackgroundColor).toHaveBeenLastCalledWith({ color: "#eab308" });
+
+    // Losing window focus clears the badge.
+    await harness.bg.handleWindowFocusChanged(-1);
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    // Regaining focus restores tab 5 badge.
+    harness.tabsQuery.mockResolvedValueOnce([
+      { id: 5, windowId: 1, active: true, url: "https://youtube.com/watch?v=1" },
+    ]);
+    await harness.bg.handleWindowFocusChanged(1);
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "15m" });
+
+    // Non-limited URL clears badge.
+    await harness.bg.checkAndEnforceTab(5, "https://docs.rs/");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    // Blocked URL clears badge.
+    harness.setUrlAllowanceRemaining("https://youtube.com/watch?v=2", 60);
+    await harness.bg.checkAndEnforceTab(5, "https://youtube.com/watch?v=2");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "1m" });
+    harness.setBlockedUrls({ "https://youtube.com/watch?v=2": ["Daily Limit"] });
+    await harness.bg.checkAndEnforceTab(5, "https://youtube.com/watch?v=2");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    // Closing the active tab clears the badge.
+    harness.setUrlAllowanceRemaining("https://youtube.com/watch?v=3", 300);
+    await harness.bg.checkAndEnforceTab(5, "https://youtube.com/watch?v=3");
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "5m" });
+    harness.emitTabRemoved(5);
+    await flushMicrotasks();
+    expect(harness.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+  });
+
+  it("runHeartbeat(true) fetches and persists allowances and tolerates get_allowances errors", async () => {
+    const harness = await setupBackgroundHarness();
+    const expected: AllowanceStatus[] = [
+      {
+        block_id: "blk-1",
+        block_name: "YouTube",
+        date: "2026-12-20",
+        daily_limit_secs: 1800,
+        used_secs: 300,
+        remaining_secs: 1500,
+        exhausted: false,
+      },
+    ];
+    harness.setAllowances(expected);
+
+    const state = await harness.bg.runHeartbeat(true);
+    expect(state.connected).toBe(true);
+    expect(state.allowances).toEqual(expected);
+    expect(harness.storage.get("allowances")).toEqual(expected);
+
+    harness.setFailGetAllowances(true);
+    const afterFailure = await harness.bg.runHeartbeat(true);
+    expect(afterFailure.connected).toBe(true);
+    expect(afterFailure.allowances).toEqual(expected);
+  });
+
+  it("get_state refreshes allowances when connected and falls back to cached on error", async () => {
+    const harness = await setupBackgroundHarness();
+    const initial: AllowanceStatus[] = [
+      {
+        block_id: "blk-1",
+        block_name: "Reddit",
+        date: "2026-12-20",
+        daily_limit_secs: 900,
+        used_secs: 100,
+        remaining_secs: 800,
+        exhausted: false,
+      },
+    ];
+    harness.setAllowances(initial);
+
+    const first = (await harness.sendRuntimeMessage(
+      { type: "get_state" },
+      {},
+    )) as PopupResponse;
+    expect(first.ok).toBe(true);
+    expect(first.state.allowances).toEqual(initial);
+
+    harness.setFailGetAllowances(true);
+    const fallback = (await harness.sendRuntimeMessage(
+      { type: "get_state" },
+      {},
+    )) as PopupResponse;
+    expect(fallback.ok).toBe(true);
+    expect(fallback.state.allowances).toEqual(initial);
   });
 });
