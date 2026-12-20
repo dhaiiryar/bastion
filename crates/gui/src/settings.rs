@@ -55,11 +55,19 @@ pub struct GuiSettings {
     pub theme: ThemePreset,
     pub match_sidebar_mark: bool,
     pub live_tray_eye_status: bool,
+    pub allowance_notifications_enabled: bool,
+    pub allowance_warning_thresholds_secs: Vec<u32>,
 }
 
 impl Default for GuiSettings {
     fn default() -> Self {
-        Self { theme: ThemePreset::default(), match_sidebar_mark: true, live_tray_eye_status: true }
+        Self {
+            theme: ThemePreset::default(),
+            match_sidebar_mark: true,
+            live_tray_eye_status: true,
+            allowance_notifications_enabled: true,
+            allowance_warning_thresholds_secs: vec![300, 60],
+        }
     }
 }
 
@@ -118,13 +126,38 @@ mod tests {
 
         assert_eq!(load_settings_from(&path), GuiSettings::default());
 
-        let custom =
-            GuiSettings { theme: ThemePreset::BasaltBrass, match_sidebar_mark: false, live_tray_eye_status: false };
+        let custom = GuiSettings {
+            theme: ThemePreset::BasaltBrass,
+            match_sidebar_mark: false,
+            live_tray_eye_status: false,
+            allowance_notifications_enabled: false,
+            allowance_warning_thresholds_secs: vec![600, 120, 30],
+        };
         save_settings_to(&path, &custom).expect("save settings");
         assert_eq!(load_settings_from(&path), custom);
 
         fs::write(&path, "{not valid json").expect("write corrupt json");
         assert_eq!(load_settings_from(&path), GuiSettings::default());
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_allowance_notification_fields() {
+        let legacy = r#"{"theme":"cold_steel","match_sidebar_mark":false,"live_tray_eye_status":true}"#;
+        let parsed: GuiSettings = serde_json::from_str(legacy).expect("parse legacy gui.json");
+        assert_eq!(parsed.theme, ThemePreset::ColdSteel);
+        assert!(!parsed.match_sidebar_mark);
+        assert!(parsed.live_tray_eye_status);
+        assert!(parsed.allowance_notifications_enabled);
+        assert_eq!(parsed.allowance_warning_thresholds_secs, vec![300, 60]);
+
+        let custom = GuiSettings {
+            allowance_notifications_enabled: false,
+            allowance_warning_thresholds_secs: vec![180, 30],
+            ..parsed
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize custom gui.json");
+        let round_tripped: GuiSettings = serde_json::from_str(&encoded).expect("deserialize custom gui.json");
+        assert_eq!(round_tripped, custom);
     }
 
     #[test]

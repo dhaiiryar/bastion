@@ -494,7 +494,7 @@ async fn check_url_evaluates_path_keyword_and_allowlist_rules() {
         expect_block(client.call(&Request::CreateBlock { settings: casino_settings, lock: None }).await.unwrap());
 
     // Path rule matches /shorts, does not match /watch.
-    let Response::UrlCheck { url, blocked, matched_blocks, matched_block_names } =
+    let Response::UrlCheck { url, blocked, matched_blocks, matched_block_names, .. } =
         client.call(&Request::CheckUrl { url: "https://youtube.com/shorts/abc".into() }).await.unwrap()
     else {
         panic!("expected UrlCheck");
@@ -1707,7 +1707,14 @@ async fn usage_reporting_daily_report_and_usage_range() {
             })
             .await
             .unwrap();
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: vec![] });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded {
+                recorded_secs: duration_secs,
+                triggered_blocks: vec![],
+                allowance_remaining_secs: None,
+            }
+        );
     }
 
     let Response::DailyReport(report) = client.call(&Request::GetDailyReport { date: None }).await.unwrap() else {
@@ -1812,7 +1819,10 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
         })
         .await
         .unwrap();
-    assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![] });
+    assert_eq!(
+        resp,
+        Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![], allowance_remaining_secs: Some(30) }
+    );
 
     let Response::DomainCheck { blocked, .. } =
         client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()
@@ -1840,7 +1850,14 @@ async fn daily_allowance_lifecycle_blocks_upon_exhaustion_and_persists_across_re
         })
         .await
         .unwrap();
-    assert_eq!(resp, Response::UsageRecorded { recorded_secs: 30, triggered_blocks: vec![created.id] });
+    assert_eq!(
+        resp,
+        Response::UsageRecorded {
+            recorded_secs: 30,
+            triggered_blocks: vec![created.id],
+            allowance_remaining_secs: Some(0),
+        }
+    );
 
     let Response::DomainCheck { blocked, matched_blocks, .. } =
         client.call(&Request::CheckDomain { host: "reddit.com".to_owned() }).await.unwrap()

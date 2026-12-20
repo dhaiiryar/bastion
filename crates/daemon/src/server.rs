@@ -283,6 +283,33 @@ pub async fn serve(
     Ok(())
 }
 
+async fn should_skip_locked_window_report(
+    request: &Request,
+    state: &Arc<Mutex<DaemonState>>,
+    enforcers: &Enforcers,
+) -> bool {
+    if !matches!(request, Request::ReportWindowUsage { .. }) {
+        return false;
+    }
+    let locker = Arc::clone(&enforcers.session_locker);
+    match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
+        Ok(Ok(true)) => {
+            state.lock().expect("daemon state mutex poisoned").note_external_window_report();
+            debug!("ignoring reported window usage while session is locked");
+            true
+        }
+        Ok(Ok(false)) => false,
+        Ok(Err(err)) => {
+            debug!(error = %err, "session lock check failed; processing reported window usage");
+            false
+        }
+        Err(err) => {
+            debug!(error = %err, "session lock check task failed; processing reported window usage");
+            false
+        }
+    }
+}
+
 async fn handle_stream<S>(
     stream: S,
     peer_uid: u32,
@@ -339,27 +366,15 @@ async fn handle_stream<S>(
                 )
             };
 
-        let mut skip_locked_report = false;
-        if matches!(request, Request::ReportWindowUsage { .. }) {
-            let locker = Arc::clone(&enforcers.session_locker);
-            match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
-                Ok(Ok(true)) => {
-                    state.lock().expect("daemon state mutex poisoned").note_external_window_report();
-                    debug!("ignoring reported window usage while session is locked");
-                    skip_locked_report = true;
-                }
-                Ok(Ok(false)) => {}
-                Ok(Err(err)) => {
-                    debug!(error = %err, "session lock check failed; processing reported window usage");
-                }
-                Err(err) => {
-                    debug!(error = %err, "session lock check task failed; processing reported window usage");
-                }
-            }
-        }
-
-        let (response, mutated) = if skip_locked_report {
-            (Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() }, false)
+        let (response, mutated) = if should_skip_locked_window_report(&request, &state, &enforcers).await {
+            (
+                Response::UsageRecorded {
+                    recorded_secs: 0,
+                    triggered_blocks: Vec::new(),
+                    allowance_remaining_secs: None,
+                },
+                false,
+            )
         } else {
             let state_ref = Arc::clone(&state);
             match tokio::task::spawn_blocking(move || {
@@ -692,7 +707,10 @@ mod tests {
         };
         write_frame(&mut write_half, &Request::ReportWindowUsage { window, duration_secs: 15 }).await.unwrap();
         let resp: Response = read_frame(&mut reader).await.unwrap().expect("expected response");
-        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() });
+        assert_eq!(
+            resp,
+            Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new(), allowance_remaining_secs: None }
+        );
 
         drop(write_half);
         drop(reader);

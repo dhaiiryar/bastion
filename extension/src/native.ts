@@ -1,4 +1,5 @@
 import type {
+  AllowancesResponse,
   HeartbeatAckResponse,
   NativeRequest,
   NativeResponse,
@@ -99,6 +100,16 @@ export class NativeHostClient {
     return response;
   }
 
+  async getAllowances(): Promise<AllowancesResponse> {
+    const response = await this.sendRequest({
+      type: "get_allowances",
+    });
+    if (response.type !== "allowances") {
+      throw new Error(`Unexpected response type for get_allowances: ${response.type}`);
+    }
+    return response;
+  }
+
   async reportUsage(
     domain: string,
     durationSecs: number,
@@ -185,6 +196,7 @@ export class NativeHostClient {
         }
       | { type: "check_url"; url: string }
       | { type: "status" }
+      | { type: "get_allowances" }
       | {
           type: "report_usage";
           domain: string;

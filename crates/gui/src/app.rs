@@ -34,6 +34,8 @@ const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
 const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
+/// Default remaining-time thresholds (in seconds) that trigger allowance pre-exhaustion warnings.
+pub const DEFAULT_ALLOWANCE_WARNING_THRESHOLDS_SECS: &[u32] = &[300, 60];
 #[cfg(target_os = "linux")]
 const LINUX_APP_ID: &str = "bastion";
 #[cfg(target_os = "linux")]
@@ -76,6 +78,159 @@ impl Banner {
     pub fn error(message: impl Into<String>) -> Self {
         Self { kind: BannerKind::Error, message: message.into() }
     }
+}
+
+/// Pre-exhaustion warning emitted when an active block's daily allowance crosses a threshold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowanceWarning {
+    pub block_id: BlockId,
+    pub block_name: String,
+    pub date: String,
+    pub threshold_secs: u32,
+    pub remaining_secs: u32,
+}
+
+impl AllowanceWarning {
+    /// Short notification title for this warning.
+    pub fn summary(&self) -> String {
+        let remaining = format_remaining_brief(self.remaining_secs);
+        format!("Bastion: {} ({remaining} left)", self.block_name)
+    }
+
+    /// Human-readable notification body describing the remaining allowance.
+    pub fn body(&self) -> String {
+        let remaining = format_remaining_brief(self.remaining_secs);
+        format!("{} has {remaining} of daily allowance remaining before blocking starts.", self.block_name)
+    }
+}
+
+fn format_remaining_brief(secs: u32) -> String {
+    if secs < 60 {
+        "<1 min".to_owned()
+    } else if secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Deduplicates allowance pre-exhaustion warnings per `(block_id, date, threshold_secs)`.
+#[derive(Debug, Clone)]
+pub struct AllowanceWarningTracker {
+    thresholds_secs: Vec<u32>,
+    notified: BTreeSet<(BlockId, String, u32)>,
+}
+
+impl AllowanceWarningTracker {
+    /// Creates a tracker with non-zero, deduplicated thresholds sorted ascending.
+    pub fn new(mut thresholds_secs: Vec<u32>) -> Self {
+        thresholds_secs.retain(|&t| t > 0);
+        thresholds_secs.sort_unstable();
+        thresholds_secs.dedup();
+        Self { thresholds_secs, notified: BTreeSet::new() }
+    }
+
+    /// Evaluates block snapshots and returns at most one newly crossed warning per block (most urgent).
+    pub fn evaluate(&mut self, blocks: &[BlockInfo]) -> Vec<AllowanceWarning> {
+        let active_dates: BTreeSet<&str> =
+            blocks.iter().filter_map(|b| b.allowance_status.as_ref().map(|s| s.date.as_str())).collect();
+        if !active_dates.is_empty() {
+            self.notified.retain(|(_, date, _)| active_dates.contains(date.as_str()));
+        }
+
+        let mut warnings = Vec::new();
+        for block in blocks {
+            if !block.active {
+                continue;
+            }
+            let Some(status) = &block.allowance_status else {
+                continue;
+            };
+            if status.exhausted || status.remaining_secs == 0 || status.used_secs == 0 {
+                continue;
+            }
+
+            let crossed: Vec<u32> = self
+                .thresholds_secs
+                .iter()
+                .copied()
+                .filter(|&t| t < status.daily_limit_secs && status.remaining_secs <= t)
+                .collect();
+            let Some(&min_t) = crossed.first() else {
+                continue;
+            };
+
+            // Mark every crossed threshold seen so jumping across multiple tiers only emits the most urgent one.
+            let mut emit = false;
+            for t in crossed {
+                let inserted = self.notified.insert((block.id, status.date.clone(), t));
+                if t == min_t && inserted {
+                    emit = true;
+                }
+            }
+
+            if emit {
+                warnings.push(AllowanceWarning {
+                    block_id: block.id,
+                    block_name: block.settings.name.clone(),
+                    date: status.date.clone(),
+                    threshold_secs: min_t,
+                    remaining_secs: status.remaining_secs,
+                });
+            }
+        }
+
+        warnings
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn send_desktop_notification(warning: &AllowanceWarning) {
+    let urgency = if warning.threshold_secs <= 60 { "critical" } else { "normal" };
+    let status = tokio::process::Command::new("notify-send")
+        .arg("--app-name=Bastion")
+        .arg(format!("--urgency={urgency}"))
+        .arg("--icon=dialog-warning")
+        .arg("--")
+        .arg(warning.summary())
+        .arg(warning.body())
+        .status()
+        .await;
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => tracing::warn!(status = %s, block_id = %warning.block_id, "notify-send exited with non-zero status"),
+        Err(err) => tracing::warn!(error = %err, block_id = %warning.block_id, "failed to spawn notify-send"),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_applescript_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+#[cfg(target_os = "macos")]
+async fn send_desktop_notification(warning: &AllowanceWarning) {
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        escape_applescript_string(&warning.body()),
+        escape_applescript_string(&warning.summary()),
+    );
+    let status = tokio::process::Command::new("osascript").arg("-e").arg(script).status().await;
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => tracing::warn!(status = %s, block_id = %warning.block_id, "osascript exited with non-zero status"),
+        Err(err) => tracing::warn!(error = %err, block_id = %warning.block_id, "failed to spawn osascript"),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(clippy::unused_async, reason = "matches platform notification helper signature")]
+async fn send_desktop_notification(warning: &AllowanceWarning) {
+    tracing::debug!(
+        block_id = %warning.block_id,
+        remaining_secs = warning.remaining_secs,
+        "desktop notifications are not supported on this platform"
+    );
 }
 
 /// State for creating a new block or editing an existing one.
@@ -887,6 +1042,7 @@ pub struct BastionApp {
     pub polling_window: bool,
     pub banner: Option<Banner>,
     banner_seq: u64,
+    pub allowance_warnings: AllowanceWarningTracker,
     pub settings: GuiSettings,
 }
 
@@ -923,6 +1079,7 @@ impl BastionApp {
     ) -> (Self, Task<Message>) {
         let tray_supported = tray::IS_SUPPORTED;
         let open_window = !start_minimized || !tray_supported;
+        let loaded_settings = settings::load_settings();
         let mut app = Self {
             socket_path: socket,
             main_window: None,
@@ -954,7 +1111,8 @@ impl BastionApp {
             polling_window: false,
             banner: None,
             banner_seq: 0,
-            settings: settings::load_settings(),
+            allowance_warnings: AllowanceWarningTracker::new(loaded_settings.allowance_warning_thresholds_secs.clone()),
+            settings: loaded_settings,
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
@@ -1054,7 +1212,21 @@ impl BastionApp {
             Message::RefreshRequested => self.refresh_all_for_active_page(true),
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
-                self.sync_tray_task()
+                let mut tasks = Vec::new();
+                if self.settings.allowance_notifications_enabled
+                    && let Some(snap) = &self.snapshot
+                {
+                    for warning in self.allowance_warnings.evaluate(&snap.blocks) {
+                        tasks.push(
+                            Task::future(async move {
+                                send_desktop_notification(&warning).await;
+                            })
+                            .discard(),
+                        );
+                    }
+                }
+                tasks.push(self.sync_tray_task());
+                Task::batch(tasks)
             }
             Message::QuitRequested => self.quit_task(),
             Message::Navigate(page) => {
@@ -2060,7 +2232,7 @@ impl BastionApp {
                     async move {
                         let resp = ipc_client::check_url(&socket, url).await?;
                         match resp {
-                            Response::UrlCheck { url, blocked, matched_blocks, matched_block_names } => {
+                            Response::UrlCheck { url, blocked, matched_blocks, matched_block_names, .. } => {
                                 Ok(CheckResult {
                                     query_label: format!("URL: {url}"),
                                     blocked,
@@ -2472,6 +2644,7 @@ mod tests {
             polling_window: false,
             banner: None,
             banner_seq: 0,
+            allowance_warnings: AllowanceWarningTracker::new(DEFAULT_ALLOWANCE_WARNING_THRESHOLDS_SECS.to_vec()),
             settings: GuiSettings::default(),
         }
     }
@@ -3571,5 +3744,139 @@ mod tests {
     #[test]
     fn main_window_settings_sets_linux_application_id() {
         assert_eq!(main_window_settings().platform_specific.application_id, "bastion");
+    }
+
+    fn allowance_block(
+        id: BlockId,
+        name: &str,
+        active: bool,
+        date: &str,
+        daily_limit_secs: u32,
+        used_secs: u32,
+        remaining_secs: u32,
+    ) -> BlockInfo {
+        let mut block = sample_block(id, name, LockInfo::None, active, false);
+        block.allowance_status = Some(AllowanceStatus {
+            block_id: id,
+            block_name: name.to_owned(),
+            date: date.to_owned(),
+            daily_limit_secs,
+            used_secs,
+            remaining_secs,
+            exhausted: false,
+            count_background: false,
+        });
+        block
+    }
+
+    #[test]
+    fn allowance_warning_tracker_fires_thresholds_once_and_deduplicates() {
+        let id = Uuid::from_u128(101);
+        let mut tracker = AllowanceWarningTracker::new(vec![300, 60, 300, 0]);
+
+        let above = [allowance_block(id, "Social", true, "2026-12-20", 1800, 1400, 400)];
+        assert_eq!(tracker.evaluate(&above), []);
+
+        let five_min = [allowance_block(id, "Social", true, "2026-12-20", 1800, 1500, 300)];
+        let w = tracker.evaluate(&five_min);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].threshold_secs, 300);
+        assert_eq!(w[0].remaining_secs, 300);
+        assert_eq!(tracker.evaluate(&five_min), []);
+
+        let four_min = [allowance_block(id, "Social", true, "2026-12-20", 1800, 1560, 240)];
+        assert_eq!(tracker.evaluate(&four_min), []);
+
+        let one_min = [allowance_block(id, "Social", true, "2026-12-20", 1800, 1740, 60)];
+        let w = tracker.evaluate(&one_min);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].threshold_secs, 60);
+        assert_eq!(w[0].remaining_secs, 60);
+        assert_eq!(tracker.evaluate(&one_min), []);
+    }
+
+    #[test]
+    fn allowance_warning_tracker_skips_inactive_unused_exhausted_and_short_limits() {
+        let id = Uuid::from_u128(102);
+        let mut tracker = AllowanceWarningTracker::new(DEFAULT_ALLOWANCE_WARNING_THRESHOLDS_SECS.to_vec());
+
+        let mut exhausted = allowance_block(id, "Social", true, "2026-12-20", 1800, 1800, 0);
+        exhausted.allowance_status.as_mut().unwrap().exhausted = true;
+        let cases = [
+            allowance_block(id, "Social", false, "2026-12-20", 1800, 1600, 200),
+            allowance_block(id, "Social", true, "2026-12-20", 1800, 0, 200),
+            exhausted,
+            allowance_block(id, "Social", true, "2026-12-20", 1800, 1700, 0),
+        ];
+        for block in cases {
+            assert_eq!(tracker.evaluate(&[block]), []);
+        }
+
+        // Daily limit <= 300s should skip the 5m threshold and only fire the 1m warning.
+        let short_high = [allowance_block(id, "Short", true, "2026-12-20", 300, 100, 200)];
+        assert_eq!(tracker.evaluate(&short_high), []);
+        let short_low = [allowance_block(id, "Short", true, "2026-12-20", 300, 250, 50)];
+        let w = tracker.evaluate(&short_low);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].threshold_secs, 60);
+    }
+
+    #[test]
+    fn allowance_warning_tracker_handles_multi_threshold_jump_rollover_and_multiple_blocks() {
+        let id_a = Uuid::from_u128(103);
+        let id_b = Uuid::from_u128(104);
+        let mut tracker = AllowanceWarningTracker::new(DEFAULT_ALLOWANCE_WARNING_THRESHOLDS_SECS.to_vec());
+
+        // Jump straight from >300s to 45s: emit only 1m and mark 5m seen.
+        let before_jump = [allowance_block(id_a, "A", true, "2026-12-20", 1800, 1440, 360)];
+        assert_eq!(tracker.evaluate(&before_jump), []);
+        let jumped = [
+            allowance_block(id_a, "A", true, "2026-12-20", 1800, 1755, 45),
+            allowance_block(id_b, "B", true, "2026-12-20", 1800, 1550, 250),
+        ];
+        let w = tracker.evaluate(&jumped);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].block_id, id_a);
+        assert_eq!(w[0].threshold_secs, 60);
+        assert_eq!(w[1].block_id, id_b);
+        assert_eq!(w[1].threshold_secs, 300);
+
+        // If A somehow reports 240s remaining on the same date, 5m must stay suppressed.
+        let higher_same_day = [allowance_block(id_a, "A", true, "2026-12-20", 1800, 1560, 240)];
+        assert_eq!(tracker.evaluate(&higher_same_day), []);
+
+        // Date rollover prunes stale dates and re-arms warnings.
+        let next_day = [allowance_block(id_a, "A", true, "2026-12-21", 1800, 1550, 250)];
+        let w = tracker.evaluate(&next_day);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].block_id, id_a);
+        assert_eq!(w[0].date, "2026-12-21");
+        assert_eq!(w[0].threshold_secs, 300);
+        assert!(tracker.notified.iter().all(|(_, d, _)| d == "2026-12-21"));
+    }
+
+    #[test]
+    fn allowance_warning_formatting() {
+        let id = Uuid::from_u128(105);
+        let make = |remaining_secs| AllowanceWarning {
+            block_id: id,
+            block_name: "News".to_owned(),
+            date: "2026-12-20".to_owned(),
+            threshold_secs: 300,
+            remaining_secs,
+        };
+        assert_eq!(make(300).summary(), "Bastion: News (5 min left)");
+        assert_eq!(make(300).body(), "News has 5 min of daily allowance remaining before blocking starts.");
+        assert_eq!(make(60).summary(), "Bastion: News (1 min left)");
+        assert_eq!(make(150).summary(), "Bastion: News (2m 30s left)");
+        assert_eq!(make(45).summary(), "Bastion: News (<1 min left)");
+    }
+
+    #[test]
+    fn escape_applescript_string_sanitizes_quotes_backslashes_and_newlines() {
+        assert_eq!(escape_applescript_string("simple text"), "simple text");
+        assert_eq!(escape_applescript_string("a\\b\"c"), "a\\\\b\\\"c");
+        assert_eq!(escape_applescript_string("line1\r\nline2\rline3\nline4"), "line1 line2 line3 line4");
+        assert_eq!(escape_applescript_string("say \"hi\"\r\n\\done\\"), "say \\\"hi\\\" \\\\done\\\\");
     }
 }

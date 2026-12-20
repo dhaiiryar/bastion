@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use bastion_core::UsageKind;
+use bastion_core::{AllowanceStatus, UsageKind};
 use bastion_ipc::{ApiError, Client, IpcError, Request, Response, WebUsageTarget};
 use bastion_platform::BrowserKind;
 use clap::Parser;
@@ -57,6 +57,9 @@ enum NmhRequest {
     Status {
         id: u64,
     },
+    GetAllowances {
+        id: u64,
+    },
     ReportUsage {
         #[serde(default)]
         id: Option<u64>,
@@ -80,7 +83,10 @@ enum NmhRequest {
 impl NmhRequest {
     const fn id(&self) -> Option<u64> {
         match self {
-            Self::Heartbeat { id, .. } | Self::CheckUrl { id, .. } | Self::Status { id } => Some(*id),
+            Self::Heartbeat { id, .. }
+            | Self::CheckUrl { id, .. }
+            | Self::Status { id }
+            | Self::GetAllowances { id } => Some(*id),
             Self::ReportUsage { id, .. } | Self::ReportBackgroundUsage { id, .. } => *id,
         }
     }
@@ -103,6 +109,8 @@ enum NmhResponse {
         blocked: bool,
         matched_blocks: Vec<Uuid>,
         matched_block_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_remaining_secs: Option<u32>,
     },
     Status {
         id: u64,
@@ -115,6 +123,12 @@ enum NmhResponse {
         id: Option<u64>,
         recorded_secs: u32,
         triggered_blocks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowance_remaining_secs: Option<u32>,
+    },
+    Allowances {
+        id: u64,
+        allowances: Vec<AllowanceStatus>,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +186,7 @@ impl DaemonBridge {
             }
             NmhRequest::CheckUrl { url, .. } => Request::CheckUrl { url },
             NmhRequest::Status { .. } => Request::Status,
+            NmhRequest::GetAllowances { .. } => Request::GetAllowances,
             NmhRequest::ReportUsage { domain, url, duration_secs, background, .. } => {
                 Request::ReportUsage { kind: UsageKind::Site, target: domain, url, duration_secs, background }
             }
@@ -193,8 +208,15 @@ impl DaemonBridge {
                 next_heartbeat_secs,
                 background_allowance_tracking,
             },
-            Ok(Response::UrlCheck { url, blocked, matched_blocks, matched_block_names }) => {
-                NmhResponse::UrlCheck { id: req_id.unwrap_or(0), url, blocked, matched_blocks, matched_block_names }
+            Ok(Response::UrlCheck { url, blocked, matched_blocks, matched_block_names, allowance_remaining_secs }) => {
+                NmhResponse::UrlCheck {
+                    id: req_id.unwrap_or(0),
+                    url,
+                    blocked,
+                    matched_blocks,
+                    matched_block_names,
+                    allowance_remaining_secs,
+                }
             }
             Ok(Response::Status(status)) => NmhResponse::Status {
                 id: req_id.unwrap_or(0),
@@ -202,11 +224,15 @@ impl DaemonBridge {
                 active_block_count: status.active_block_count,
                 locked_block_count: status.locked_block_count,
             },
-            Ok(Response::UsageRecorded { recorded_secs, triggered_blocks }) => NmhResponse::UsageAck {
-                id: req_id,
-                recorded_secs,
-                triggered_blocks: triggered_blocks.into_iter().map(|b| b.to_string()).collect(),
-            },
+            Ok(Response::UsageRecorded { recorded_secs, triggered_blocks, allowance_remaining_secs }) => {
+                NmhResponse::UsageAck {
+                    id: req_id,
+                    recorded_secs,
+                    triggered_blocks: triggered_blocks.into_iter().map(|b| b.to_string()).collect(),
+                    allowance_remaining_secs,
+                }
+            }
+            Ok(Response::Allowances { allowances }) => NmhResponse::Allowances { id: req_id.unwrap_or(0), allowances },
             Ok(Response::Error { error }) => {
                 NmhResponse::Error { id: req_id, code: api_error_code(&error).to_owned(), message: error.to_string() }
             }
@@ -410,6 +436,14 @@ mod tests {
         .expect("parse status");
         assert_eq!(status, NmhRequest::Status { id: 4 });
 
+        let get_allowances: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 8,
+            "type": "get_allowances"
+        }))
+        .expect("parse get_allowances");
+        assert_eq!(get_allowances.id(), Some(8));
+        assert_eq!(get_allowances, NmhRequest::GetAllowances { id: 8 });
+
         let report_usage: NmhRequest = serde_json::from_value(serde_json::json!({
             "id": 5,
             "type": "report_usage",
@@ -483,12 +517,19 @@ mod tests {
             id: Some(5),
             recorded_secs: 30,
             triggered_blocks: vec!["00000000-0000-0000-0000-00000000002a".to_owned()],
+            allowance_remaining_secs: Some(720),
         };
         let usage_ack_val = serde_json::to_value(&usage_ack).expect("serialize usage_ack");
         assert_eq!(usage_ack_val["type"], "usage_ack");
+        assert_eq!(usage_ack_val["allowance_remaining_secs"], 720);
         assert_eq!(serde_json::from_value::<NmhResponse>(usage_ack_val).expect("round-trip usage_ack"), usage_ack);
 
-        let usage_ack_no_id = NmhResponse::UsageAck { id: None, recorded_secs: 15, triggered_blocks: Vec::new() };
+        let usage_ack_no_id = NmhResponse::UsageAck {
+            id: None,
+            recorded_secs: 15,
+            triggered_blocks: Vec::new(),
+            allowance_remaining_secs: None,
+        };
         let usage_ack_no_id_val = serde_json::to_value(&usage_ack_no_id).expect("serialize usage_ack without id");
         assert_eq!(
             usage_ack_no_id_val,
@@ -497,6 +538,44 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<NmhResponse>(usage_ack_no_id_val).expect("round-trip usage_ack without id"),
             usage_ack_no_id
+        );
+
+        let legacy_url_check: NmhResponse = serde_json::from_value(serde_json::json!({
+            "id": 9,
+            "type": "url_check",
+            "url": "https://reddit.com/",
+            "blocked": false,
+            "matched_blocks": [],
+            "matched_block_names": []
+        }))
+        .expect("parse legacy url_check");
+        assert_eq!(
+            legacy_url_check,
+            NmhResponse::UrlCheck {
+                id: 9,
+                url: "https://reddit.com/".to_owned(),
+                blocked: false,
+                matched_blocks: vec![],
+                matched_block_names: vec![],
+                allowance_remaining_secs: None,
+            }
+        );
+
+        let legacy_usage_ack: NmhResponse = serde_json::from_value(serde_json::json!({
+            "id": 10,
+            "type": "usage_ack",
+            "recorded_secs": 15,
+            "triggered_blocks": []
+        }))
+        .expect("parse legacy usage_ack");
+        assert_eq!(
+            legacy_usage_ack,
+            NmhResponse::UsageAck {
+                id: Some(10),
+                recorded_secs: 15,
+                triggered_blocks: vec![],
+                allowance_remaining_secs: None,
+            }
         );
 
         let err_no_id =
@@ -599,6 +678,7 @@ mod unix_tests {
 
     use super::*;
 
+    #[expect(clippy::too_many_lines, reason = "mock daemon handles all NMH-bridged IPC variants in tests")]
     fn spawn_mock_daemon(socket_path: &std::path::Path) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = UnixListener::bind(socket_path).expect("bind mock daemon");
         let connections = Arc::new(AtomicUsize::new(0));
@@ -629,11 +709,31 @@ mod unix_tests {
                                 background_allowance_tracking: true,
                             }
                         }
+                        Request::CheckUrl { url } if url == "https://reddit.com/" => Response::UrlCheck {
+                            url,
+                            blocked: false,
+                            matched_blocks: Vec::new(),
+                            matched_block_names: Vec::new(),
+                            allowance_remaining_secs: Some(720),
+                        },
                         Request::CheckUrl { url } => Response::UrlCheck {
                             url,
                             blocked: true,
                             matched_blocks: vec![Uuid::from_u128(1)],
                             matched_block_names: vec!["Focus".to_owned()],
+                            allowance_remaining_secs: None,
+                        },
+                        Request::GetAllowances => Response::Allowances {
+                            allowances: vec![AllowanceStatus {
+                                block_id: Uuid::from_u128(5),
+                                block_name: "Social".to_owned(),
+                                date: "2026-12-20".to_owned(),
+                                daily_limit_secs: 1800,
+                                used_secs: 1080,
+                                remaining_secs: 720,
+                                exhausted: false,
+                                count_background: false,
+                            }],
                         },
                         Request::Status => Response::Status(DaemonStatus {
                             daemon_version: "0.1.0".to_owned(),
@@ -665,6 +765,7 @@ mod unix_tests {
                                 Response::UsageRecorded {
                                     recorded_secs: duration_secs,
                                     triggered_blocks: vec![Uuid::from_u128(99)],
+                                    allowance_remaining_secs: Some(0),
                                 }
                             } else if target == "youtube.com"
                                 || url.as_deref() == Some("https://youtube.com/shorts/abc")
@@ -672,9 +773,14 @@ mod unix_tests {
                                 Response::UsageRecorded {
                                     recorded_secs: duration_secs,
                                     triggered_blocks: vec![Uuid::from_u128(42)],
+                                    allowance_remaining_secs: Some(0),
                                 }
                             } else {
-                                Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: Vec::new() }
+                                Response::UsageRecorded {
+                                    recorded_secs: duration_secs,
+                                    triggered_blocks: Vec::new(),
+                                    allowance_remaining_secs: (target == "reddit.com").then_some(690),
+                                }
                             }
                         }
                         Request::ReportBackgroundWebUsage { targets, foreground_target, duration_secs } => {
@@ -686,9 +792,14 @@ mod unix_tests {
                                 Response::UsageRecorded {
                                     recorded_secs: duration_secs,
                                     triggered_blocks: vec![Uuid::from_u128(77)],
+                                    allowance_remaining_secs: None,
                                 }
                             } else {
-                                Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: Vec::new() }
+                                Response::UsageRecorded {
+                                    recorded_secs: duration_secs,
+                                    triggered_blocks: Vec::new(),
+                                    allowance_remaining_secs: None,
+                                }
                             }
                         }
                         other => panic!("unexpected IPC request: {other:?}"),
@@ -703,6 +814,7 @@ mod unix_tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "end-to-end NMH bridge dispatch and reconnect test")]
     async fn dispatch_handles_browser_resolution_reconnect_and_errors() {
         let dir = TempDir::new().expect("create temp dir");
         let socket_path = dir.path().join("bastiond.sock");
@@ -748,6 +860,7 @@ mod unix_tests {
                 blocked: true,
                 matched_blocks: vec![Uuid::from_u128(1)],
                 matched_block_names: vec!["Focus".to_owned()],
+                allowance_remaining_secs: None,
             }
         );
         assert_eq!(connections.load(Ordering::SeqCst), 2);
@@ -778,6 +891,7 @@ mod unix_tests {
                 id: Some(15),
                 recorded_secs: 30,
                 triggered_blocks: vec![Uuid::from_u128(42).to_string()],
+                allowance_remaining_secs: Some(0),
             }
         );
 
@@ -790,6 +904,7 @@ mod unix_tests {
                 id: Some(17),
                 recorded_secs: 12,
                 triggered_blocks: vec![Uuid::from_u128(42).to_string()],
+                allowance_remaining_secs: Some(0),
             }
         );
 
@@ -804,12 +919,21 @@ mod unix_tests {
                 id: Some(18),
                 recorded_secs: 10,
                 triggered_blocks: vec![Uuid::from_u128(99).to_string()],
+                allowance_remaining_secs: Some(0),
             }
         );
 
         let resp =
             firefox_bridge.handle_raw(br#"{"type":"report_usage","domain":"example.com","duration_secs":10}"#).await;
-        assert_eq!(resp, NmhResponse::UsageAck { id: None, recorded_secs: 10, triggered_blocks: Vec::new() });
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: None,
+                recorded_secs: 10,
+                triggered_blocks: Vec::new(),
+                allowance_remaining_secs: None,
+            }
+        );
 
         let resp = firefox_bridge
             .handle_raw(br#"{"id":16,"type":"report_usage","domain":"youtube.com","duration_secs":0}"#)
@@ -820,6 +944,59 @@ mod unix_tests {
         let mut dead_bridge = DaemonBridge::new(dir.path().join("missing.sock"), Some(BrowserKind::Chrome));
         let resp = dead_bridge.handle_raw(br#"{"id":14,"type":"status"}"#).await;
         assert!(matches!(resp, NmhResponse::Error { id: Some(14), ref code, .. } if code == "daemon_unavailable"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_forwards_allowance_remaining_and_get_allowances() {
+        let dir = TempDir::new().expect("create temp dir");
+        let socket_path = dir.path().join("bastiond.sock");
+        let (_connections, server_task) = spawn_mock_daemon(&socket_path);
+        let mut bridge = DaemonBridge::new(socket_path, Some(BrowserKind::Chrome));
+
+        let resp = bridge.handle_raw(br#"{"id":22,"type":"check_url","url":"https://reddit.com/"}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::UrlCheck {
+                id: 22,
+                url: "https://reddit.com/".to_owned(),
+                blocked: false,
+                matched_blocks: Vec::new(),
+                matched_block_names: Vec::new(),
+                allowance_remaining_secs: Some(720),
+            }
+        );
+
+        let resp =
+            bridge.handle_raw(br#"{"id":23,"type":"report_usage","domain":"reddit.com","duration_secs":30}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: Some(23),
+                recorded_secs: 30,
+                triggered_blocks: Vec::new(),
+                allowance_remaining_secs: Some(690),
+            }
+        );
+
+        let resp = bridge.handle_raw(br#"{"id":24,"type":"get_allowances"}"#).await;
+        assert_eq!(
+            resp,
+            NmhResponse::Allowances {
+                id: 24,
+                allowances: vec![AllowanceStatus {
+                    block_id: Uuid::from_u128(5),
+                    block_name: "Social".to_owned(),
+                    date: "2026-12-20".to_owned(),
+                    daily_limit_secs: 1800,
+                    used_secs: 1080,
+                    remaining_secs: 720,
+                    exhausted: false,
+                    count_background: false,
+                }],
+            }
+        );
 
         server_task.abort();
     }
@@ -842,6 +1019,7 @@ mod unix_tests {
                 id: Some(20),
                 recorded_secs: 15,
                 triggered_blocks: vec![Uuid::from_u128(77).to_string()],
+                allowance_remaining_secs: None,
             }
         );
 
@@ -850,7 +1028,15 @@ mod unix_tests {
                 br#"{"type":"report_background_usage","targets":[{"domain":"reddit.com"}],"foreground_target":{"domain":"youtube.com"},"duration_secs":10}"#,
             )
             .await;
-        assert_eq!(resp, NmhResponse::UsageAck { id: None, recorded_secs: 10, triggered_blocks: Vec::new() });
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: None,
+                recorded_secs: 10,
+                triggered_blocks: Vec::new(),
+                allowance_remaining_secs: None,
+            }
+        );
 
         let resp = bridge
             .handle_raw(

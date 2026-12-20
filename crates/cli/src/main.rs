@@ -796,7 +796,7 @@ fn print_response(response: &Response, json: bool) {
         Response::LoginCheck { allowed, reason, frozen_until } => {
             println!("{}", format_login_check(*allowed, reason.as_deref(), *frozen_until));
         }
-        Response::UsageRecorded { recorded_secs, triggered_blocks } => {
+        Response::UsageRecorded { recorded_secs, triggered_blocks, .. } => {
             println!("{}", format_usage_recorded(*recorded_secs, triggered_blocks));
         }
         Response::DailyReport(report) => println!("{}", format_daily_report(report)),

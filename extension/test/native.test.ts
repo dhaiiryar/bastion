@@ -339,4 +339,80 @@ describe("NativeHostClient", () => {
       triggered_blocks: [],
     });
   });
+
+  it("sends get_allowances requests and resolves allowances responses", async () => {
+    const port = new MockPort();
+    const client = new NativeHostClient({ connectFn: () => port, timeoutMs: 1000 });
+
+    const promise = client.getAllowances();
+    expect(port.posted).toHaveLength(1);
+    const req = port.posted[0] as { id: number; type: string };
+    expect(req.type).toBe("get_allowances");
+
+    const allowances = [
+      {
+        block_id: "blk-1",
+        block_name: "YouTube",
+        date: "2026-12-20",
+        daily_limit_secs: 1800,
+        used_secs: 600,
+        remaining_secs: 1200,
+        exhausted: false,
+        count_background: true,
+      },
+      {
+        block_id: "blk-2",
+        block_name: "Reddit",
+        date: "2026-12-20",
+        daily_limit_secs: 600,
+        used_secs: 600,
+        remaining_secs: 0,
+        exhausted: true,
+      },
+    ];
+
+    port.emitMessage({
+      id: req.id,
+      type: "allowances",
+      allowances,
+    });
+
+    const response = await promise;
+    expect(response).toEqual({
+      id: req.id,
+      type: "allowances",
+      allowances,
+    });
+  });
+
+  it("preserves allowance_remaining_secs on checkUrl and reportUsage responses", async () => {
+    const port = new MockPort();
+    const client = new NativeHostClient({ connectFn: () => port, timeoutMs: 1000 });
+
+    const checkPromise = client.checkUrl("https://youtube.com/watch?v=1");
+    const checkReq = port.posted[0] as { id: number };
+    port.emitMessage({
+      id: checkReq.id,
+      type: "url_check",
+      url: "https://youtube.com/watch?v=1",
+      blocked: false,
+      matched_blocks: [],
+      matched_block_names: [],
+      allowance_remaining_secs: 720,
+    });
+    const checkRes = await checkPromise;
+    expect(checkRes.allowance_remaining_secs).toBe(720);
+
+    const usagePromise = client.reportUsage("youtube.com", 30, "https://youtube.com/watch?v=1");
+    const usageReq = port.posted[1] as { id: number };
+    port.emitMessage({
+      id: usageReq.id,
+      type: "usage_ack",
+      recorded_secs: 30,
+      triggered_blocks: [],
+      allowance_remaining_secs: 690,
+    });
+    const usageRes = await usagePromise;
+    expect(usageRes.allowance_remaining_secs).toBe(690);
+  });
 });

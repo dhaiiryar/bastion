@@ -1,5 +1,6 @@
 import { NativeHostClient } from "./native.js";
 import type {
+  AllowanceStatus,
   ExtensionState,
   GoBackMessage,
   GoBackResponse,
@@ -26,6 +27,7 @@ const STORAGE_KEYS = [
   "daemonVersion",
   "activeBlockCount",
   "lockedBlockCount",
+  "allowances",
 ] as const;
 
 const nativeClient = new NativeHostClient();
@@ -62,6 +64,7 @@ let backgroundAllowanceTracking = false;
 let backgroundSinceMs: number | null = null;
 let trackingInitialized = false;
 let hydratePromise: Promise<void> | null = null;
+let activeTabAllowanceRemainingSecs: number | null = null;
 
 function isTrackingActive(): boolean {
   if (!windowFocused || idleState === "locked") {
@@ -81,6 +84,20 @@ const inFlightChecks = new Map<number, string>();
 const checkGeneration = new Map<number, number>();
 const lastSafeUrlByTab = new Map<number, string>();
 const committedUrlByTab = new Map<number, string>();
+const allowanceRemainingByTab = new Map<number, number | null>();
+
+function formatAllowanceBadge(remainingSecs: number): string {
+  if (remainingSecs <= 0) {
+    return "";
+  }
+  if (remainingSecs < 60) {
+    return "<1m";
+  }
+  if (remainingSecs < 6000) {
+    return `${Math.floor(remainingSecs / 60)}m`;
+  }
+  return `${Math.floor(remainingSecs / 3600)}h`;
+}
 
 function detectBrowserName(): string {
   const baseUrl = chrome.runtime.getURL("");
@@ -135,6 +152,9 @@ async function loadState(): Promise<ExtensionState> {
       typeof stored["activeBlockCount"] === "number" ? stored["activeBlockCount"] : null,
     lockedBlockCount:
       typeof stored["lockedBlockCount"] === "number" ? stored["lockedBlockCount"] : null,
+    allowances: Array.isArray(stored["allowances"])
+      ? (stored["allowances"] as AllowanceStatus[])
+      : [],
   };
 }
 
@@ -147,9 +167,19 @@ async function saveStatePatch(patch: Partial<ExtensionState>): Promise<Extension
 
 async function updateBadge(state: ExtensionState): Promise<void> {
   try {
+    let textColor = "#ffffff";
     if (!state.connected) {
       await chrome.action.setBadgeText({ text: "!" });
       await chrome.action.setBadgeBackgroundColor({ color: "#f59e0b" });
+    } else if (
+      activeTabAllowanceRemainingSecs !== null &&
+      activeTabAllowanceRemainingSecs > 0
+    ) {
+      await chrome.action.setBadgeText({
+        text: formatAllowanceBadge(activeTabAllowanceRemainingSecs),
+      });
+      await chrome.action.setBadgeBackgroundColor({ color: "#eab308" });
+      textColor = "#111827";
     } else if (state.activeWebBlocks) {
       await chrome.action.setBadgeText({ text: "ON" });
       await chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
@@ -158,7 +188,7 @@ async function updateBadge(state: ExtensionState): Promise<void> {
     }
 
     if (typeof chrome.action.setBadgeTextColor === "function") {
-      await chrome.action.setBadgeTextColor({ color: "#ffffff" });
+      await chrome.action.setBadgeTextColor({ color: textColor });
     }
   } catch {
     // Ignore action badge errors if browser action is temporarily unavailable.
@@ -336,6 +366,16 @@ async function sendUsageReport(
       chunk.durationSecs,
       chunk.url ?? undefined,
     );
+    if (chunk.domain === activeDomain && chunk.url === activeUrl) {
+      activeTabAllowanceRemainingSecs =
+        typeof ack.allowance_remaining_secs === "number"
+          ? ack.allowance_remaining_secs
+          : null;
+      if (activeTabId !== null) {
+        allowanceRemainingByTab.set(activeTabId, activeTabAllowanceRemainingSecs);
+      }
+      await updateBadge(await loadState());
+    }
     if (recheckOnTrigger && ack.triggered_blocks.length > 0) {
       await recheckActiveTabs(true);
     }
@@ -661,13 +701,18 @@ async function handleTabActivated(tabId: number, windowId: number): Promise<void
     }
     if (!win.focused) {
       if (windowFocused) {
+        activeTabAllowanceRemainingSecs = null;
         await transitionTracking(activeDomain, activeUrl, false, now);
+        await updateBadge(await loadState());
       }
     } else {
       const nextUrl =
         typeof tab.url === "string" && shouldCheckUrl(tab.url) ? tab.url : null;
       const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
+      activeTabAllowanceRemainingSecs =
+        nextUrl !== null ? (allowanceRemainingByTab.get(tabId) ?? null) : null;
       await transitionTracking(nextDomain, nextUrl, true, now, tabId, Boolean(tab.audible));
+      await updateBadge(await loadState());
     }
 
     if (typeof tab.url === "string") {
@@ -692,6 +737,13 @@ async function handleActiveTabUrlUpdated(
     }
     const nextUrl = shouldCheckUrl(url) ? url : null;
     const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
+    if (nextUrl === null) {
+      if (tabId !== undefined) {
+        allowanceRemainingByTab.delete(tabId);
+      }
+      activeTabAllowanceRemainingSecs = null;
+      await updateBadge(await loadState());
+    }
     await transitionTracking(nextDomain, nextUrl, true, now, tabId, audible);
   } catch {
     // Window may have closed mid-event.
@@ -701,7 +753,9 @@ async function handleActiveTabUrlUpdated(
 async function handleWindowFocusChanged(windowId: number): Promise<void> {
   const now = Date.now();
   if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    activeTabAllowanceRemainingSecs = null;
     await transitionTracking(activeDomain, activeUrl, false, now);
+    await updateBadge(await loadState());
     return;
   }
 
@@ -713,9 +767,14 @@ async function handleWindowFocusChanged(windowId: number): Promise<void> {
         : null;
     const nextDomain = nextUrl !== null ? extractHostname(nextUrl) : null;
     const tabId = activeTab && typeof activeTab.id === "number" ? activeTab.id : null;
+    activeTabAllowanceRemainingSecs =
+      tabId !== null && nextUrl !== null ? (allowanceRemainingByTab.get(tabId) ?? null) : null;
     await transitionTracking(nextDomain, nextUrl, true, now, tabId, Boolean(activeTab?.audible));
+    await updateBadge(await loadState());
   } catch {
+    activeTabAllowanceRemainingSecs = null;
     await transitionTracking(null, null, true, now, null, false);
+    await updateBadge(await loadState());
   }
 }
 
@@ -772,6 +831,12 @@ async function runHeartbeat(includeStatus: boolean): Promise<ExtensionState> {
       } catch {
         // Keep heartbeat success even if optional status query fails.
       }
+      try {
+        const allowancesRes = await nativeClient.getAllowances();
+        patch.allowances = allowancesRes.allowances;
+      } catch {
+        // Keep heartbeat success even if optional allowances query fails.
+      }
     }
 
     const updated = await saveStatePatch(patch);
@@ -811,6 +876,11 @@ async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
       return;
     }
     if (result.blocked) {
+      allowanceRemainingByTab.delete(tabId);
+      if (tabId === activeTabId) {
+        activeTabAllowanceRemainingSecs = null;
+        await updateBadge(await loadState());
+      }
       const committed = committedUrlByTab.get(tabId) === url;
       committedUrlByTab.delete(tabId);
       const targetUrl = buildBlockedPageUrl(
@@ -826,6 +896,15 @@ async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
       }
     } else {
       lastSafeUrlByTab.set(tabId, url);
+      const rem =
+        typeof result.allowance_remaining_secs === "number"
+          ? result.allowance_remaining_secs
+          : null;
+      allowanceRemainingByTab.set(tabId, rem);
+      if (tabId === activeTabId) {
+        activeTabAllowanceRemainingSecs = rem;
+        await updateBadge(await loadState());
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -923,7 +1002,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   checkGeneration.delete(tabId);
   lastSafeUrlByTab.delete(tabId);
   committedUrlByTab.delete(tabId);
+  allowanceRemainingByTab.delete(tabId);
   if (tabId === activeTabId) {
+    activeTabAllowanceRemainingSecs = null;
+    void loadState().then((state) => updateBadge(state));
     void transitionTracking(null, null, windowFocused, Date.now(), null, false);
   }
 });
@@ -973,7 +1055,15 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   (async () => {
     try {
       if (message.type === "get_state") {
-        const state = await loadState();
+        let state = await loadState();
+        if (state.connected) {
+          try {
+            const allowancesRes = await nativeClient.getAllowances();
+            state = await saveStatePatch({ allowances: allowancesRes.allowances });
+          } catch {
+            // Fall back to cached allowances if refresh fails.
+          }
+        }
         const response: PopupResponse = { ok: true, state };
         sendResponse(response);
         return;
@@ -1011,10 +1101,12 @@ export {
   checkAndEnforceTab,
   flushBackgroundUsage,
   flushUsage,
+  formatAllowanceBadge,
   handleActiveTabAudibleChanged,
   handleActiveTabUrlUpdated,
   handleIdleStateChanged,
   handleTabActivated,
+  handleWindowFocusChanged,
   IDLE_DETECTION_INTERVAL_SECS,
   MAX_SUSPEND_JUMP_SECS,
   recheckActiveTabs,
