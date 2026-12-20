@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use bastion_platform::{ActiveWindow, ActiveWindowTracker, PlatformError, WindowTrackerKind, WindowTrackerStatus};
 use serde_json::Value;
@@ -26,6 +27,69 @@ const GNOME_GDBUS_ARGS: &[&str] = &[
     "org.gnome.Shell.Eval",
     GNOME_EVAL_SCRIPT,
 ];
+
+const MUTTER_IDLE_GDBUS_ARGS: &[&str] = &[
+    "call",
+    "--session",
+    "--dest",
+    "org.gnome.Mutter.IdleMonitor",
+    "--object-path",
+    "/org/gnome/Mutter/IdleMonitor/Core",
+    "--method",
+    "org.gnome.Mutter.IdleMonitor.GetIdletime",
+];
+
+const FREEDESKTOP_IDLE_GDBUS_ARGS: &[&str] = &[
+    "call",
+    "--session",
+    "--dest",
+    "org.freedesktop.ScreenSaver",
+    "--object-path",
+    "/org/freedesktop/ScreenSaver",
+    "--method",
+    "org.freedesktop.ScreenSaver.GetSessionIdleTime",
+];
+
+/// Queries the desktop session idle duration using [`SystemWindowCommandRunner`].
+///
+/// Returns `None` when no supported D-Bus idle interface responds with a parseable value.
+pub fn query_desktop_idle_duration() -> Option<Duration> {
+    query_desktop_idle_duration_with(&SystemWindowCommandRunner)
+}
+
+/// Queries the desktop session idle duration via `runner`, trying GNOME Mutter first and falling
+/// back to `org.freedesktop.ScreenSaver`.
+pub fn query_desktop_idle_duration_with<R: WindowCommandRunner>(runner: &R) -> Option<Duration> {
+    if let Ok(output) = runner.run("gdbus", MUTTER_IDLE_GDBUS_ARGS)
+        && let Some(ms) = parse_gdbus_uint_tuple(&output, &["uint64"])
+    {
+        return Some(Duration::from_millis(ms));
+    }
+
+    if let Ok(output) = runner.run("gdbus", FREEDESKTOP_IDLE_GDBUS_ARGS)
+        && let Some(secs) = parse_gdbus_uint_tuple(&output, &["uint32", "uint64"])
+    {
+        return Some(Duration::from_secs(secs));
+    }
+
+    None
+}
+
+fn parse_gdbus_uint_tuple(output: &str, allowed_types: &[&str]) -> Option<u64> {
+    let trimmed = output.trim();
+    let inner = trimmed.strip_prefix('(')?.strip_suffix(')')?;
+    let single = inner.strip_suffix(',').unwrap_or(inner).trim();
+    if single.contains(',') {
+        return None;
+    }
+    let mut parts = single.split_whitespace();
+    let ty = parts.next()?;
+    let val = parts.next()?;
+    if parts.next().is_some() || !allowed_types.contains(&ty) {
+        return None;
+    }
+    val.parse::<u64>().ok()
+}
 
 /// Abstraction over external desktop-environment commands so window tracking can be unit-tested.
 pub trait WindowCommandRunner: Send + Sync + fmt::Debug {
@@ -962,5 +1026,50 @@ _NET_WM_PID(CARDINAL) = 5150
             .run("bastion-nonexistent-window-tracker-binary-xyz", &[])
             .expect_err("missing binary must error");
         assert!(matches!(err, PlatformError::Unavailable(_)));
+    }
+
+    #[test]
+    fn query_desktop_idle_duration_parses_mutter_and_screensaver_and_handles_failures() {
+        // Mutter returns milliseconds as uint64.
+        let mutter_runner = MockWindowCommandRunner::with_responses(vec![Ok("(uint64 185000,)\n".to_owned())]);
+        assert_eq!(query_desktop_idle_duration_with(&mutter_runner), Some(Duration::from_secs(185)));
+        assert_eq!(mutter_runner.calls().len(), 1);
+        assert_eq!(mutter_runner.calls()[0].0, "gdbus");
+        assert_eq!(mutter_runner.calls()[0].1, MUTTER_IDLE_GDBUS_ARGS);
+
+        // Fallback to ScreenSaver returning uint32 seconds.
+        let ss_u32_runner = MockWindowCommandRunner::with_responses(vec![
+            Err(PlatformError::CommandFailed { command: "gdbus".to_owned(), stderr: "ServiceUnknown".to_owned() }),
+            Ok("(uint32 240,)\n".to_owned()),
+        ]);
+        assert_eq!(query_desktop_idle_duration_with(&ss_u32_runner), Some(Duration::from_secs(240)));
+        assert_eq!(ss_u32_runner.calls().len(), 2);
+        assert_eq!(ss_u32_runner.calls()[1].1, FREEDESKTOP_IDLE_GDBUS_ARGS);
+
+        // Fallback to ScreenSaver returning uint64 seconds when Mutter returns unparseable output.
+        let ss_u64_runner = MockWindowCommandRunner::with_responses(vec![
+            Ok("(int32 123,)\n".to_owned()),
+            Ok("(uint64 300,)\n".to_owned()),
+        ]);
+        assert_eq!(query_desktop_idle_duration_with(&ss_u64_runner), Some(Duration::from_secs(300)));
+
+        // Both fail -> None.
+        let fail_runner = MockWindowCommandRunner::with_responses(vec![
+            Err(PlatformError::Unavailable("`gdbus` binary not found".to_owned())),
+            Err(PlatformError::Unavailable("`gdbus` binary not found".to_owned())),
+        ]);
+        assert_eq!(query_desktop_idle_duration_with(&fail_runner), None);
+
+        // Both return invalid output -> None.
+        let bad_out_runner =
+            MockWindowCommandRunner::with_responses(vec![Ok("garbage".to_owned()), Ok("(string 'nope',)".to_owned())]);
+        assert_eq!(query_desktop_idle_duration_with(&bad_out_runner), None);
+
+        // Multi-element tuples are rejected.
+        let multi_elem_runner = MockWindowCommandRunner::with_responses(vec![
+            Ok("(uint64 100, 'extra')".to_owned()),
+            Ok("(uint32 200, 'extra')".to_owned()),
+        ]);
+        assert_eq!(query_desktop_idle_duration_with(&multi_elem_runner), None);
     }
 }
