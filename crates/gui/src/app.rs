@@ -34,6 +34,10 @@ const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
 const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
+#[cfg(target_os = "linux")]
+const LINUX_APP_ID: &str = "bastion";
+#[cfg(target_os = "linux")]
+const DESKTOP_IDLE_THRESHOLD: Duration = Duration::from_secs(180);
 
 /// Active navigation destination in the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2291,6 +2295,11 @@ impl BastionApp {
     }
 
     fn poll_active_window_task(&mut self) -> Task<Message> {
+        enum WindowPollOutcome {
+            Idle,
+            Window(Option<ActiveWindow>),
+        }
+
         if self.polling_window
             || self.snapshot.as_ref().is_none_or(|s| s.status.window_tracker.active)
             || !self.window_tracker.status().active
@@ -2302,16 +2311,35 @@ impl BastionApp {
         let socket = self.socket_path.clone();
         Task::perform(
             async move {
-                let win = tokio::task::spawn_blocking(move || tracker.active_window())
-                    .await
-                    .map_err(|err| format!("active window poll panicked: {err}"))?
-                    .map_err(|err| err.to_string())?;
-                let Some(win) = win.filter(|w| active_window_target(w).is_some()) else {
-                    return Ok(Vec::new());
-                };
-                let (_recorded_secs, triggered_blocks) =
-                    ipc_client::report_window_usage(&socket, win, WINDOW_POLL_SECS).await?;
-                Ok(triggered_blocks)
+                let outcome = tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    if bastion_platform_linux::window_tracker::query_desktop_idle_duration()
+                        .is_some_and(|idle| idle >= DESKTOP_IDLE_THRESHOLD)
+                    {
+                        return Ok(WindowPollOutcome::Idle);
+                    }
+                    tracker.active_window().map(WindowPollOutcome::Window)
+                })
+                .await
+                .map_err(|err| format!("active window poll panicked: {err}"))?
+                .map_err(|err| err.to_string())?;
+                match outcome {
+                    WindowPollOutcome::Idle => {
+                        let idle_window =
+                            ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };
+                        let (_recorded_secs, triggered_blocks) =
+                            ipc_client::report_window_usage(&socket, idle_window, 0).await?;
+                        Ok(triggered_blocks)
+                    }
+                    WindowPollOutcome::Window(win) => {
+                        let Some(win) = win.filter(|w| active_window_target(w).is_some()) else {
+                            return Ok(Vec::new());
+                        };
+                        let (_recorded_secs, triggered_blocks) =
+                            ipc_client::report_window_usage(&socket, win, WINDOW_POLL_SECS).await?;
+                        Ok(triggered_blocks)
+                    }
+                }
             },
             Message::WindowUsageReported,
         )
@@ -2361,11 +2389,20 @@ pub fn active_window_target(window: &ActiveWindow) -> Option<String> {
 }
 
 fn main_window_settings() -> window::Settings {
+    #[cfg(target_os = "linux")]
+    let platform_specific = window::settings::PlatformSpecific {
+        application_id: LINUX_APP_ID.to_owned(),
+        ..window::settings::PlatformSpecific::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
     window::Settings {
         size: MAIN_WINDOW_SIZE,
         min_size: Some(MAIN_WINDOW_MIN_SIZE),
         icon: crate::icon::window_icon(),
         exit_on_close_request: false,
+        platform_specific,
         ..window::Settings::default()
     }
 }
@@ -3491,5 +3528,16 @@ mod tests {
 
         assert_eq!(app.apply_settings_state(&Message::ToggleLiveTrayEyeStatus(false)), Some(false));
         assert!(!app.settings.live_tray_eye_status);
+    }
+
+    #[test]
+    fn main_window_settings_sets_icon() {
+        assert!(main_window_settings().icon.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_window_settings_sets_linux_application_id() {
+        assert_eq!(main_window_settings().platform_specific.application_id, "bastion");
     }
 }

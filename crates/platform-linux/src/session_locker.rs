@@ -444,6 +444,15 @@ impl<R: LogindRunner + 'static> SessionLocker for LogindSessionLocker<R> {
             detail,
         }
     }
+
+    fn is_session_locked(&self) -> Result<bool, PlatformError> {
+        let sessions = self.runner.list_sessions()?;
+        let graphical: Vec<&LogindSession> = sessions.iter().filter(|s| is_graphical_user_session(s)).collect();
+        if graphical.is_empty() {
+            return Ok(false);
+        }
+        Ok(graphical.iter().all(|s| s.locked_hint))
+    }
 }
 
 impl<R: LogindRunner> Drop for LogindSessionLocker<R> {
@@ -462,6 +471,13 @@ impl<R: LogindRunner> Drop for LogindSessionLocker<R> {
             let _ = handle.join();
         }
     }
+}
+
+fn is_graphical_user_session(session: &LogindSession) -> bool {
+    session.uid != 0
+        && session.class == "user"
+        && matches!(session.session_type.as_str(), "wayland" | "x11" | "mir")
+        && matches!(session.state.as_str(), "active" | "online")
 }
 
 fn should_relock_session(session: &LogindSession) -> bool {
@@ -917,5 +933,49 @@ LockedHint=no
         locker.shutdown().expect("shutdown");
         assert!(!locker.status().active);
         assert_eq!(locker.status().mode, None);
+    }
+
+    #[test]
+    fn is_session_locked_handles_graphical_and_non_graphical_sessions() {
+        let make_locker = |sessions: Vec<LogindSession>| {
+            let runner = MockLogindRunner::with_sessions(sessions);
+            LogindSessionLocker::start_with_runner(runner, Duration::from_secs(60)).expect("start locker")
+        };
+
+        // Single unlocked Wayland session -> Ok(false)
+        let locker = make_locker(vec![session_obj("2", 1000, "alice", "user", "active", false)]);
+        assert!(!locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
+
+        // Single locked Wayland session -> Ok(true)
+        let locker = make_locker(vec![session_obj("2", 1000, "alice", "user", "active", true)]);
+        assert!(locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
+
+        // Locked Wayland session + unlocked SSH (tty) session -> Ok(true)
+        let mut ssh_session = session_obj("5", 1000, "alice", "user", "active", false);
+        ssh_session.session_type = "tty".to_owned();
+        let locker = make_locker(vec![session_obj("2", 1000, "alice", "user", "active", true), ssh_session]);
+        assert!(locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
+
+        // One locked + one unlocked graphical session -> Ok(false)
+        let mut x11_session = session_obj("3", 1001, "bob", "user", "online", false);
+        x11_session.session_type = "x11".to_owned();
+        let locker = make_locker(vec![session_obj("2", 1000, "alice", "user", "active", true), x11_session]);
+        assert!(!locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
+
+        // No graphical sessions (empty / greeter / root) -> Ok(false)
+        let locker = make_locker(vec![]);
+        assert!(!locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
+
+        let locker = make_locker(vec![
+            session_obj("1", 0, "root", "user", "active", true),
+            session_obj("c1", 120, "gdm", "greeter", "active", true),
+        ]);
+        assert!(!locker.is_session_locked().expect("query"));
+        locker.shutdown().expect("shutdown");
     }
 }

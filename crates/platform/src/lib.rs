@@ -547,6 +547,13 @@ pub trait SessionLocker: Send + Sync + fmt::Debug {
 
     /// Returns the current runtime status of the session locker.
     fn status(&self) -> SessionLockerStatus;
+
+    /// Returns `Ok(true)` when interactive graphical sessions are currently locked,
+    /// `Ok(false)` when unlocked or when session lock queries are unsupported, or `Err`
+    /// if querying lock state failed.
+    fn is_session_locked(&self) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
 }
 
 /// No-op [`SessionLocker`] implementation used when session locking is disabled or unsupported.

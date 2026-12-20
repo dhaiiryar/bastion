@@ -21,7 +21,7 @@ use bastion_platform::BrowserProcessController;
 use clap::{Parser, ValueEnum};
 use jiff::ZonedDateTime;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::clock::ClockTracker;
@@ -646,50 +646,8 @@ fn spawn_window_tracker_loop(
                     }
                 }
                 () = tokio::time::sleep(poll_interval) => {
-                    let window_opt = if enforcers.window_tracker.status().active {
-                        let tracker = Arc::clone(&enforcers.window_tracker);
-                        match tokio::task::spawn_blocking(move || tracker.active_window()).await {
-                            Ok(Ok(win)) => win,
-                            Ok(Err(err)) => {
-                                warn!(error = %err, "active window poll failed");
-                                None
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "active window poll task panicked");
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Some(win) = window_opt {
-                        let triggered = {
-                            let mut guard = state.lock().expect("daemon state mutex poisoned");
-                            guard.record_active_window_usage(&win, poll_secs_u32)
-                        };
-                        match triggered {
-                            Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
-                                info!(
-                                    ?triggered_blocks,
-                                    app_id = %win.app_id,
-                                    "daily allowance exhausted via active window tracking"
-                                );
-                                if let Err(err) = server::sync_policy(&state, &enforcers, &apply_lock).await {
-                                    error!(error = %err, "failed to apply policy after allowance exhaustion");
-                                }
-                                schedule_notify.notify_one();
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                warn!(error = %err, "failed to record active window usage");
-                            }
-                        }
-                        continue;
-                    }
-
                     let max_external_age = Duration::from_secs(clamped_secs.saturating_mul(2));
-                    run_proc_allowance_fallback(
+                    run_window_tracking_tick(
                         &state,
                         &enforcers,
                         &apply_lock,
@@ -702,6 +660,81 @@ fn spawn_window_tracker_loop(
             }
         }
     })
+}
+
+async fn run_window_tracking_tick(
+    state: &Arc<Mutex<DaemonState>>,
+    enforcers: &Enforcers,
+    apply_lock: &Arc<AsyncMutex<()>>,
+    schedule_notify: &Arc<Notify>,
+    max_external_age: Duration,
+    poll_secs_u32: u32,
+) {
+    let tracker_active = enforcers.window_tracker.status().active;
+    let fallback_needed =
+        state.lock().expect("daemon state mutex poisoned").should_run_proc_allowance_fallback(max_external_age);
+    if !tracker_active && !fallback_needed {
+        return;
+    }
+
+    let locker = Arc::clone(&enforcers.session_locker);
+    match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
+        Ok(Ok(true)) => {
+            debug!("skipping allowance usage tick while session is locked");
+            return;
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => {
+            debug!(error = %err, "session lock check failed; proceeding as unlocked");
+        }
+        Err(err) => {
+            debug!(error = %err, "session lock check task failed; proceeding as unlocked");
+        }
+    }
+
+    let window_opt = if tracker_active {
+        let tracker = Arc::clone(&enforcers.window_tracker);
+        match tokio::task::spawn_blocking(move || tracker.active_window()).await {
+            Ok(Ok(win)) => win,
+            Ok(Err(err)) => {
+                warn!(error = %err, "active window poll failed");
+                None
+            }
+            Err(err) => {
+                warn!(error = %err, "active window poll task panicked");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(win) = window_opt {
+        let triggered = {
+            let mut guard = state.lock().expect("daemon state mutex poisoned");
+            guard.record_active_window_usage(&win, poll_secs_u32)
+        };
+        match triggered {
+            Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
+                info!(
+                    ?triggered_blocks,
+                    app_id = %win.app_id,
+                    "daily allowance exhausted via active window tracking"
+                );
+                if let Err(err) = server::sync_policy(state, enforcers, apply_lock).await {
+                    error!(error = %err, "failed to apply policy after allowance exhaustion");
+                }
+                schedule_notify.notify_one();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "failed to record active window usage");
+            }
+        }
+        return;
+    }
+
+    run_proc_allowance_fallback(state, enforcers, apply_lock, schedule_notify, max_external_age, poll_secs_u32).await;
 }
 
 async fn run_proc_allowance_fallback(
@@ -962,5 +995,230 @@ mod tests {
 
         let parsed = Args::try_parse_from(["bastiond", "--stats-poll-secs", "0"]).expect("parse stats-poll-secs");
         assert_eq!(parsed.stats_poll_secs, 0);
+    }
+
+    #[derive(Debug)]
+    struct MockSessionLocker {
+        locked: bool,
+        queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl bastion_platform::SessionLocker for MockSessionLocker {
+        fn apply(&self, _frozen: Option<&FrozenSession>) -> Result<(), bastion_platform::PlatformError> {
+            Ok(())
+        }
+
+        fn shutdown(&self) -> Result<(), bastion_platform::PlatformError> {
+            Ok(())
+        }
+
+        fn status(&self) -> bastion_platform::SessionLockerStatus {
+            bastion_platform::SessionLockerStatus::default()
+        }
+
+        fn is_session_locked(&self) -> Result<bool, bastion_platform::PlatformError> {
+            self.queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.locked)
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockWindowTracker {
+        active: bool,
+        window: Option<bastion_platform::ActiveWindow>,
+        polls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl bastion_platform::ActiveWindowTracker for MockWindowTracker {
+        fn active_window(&self) -> Result<Option<bastion_platform::ActiveWindow>, bastion_platform::PlatformError> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.window.clone())
+        }
+
+        fn status(&self) -> bastion_platform::WindowTrackerStatus {
+            bastion_platform::WindowTrackerStatus {
+                kind: if self.active {
+                    bastion_platform::WindowTrackerKind::Hyprland
+                } else {
+                    bastion_platform::WindowTrackerKind::None
+                },
+                active: self.active,
+                detail: None,
+            }
+        }
+    }
+
+    fn make_test_state_with_allowance_block(
+        app_rule: &str,
+        daily_limit_secs: u32,
+    ) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>, bastion_core::BlockId) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut state = DaemonState::load(store, "boot-lock-test".to_owned()).expect("load state");
+
+        let mut settings = bastion_core::BlockSettings::new("app-allowance");
+        settings.app_rules = vec![app_rule.parse().expect("parse app rule")];
+        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs });
+        let (resp, _) = state.handle(
+            bastion_ipc::Request::CreateBlock { settings, lock: None },
+            1000,
+            bastion_platform::WebEnforcerStatus::default(),
+            bastion_platform::BrowserPolicyStatus::default(),
+            bastion_platform::AppEnforcerStatus::default(),
+            bastion_platform::TamperGuardStatus::default(),
+            bastion_platform::SessionLockerStatus::default(),
+            bastion_platform::WindowTrackerStatus::default(),
+        );
+        let bastion_ipc::Response::Block(block) = resp else {
+            panic!("expected block response");
+        };
+        (dir, Arc::new(Mutex::new(state)), block.id)
+    }
+
+    fn block_used_secs(state: &Arc<Mutex<DaemonState>>, block_id: bastion_core::BlockId) -> u32 {
+        let mut guard = state.lock().expect("state lock");
+        let (resp, _) = guard.handle(
+            bastion_ipc::Request::ListBlocks,
+            1000,
+            bastion_platform::WebEnforcerStatus::default(),
+            bastion_platform::BrowserPolicyStatus::default(),
+            bastion_platform::AppEnforcerStatus::default(),
+            bastion_platform::TamperGuardStatus::default(),
+            bastion_platform::SessionLockerStatus::default(),
+            bastion_platform::WindowTrackerStatus::default(),
+        );
+        let bastion_ipc::Response::Blocks { blocks } = resp else {
+            panic!("expected blocks response");
+        };
+        blocks.into_iter().find(|b| b.id == block_id).and_then(|b| b.allowance_status).map_or(0, |a| a.used_secs)
+    }
+
+    fn make_enforcers(
+        session_locker: Arc<dyn bastion_platform::SessionLocker>,
+        window_tracker: Arc<dyn bastion_platform::ActiveWindowTracker>,
+    ) -> Enforcers {
+        Enforcers {
+            web: Arc::new(bastion_platform::NoopWebBlocker::new()),
+            browser_policy: Arc::new(bastion_platform::NoopBrowserPolicyEnforcer::new()),
+            app: Arc::new(bastion_platform::NoopAppBlocker::new()),
+            tamper: Arc::new(bastion_platform::NoopTamperGuard::new()),
+            session_locker,
+            window_tracker,
+        }
+    }
+
+    #[tokio::test]
+    async fn window_tracking_tick_skips_active_window_usage_when_session_locked() {
+        let (_dir, state, block_id) = make_test_state_with_allowance_block("firefox", 10);
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: true, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: "firefox".to_owned(),
+                    process_name: Some("firefox".to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        run_window_tracking_tick(&state, &enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 10).await;
+
+        assert_eq!(lock_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(block_used_secs(&state, block_id), 0);
+    }
+
+    #[tokio::test]
+    async fn window_tracking_tick_records_active_window_usage_when_session_unlocked() {
+        let (_dir, state, block_id) = make_test_state_with_allowance_block("firefox", 60);
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: "firefox".to_owned(),
+                    process_name: Some("firefox".to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        run_window_tracking_tick(&state, &enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+
+        assert_eq!(lock_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(block_used_secs(&state, block_id), 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn window_tracking_tick_skips_proc_fallback_when_session_locked() {
+        let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let (_dir, state, block_id) = make_test_state_with_allowance_block(child_comm.trim(), 60);
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: true, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker { active: false, window: None, polls: Arc::clone(&window_polls) }),
+        );
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        assert!(state.lock().expect("state lock").should_run_proc_allowance_fallback(Duration::from_secs(10)));
+
+        run_window_tracking_tick(&state, &enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+
+        assert_eq!(lock_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(block_used_secs(&state, block_id), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn window_tracking_tick_runs_proc_fallback_when_session_unlocked() {
+        let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let (_dir, state, block_id) = make_test_state_with_allowance_block(child_comm.trim(), 60);
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker { active: false, window: None, polls: Arc::clone(&window_polls) }),
+        );
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        assert!(state.lock().expect("state lock").should_run_proc_allowance_fallback(Duration::from_secs(10)));
+
+        run_window_tracking_tick(&state, &enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+
+        assert_eq!(lock_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(block_used_secs(&state, block_id), 5);
     }
 }

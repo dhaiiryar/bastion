@@ -314,7 +314,7 @@ function baseManifest() {
     name: "Bastion",
     version: "0.1.0",
     description: "Website blocking and enforcement companion for Bastion.",
-    permissions: ["nativeMessaging", "tabs", "webNavigation", "alarms", "storage"],
+    permissions: ["nativeMessaging", "tabs", "webNavigation", "alarms", "storage", "idle"],
     action: {
       default_popup: "popup.html",
       default_title: "Bastion",
