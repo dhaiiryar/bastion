@@ -14,6 +14,8 @@ interface TestHarness {
   tabsUpdate: ReturnType<typeof vi.fn>;
   windowsGet: ReturnType<typeof vi.fn>;
   windowsGetLastFocused: ReturnType<typeof vi.fn>;
+  idleSetDetectionInterval: ReturnType<typeof vi.fn>;
+  storage: Map<string, unknown>;
   sentRequests: NativeRequestPayload[];
   setBlockedUrls: (urls: Record<string, string[]>) => void;
   setHeartbeatAck: (ack: Partial<{ active_web_blocks: boolean; next_heartbeat_secs: number }>) => void;
@@ -27,6 +29,7 @@ interface TestHarness {
     tab: { id: number; active: boolean; windowId: number; url?: string },
   ) => void;
   emitTabRemoved: (tabId: number) => void;
+  emitIdleStateChanged: (state: chrome.idle.IdleState) => void;
   sendRuntimeMessage: (
     message: unknown,
     sender: { tab?: { id?: number } },
@@ -43,6 +46,7 @@ async function flushMicrotasks(): Promise<void> {
 async function setupBackgroundHarness(options?: {
   initialActiveTab?: { id: number; url?: string; active: boolean; windowId: number };
   initialWindowFocused?: boolean;
+  initialIdleState?: unknown;
 }): Promise<TestHarness> {
   vi.resetModules();
 
@@ -63,6 +67,7 @@ async function setupBackgroundHarness(options?: {
     ) => void
   > = [];
   const tabRemovedListeners: Array<(tabId: number) => void> = [];
+  const idleStateChangedListeners: Array<(state: chrome.idle.IdleState) => void> = [];
   const runtimeMessageListeners: Array<
     (
       message: unknown,
@@ -80,6 +85,12 @@ async function setupBackgroundHarness(options?: {
     focused: options?.initialWindowFocused ?? true,
     tabs: options?.initialActiveTab ? [options.initialActiveTab] : [],
   }));
+  const idleSetDetectionInterval = vi.fn();
+  const idleQueryState = vi.fn(async () =>
+    (options && "initialIdleState" in options
+      ? options.initialIdleState
+      : "active") as chrome.idle.IdleState,
+  );
 
   const createMockPort = (): NativePort => {
     const messageListeners: Array<(msg: unknown) => void> = [];
@@ -216,6 +227,15 @@ async function setupBackgroundHarness(options?: {
       getLastFocused: windowsGetLastFocused,
       onFocusChanged: noopListener,
     },
+    idle: {
+      setDetectionInterval: idleSetDetectionInterval,
+      queryState: idleQueryState,
+      onStateChanged: {
+        addListener: (cb: (state: chrome.idle.IdleState) => void) => {
+          idleStateChangedListeners.push(cb);
+        },
+      },
+    },
     tabs: {
       get: tabsGet,
       query: tabsQuery,
@@ -278,6 +298,8 @@ async function setupBackgroundHarness(options?: {
     tabsUpdate,
     windowsGet,
     windowsGetLastFocused,
+    idleSetDetectionInterval,
+    storage,
     sentRequests,
     setBlockedUrls: (urls) => {
       blockedUrls = urls;
@@ -309,6 +331,11 @@ async function setupBackgroundHarness(options?: {
     emitTabRemoved: (tabId) => {
       for (const listener of tabRemovedListeners) {
         listener(tabId);
+      }
+    },
+    emitIdleStateChanged: (state) => {
+      for (const listener of idleStateChangedListeners) {
+        listener(state);
       }
     },
     sendRuntimeMessage: (message, sender) =>
@@ -660,6 +687,157 @@ describe("background enforcement", () => {
       domain: "youtube.com",
       url: "https://youtube.com/shorts/abc",
       duration_secs: 20,
+    });
+  });
+
+  it("configures chrome.idle detection interval to 180 seconds on startup", async () => {
+    const harness = await setupBackgroundHarness();
+    expect(harness.idleSetDetectionInterval).toHaveBeenCalledTimes(1);
+    expect(harness.idleSetDetectionInterval).toHaveBeenCalledWith(180);
+  });
+
+  it("flushes pending usage when entering idle and ignores subsequent flush ticks while idle", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://youtube.com/watch?v=1",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 25_000);
+    harness.emitIdleStateChanged("idle");
+    await flushMicrotasks();
+
+    const afterIdle = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(afterIdle).toHaveLength(1);
+    expect(afterIdle[0]).toMatchObject({
+      type: "report_usage",
+      domain: "youtube.com",
+      url: "https://youtube.com/watch?v=1",
+      duration_secs: 25,
+    });
+
+    harness.resetRecordedCalls();
+    vi.setSystemTime(baseMs + 60_000);
+    await harness.bg.flushUsage(Date.now(), false);
+    vi.setSystemTime(baseMs + 100_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+  });
+
+  it("pauses usage on locked and resets anchor on return to active without counting locked duration", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://reddit.com/r/rust",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 18_000);
+    harness.emitIdleStateChanged("locked");
+    await flushMicrotasks();
+
+    const onLock = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(onLock).toHaveLength(1);
+    expect(onLock[0]).toMatchObject({
+      domain: "reddit.com",
+      url: "https://reddit.com/r/rust",
+      duration_secs: 18,
+    });
+
+    harness.resetRecordedCalls();
+    // Stay locked for 5 minutes.
+    vi.setSystemTime(baseMs + 318_000);
+    await harness.bg.flushUsage(Date.now(), false);
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+
+    // Return to active and browse for 12 seconds.
+    harness.emitIdleStateChanged("active");
+    await flushMicrotasks();
+    vi.setSystemTime(baseMs + 330_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const afterResume = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(afterResume).toHaveLength(1);
+    expect(afterResume[0]).toMatchObject({
+      domain: "reddit.com",
+      url: "https://reddit.com/r/rust",
+      duration_secs: 12,
+    });
+  });
+
+  it("discards a suspend/wake jump greater than 120s and resumes cleanly on subsequent normal ticks", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://news.ycombinator.com/",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+    });
+
+    const baseMs = Date.now();
+    // Simulate a 10-minute system suspend/wake jump.
+    const jumpMs = baseMs + 600_000;
+    vi.setSystemTime(jumpMs);
+    await harness.bg.flushUsage(Date.now(), false);
+    expect(harness.sentRequests.filter((r) => r.type === "report_usage")).toHaveLength(0);
+    expect(harness.storage.get("usageTracking")).toMatchObject({
+      activeDomain: "news.ycombinator.com",
+      activeSinceMs: jumpMs,
+      idleState: "active",
+    });
+
+    // Next normal 15-second tick should be reported cleanly.
+    vi.setSystemTime(baseMs + 615_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const reports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      domain: "news.ycombinator.com",
+      url: "https://news.ycombinator.com/",
+      duration_secs: 15,
+    });
+  });
+
+  it("falls back to active when chrome.idle.queryState returns an invalid or undefined value", async () => {
+    const harness = await setupBackgroundHarness({
+      initialActiveTab: {
+        id: 5,
+        url: "https://docs.rs/",
+        active: true,
+        windowId: 1,
+      },
+      initialWindowFocused: true,
+      initialIdleState: undefined,
+    });
+
+    expect(harness.storage.get("usageTracking")).toMatchObject({
+      activeDomain: "docs.rs",
+      idleState: "active",
+    });
+
+    const baseMs = Date.now();
+    vi.setSystemTime(baseMs + 10_000);
+    await harness.bg.flushUsage(Date.now(), false);
+
+    const reports = harness.sentRequests.filter((r) => r.type === "report_usage");
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      domain: "docs.rs",
+      url: "https://docs.rs/",
+      duration_secs: 10,
     });
   });
 });
