@@ -38,7 +38,7 @@ pub enum ValidationError {
     EmptySchedule,
     #[error("schedule lock needs a weekly schedule; with `always` it could never be lifted")]
     ScheduleLockWithoutWeeklySchedule,
-    #[error("daily allowance limit must be between 1 and 86400 seconds")]
+    #[error("invalid allowance configuration: limit and refill window must be within allowed bounds")]
     InvalidAllowance,
     #[error("daily allowance cannot be combined with allowlist mode")]
     AllowanceWithAllowlist,
@@ -268,18 +268,62 @@ mod tests {
 
     #[test]
     fn allowance_and_break_validation() {
+        use crate::stats::{MAX_WEEKLY_SECS, RefillPeriod};
+
         let mut s = BlockSettings::new("social");
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 0, count_background: false });
+        s.allowance =
+            Some(DailyAllowance { daily_limit_secs: 0, count_background: false, refill_period: RefillPeriod::Daily });
         assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
 
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 86_401, count_background: false });
+        s.allowance = Some(DailyAllowance {
+            daily_limit_secs: 86_401,
+            count_background: false,
+            refill_period: RefillPeriod::Daily,
+        });
         assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
 
-        s.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        s.allowance = Some(DailyAllowance {
+            daily_limit_secs: 1800,
+            count_background: false,
+            refill_period: RefillPeriod::Daily,
+        });
         assert_eq!(s.validate(), Ok(()));
 
-        s.mode = Mode::Allowlist;
-        assert_eq!(s.validate(), Err(ValidationError::AllowanceWithAllowlist));
+        for period in [
+            RefillPeriod::Daily,
+            RefillPeriod::Weekly,
+            RefillPeriod::RollingWindow { window_secs: 3_600 },
+            RefillPeriod::PerBlockSession,
+        ] {
+            s.mode = Mode::Allowlist;
+            s.allowance =
+                Some(DailyAllowance { daily_limit_secs: 1800, count_background: false, refill_period: period });
+            assert_eq!(s.validate(), Err(ValidationError::AllowanceWithAllowlist));
+
+            s.mode = Mode::Blocklist;
+            assert_eq!(s.validate(), Ok(()));
+        }
+
+        s.allowance = Some(DailyAllowance {
+            daily_limit_secs: MAX_WEEKLY_SECS + 1,
+            count_background: false,
+            refill_period: RefillPeriod::Weekly,
+        });
+        assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
+
+        s.allowance = Some(DailyAllowance {
+            daily_limit_secs: 3_601,
+            count_background: false,
+            refill_period: RefillPeriod::RollingWindow { window_secs: 3_600 },
+        });
+        assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
+
+        s.allowance = Some(DailyAllowance {
+            daily_limit_secs: MAX_WEEKLY_SECS + 1,
+            count_background: false,
+            refill_period: RefillPeriod::PerBlockSession,
+        });
+        assert_eq!(s.validate(), Err(ValidationError::InvalidAllowance));
 
         let mut b = BlockSettings::new("pomodoro");
         b.breaks = Some(BreakConfig { work_secs: 0, break_secs: 300 });
@@ -294,12 +338,22 @@ mod tests {
 
     #[test]
     fn serde_legacy_allowance_defaults_count_background_false() {
+        use crate::stats::RefillPeriod;
+
         let s: BlockSettings =
             serde_json::from_str(r#"{"name":"social","enabled":true,"allowance":{"daily_limit_secs":1800}}"#).unwrap();
-        assert_eq!(s.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
+        assert_eq!(
+            s.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::Daily
+            })
+        );
 
         let mut with_bg = s;
-        with_bg.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        with_bg.allowance =
+            Some(DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: RefillPeriod::Daily });
         let json = serde_json::to_string(&with_bg).unwrap();
         assert_eq!(serde_json::from_str::<BlockSettings>(&json).unwrap(), with_bg);
     }

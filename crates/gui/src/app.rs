@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
+use bastion_core::stats::MAX_DAILY_SECS;
 use bastion_core::{
     AllowanceStatus, AppRule, BlockId, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport,
-    FrozenMode, Mode, Schedule, WebRule, format_local_date, validate_date,
+    FrozenMode, MAX_WEEKLY_SECS, Mode, RefillPeriod, Schedule, WebRule, format_local_date, validate_date,
 };
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
 use bastion_platform::{ActiveWindow, ActiveWindowTracker};
@@ -28,8 +29,6 @@ use crate::views;
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const WINDOW_POLL_SECS: u32 = 5;
-const MAX_LIMIT_MINUTES: u32 = 1440;
-const MAX_LIMIT_SECS: u32 = MAX_LIMIT_MINUTES * 60;
 const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
 const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
@@ -100,7 +99,7 @@ impl AllowanceWarning {
     /// Human-readable notification body describing the remaining allowance.
     pub fn body(&self) -> String {
         let remaining = format_remaining_brief(self.remaining_secs);
-        format!("{} has {remaining} of daily allowance remaining before blocking starts.", self.block_name)
+        format!("{} has {remaining} of allowance remaining before blocking starts.", self.block_name)
     }
 }
 
@@ -233,6 +232,27 @@ async fn send_desktop_notification(warning: &AllowanceWarning) {
     );
 }
 
+/// Refill period selector option in the block editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AllowancePeriodChoice {
+    #[default]
+    Daily,
+    Weekly,
+    RollingWindow,
+    PerBlockSession,
+}
+
+impl From<RefillPeriod> for AllowancePeriodChoice {
+    fn from(period: RefillPeriod) -> Self {
+        match period {
+            RefillPeriod::Daily => Self::Daily,
+            RefillPeriod::Weekly => Self::Weekly,
+            RefillPeriod::RollingWindow { .. } => Self::RollingWindow,
+            RefillPeriod::PerBlockSession => Self::PerBlockSession,
+        }
+    }
+}
+
 /// State for creating a new block or editing an existing one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "form fields mirror BlockSettings boolean flags")]
@@ -254,6 +274,8 @@ pub struct EditorState {
     pub custom_slot_input: String,
     pub custom_slot_error: Option<String>,
     pub allowance_mins: String,
+    pub allowance_period: AllowancePeriodChoice,
+    pub allowance_window_mins: String,
     pub allowance_count_background: bool,
     pub break_work_mins: String,
     pub break_break_mins: String,
@@ -288,6 +310,8 @@ impl EditorState {
             custom_slot_input: String::new(),
             custom_slot_error: None,
             allowance_mins: String::new(),
+            allowance_period: AllowancePeriodChoice::default(),
+            allowance_window_mins: String::new(),
             allowance_count_background: false,
             break_work_mins: String::new(),
             break_break_mins: String::new(),
@@ -319,6 +343,18 @@ impl EditorState {
                 .settings
                 .allowance
                 .map_or_else(String::new, |a| format_editor_duration(a.daily_limit_secs)),
+            allowance_period: block
+                .settings
+                .allowance
+                .map_or(AllowancePeriodChoice::Daily, |a| AllowancePeriodChoice::from(a.refill_period)),
+            allowance_window_mins: block
+                .settings
+                .allowance
+                .and_then(|a| match a.refill_period {
+                    RefillPeriod::RollingWindow { window_secs } => Some(format_editor_duration(window_secs)),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             allowance_count_background: block.settings.allowance.is_some_and(|a| a.count_background),
             break_work_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.work_secs)),
             break_break_mins: block.settings.breaks.map_or_else(String::new, |b| format_editor_duration(b.break_secs)),
@@ -419,7 +455,12 @@ impl EditorState {
     /// Validates and builds normalized [`BlockSettings`] from the current form fields.
     pub fn build_settings(&self) -> Result<BlockSettings, String> {
         let schedule = if self.schedule_is_always { Schedule::Always } else { self.schedule_grid.to_schedule() };
-        let allowance = parse_optional_allowance(&self.allowance_mins, self.allowance_count_background)?;
+        let allowance = parse_optional_allowance(
+            &self.allowance_mins,
+            self.allowance_period,
+            &self.allowance_window_mins,
+            self.allowance_count_background,
+        )?;
         let breaks = parse_optional_breaks(&self.break_work_mins, &self.break_break_mins)?;
         let mut settings = BlockSettings {
             name: self.name.clone(),
@@ -463,7 +504,7 @@ fn format_editor_duration(secs: u32) -> String {
     if secs.is_multiple_of(60) { (secs / 60).to_string() } else { format!("{secs}s") }
 }
 
-fn parse_optional_duration_secs(label: &str, raw: &str) -> Result<Option<u32>, String> {
+fn parse_optional_duration_secs(label: &str, raw: &str, max_secs: u32) -> Result<Option<u32>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -474,29 +515,61 @@ fn parse_optional_duration_secs(label: &str, raw: &str) -> Result<Option<u32>, S
         (num, 60u32)
     } else if let Some(num) = trimmed.strip_suffix(['h', 'H']) {
         (num, 3600u32)
+    } else if let Some(num) = trimmed.strip_suffix(['d', 'D']) {
+        (num, MAX_DAILY_SECS)
     } else {
         (trimmed, 60u32)
     };
-    let value: u32 =
-        digits.trim().parse().map_err(|_| format!("{label} must be a whole number (minutes, or with s/m/h suffix)"))?;
-    let secs = value
-        .checked_mul(multiplier)
-        .ok_or_else(|| format!("{label} must be between 1s and {MAX_LIMIT_MINUTES}m ({MAX_LIMIT_SECS}s)"))?;
-    if !(1..=MAX_LIMIT_SECS).contains(&secs) {
-        return Err(format!("{label} must be between 1s and {MAX_LIMIT_MINUTES}m ({MAX_LIMIT_SECS}s)"));
+    let value: u32 = digits
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label} must be a whole number (minutes, or with s/m/h/d suffix)"))?;
+    let range_msg = || {
+        if max_secs < 60 {
+            format!("{label} must be between 1s and {max_secs}s")
+        } else {
+            format!("{label} must be between 1s and {}m ({max_secs}s)", max_secs / 60)
+        }
+    };
+    let secs = value.checked_mul(multiplier).ok_or_else(range_msg)?;
+    if !(1..=max_secs).contains(&secs) {
+        return Err(range_msg());
     }
     Ok(Some(secs))
 }
 
-fn parse_optional_allowance(raw: &str, count_background: bool) -> Result<Option<DailyAllowance>, String> {
-    Ok(parse_optional_duration_secs("Daily allowance", raw)?
-        .map(|daily_limit_secs| DailyAllowance { daily_limit_secs, count_background }))
+fn parse_optional_allowance(
+    raw: &str,
+    period_choice: AllowancePeriodChoice,
+    window_raw: &str,
+    count_background: bool,
+) -> Result<Option<DailyAllowance>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let refill_period = match period_choice {
+        AllowancePeriodChoice::Daily => RefillPeriod::Daily,
+        AllowancePeriodChoice::Weekly => RefillPeriod::Weekly,
+        AllowancePeriodChoice::RollingWindow => {
+            let window_secs = parse_optional_duration_secs("Rolling window duration", window_raw, MAX_WEEKLY_SECS)?
+                .ok_or_else(|| "enter a rolling window duration (e.g. 2h or 120m)".to_owned())?;
+            RefillPeriod::RollingWindow { window_secs }
+        }
+        AllowancePeriodChoice::PerBlockSession => RefillPeriod::PerBlockSession,
+    };
+    let max_limit = refill_period.max_limit_secs();
+    let Some(daily_limit_secs) = parse_optional_duration_secs("Allowance", raw, max_limit)? else {
+        return Ok(None);
+    };
+    let allowance = DailyAllowance { daily_limit_secs, count_background, refill_period };
+    allowance.validate().map_err(|err| err.to_string())?;
+    Ok(Some(allowance))
 }
 
 fn parse_optional_breaks(work_raw: &str, break_raw: &str) -> Result<Option<BreakConfig>, String> {
     match (
-        parse_optional_duration_secs("Pomodoro work duration", work_raw)?,
-        parse_optional_duration_secs("Pomodoro break duration", break_raw)?,
+        parse_optional_duration_secs("Pomodoro work duration", work_raw, MAX_DAILY_SECS)?,
+        parse_optional_duration_secs("Pomodoro break duration", break_raw, MAX_DAILY_SECS)?,
     ) {
         (None, None) => Ok(None),
         (Some(work_secs), Some(break_secs)) => Ok(Some(BreakConfig { work_secs, break_secs })),
@@ -939,6 +1012,8 @@ pub enum Message {
     EditorAddCustomSlot,
     EditorRemoveExtraSlot(usize),
     EditorAllowanceMinsChanged(String),
+    EditorAllowancePeriodChanged(AllowancePeriodChoice),
+    EditorAllowanceWindowMinsChanged(String),
     EditorAllowanceCountBackgroundToggled(bool),
     EditorBreakWorkMinsChanged(String),
     EditorBreakBreakMinsChanged(String),
@@ -1316,6 +1391,8 @@ impl BastionApp {
             | Message::EditorAddCustomSlot
             | Message::EditorRemoveExtraSlot(_)
             | Message::EditorAllowanceMinsChanged(_)
+            | Message::EditorAllowancePeriodChanged(_)
+            | Message::EditorAllowanceWindowMinsChanged(_)
             | Message::EditorAllowanceCountBackgroundToggled(_)
             | Message::EditorBreakWorkMinsChanged(_)
             | Message::EditorBreakBreakMinsChanged(_)
@@ -1691,6 +1768,7 @@ impl BastionApp {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "flat dispatch over editor form messages")]
     fn handle_editor_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::EditorNameChanged(name) => {
@@ -1759,6 +1837,14 @@ impl BastionApp {
             }
             Message::EditorAllowanceMinsChanged(value) => {
                 self.editor.allowance_mins = value;
+                self.editor.validation_error = None;
+            }
+            Message::EditorAllowancePeriodChanged(period) => {
+                self.editor.allowance_period = period;
+                self.editor.validation_error = None;
+            }
+            Message::EditorAllowanceWindowMinsChanged(value) => {
+                self.editor.allowance_window_mins = value;
                 self.editor.validation_error = None;
             }
             Message::EditorAllowanceCountBackgroundToggled(value) => {
@@ -2756,7 +2842,11 @@ mod tests {
                 enabled: true,
                 schedule: Schedule::Weekly(vec![hour_slot, extra_slot]),
                 schedule_lock: true,
-                allowance: Some(DailyAllowance { daily_limit_secs: 45 * 60, count_background: false }),
+                allowance: Some(DailyAllowance {
+                    daily_limit_secs: 45 * 60,
+                    count_background: false,
+                    refill_period: RefillPeriod::Daily,
+                }),
                 breaks: Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }),
             },
             lock: LockInfo::Password,
@@ -3349,7 +3439,14 @@ mod tests {
         editor.break_work_mins = "25".to_owned();
         editor.break_break_mins = " 5 ".to_owned();
         let populated = editor.build_settings().expect("valid allowance & breaks");
-        assert_eq!(populated.allowance, Some(DailyAllowance { daily_limit_secs: 45 * 60, count_background: false }));
+        assert_eq!(
+            populated.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 45 * 60,
+                count_background: false,
+                refill_period: RefillPeriod::Daily,
+            })
+        );
         assert_eq!(populated.breaks, Some(BreakConfig { work_secs: 25 * 60, break_secs: 5 * 60 }));
 
         // Boundary 1 and 1440 minutes accepted.
@@ -3398,7 +3495,8 @@ mod tests {
     fn editor_preserves_sub_minute_durations_on_round_trip() {
         let mut block = sample_block(Uuid::from_u128(55), "SubMinute", LockInfo::None, false, false);
         block.settings.mode = Mode::Blocklist;
-        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 30, count_background: false });
+        block.settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily });
         block.settings.breaks = Some(BreakConfig { work_secs: 90, break_secs: 15 });
 
         let editor = EditorState::from_block(&block);
@@ -3408,7 +3506,10 @@ mod tests {
         assert_eq!(editor.break_break_mins, "15s");
 
         let rebuilt = editor.build_settings().expect("sub-minute settings should round-trip");
-        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 30, count_background: false }));
+        assert_eq!(
+            rebuilt.allowance,
+            Some(DailyAllowance { daily_limit_secs: 30, count_background: false, refill_period: RefillPeriod::Daily })
+        );
         assert_eq!(rebuilt.breaks, Some(BreakConfig { work_secs: 90, break_secs: 15 }));
 
         // Unit suffixes (s/m/h) and whole-minute formatting work as expected.
@@ -3418,7 +3519,14 @@ mod tests {
         unit_editor.break_work_mins = "2M".to_owned();
         unit_editor.break_break_mins = "30S".to_owned();
         let unit_settings = unit_editor.build_settings().expect("unit suffixes should parse");
-        assert_eq!(unit_settings.allowance, Some(DailyAllowance { daily_limit_secs: 3600, count_background: false }));
+        assert_eq!(
+            unit_settings.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 3600,
+                count_background: false,
+                refill_period: RefillPeriod::Daily,
+            })
+        );
         assert_eq!(unit_settings.breaks, Some(BreakConfig { work_secs: 120, break_secs: 30 }));
 
         let mut unit_block = sample_block(Uuid::from_u128(56), "Units", LockInfo::None, false, false);
@@ -3438,12 +3546,16 @@ mod tests {
     fn editor_allowance_count_background_round_trips_and_toggles() {
         let mut block = sample_block(Uuid::from_u128(57), "BgAllowance", LockInfo::None, false, false);
         block.settings.mode = Mode::Blocklist;
-        block.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        block.settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: RefillPeriod::Daily });
 
         let editor = EditorState::from_block(&block);
         assert!(editor.allowance_count_background);
         let rebuilt = editor.build_settings().expect("background allowance should round-trip");
-        assert_eq!(rebuilt.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: true }));
+        assert_eq!(
+            rebuilt.allowance,
+            Some(DailyAllowance { daily_limit_secs: 1800, count_background: true, refill_period: RefillPeriod::Daily })
+        );
 
         let mut app = test_app();
         app.editor = editor;
@@ -3452,7 +3564,87 @@ mod tests {
         assert!(!app.editor.allowance_count_background);
         assert_eq!(app.editor.validation_error, None);
         let toggled_off = app.editor.build_settings().expect("toggled-off allowance should build");
-        assert_eq!(toggled_off.allowance, Some(DailyAllowance { daily_limit_secs: 1800, count_background: false }));
+        assert_eq!(
+            toggled_off.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::Daily,
+            })
+        );
+    }
+
+    #[test]
+    fn editor_refill_periods_round_trip_and_validate() {
+        let mut app = test_app();
+        app.editor.name = "Flexible".to_owned();
+        app.editor.mode = Mode::Blocklist;
+
+        // Weekly with day suffix.
+        let _ = app.update(Message::EditorAllowancePeriodChanged(AllowancePeriodChoice::Weekly));
+        let _ = app.update(Message::EditorAllowanceMinsChanged("2d".to_owned()));
+        let weekly = app.editor.build_settings().expect("weekly allowance should build");
+        assert_eq!(
+            weekly.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 2 * MAX_DAILY_SECS,
+                count_background: false,
+                refill_period: RefillPeriod::Weekly,
+            })
+        );
+        let mut block = sample_block(Uuid::from_u128(58), "Flexible", LockInfo::None, false, false);
+        block.settings = weekly;
+        let round_weekly = EditorState::from_block(&block);
+        assert_eq!(round_weekly.allowance_period, AllowancePeriodChoice::Weekly);
+        assert_eq!(round_weekly.allowance_window_mins, "");
+
+        // Weekly rejects > MAX_WEEKLY_SECS.
+        app.editor.allowance_mins = "8d".to_owned();
+        assert!(app.editor.build_settings().is_err());
+
+        // Rolling window requires window duration and enforces limit <= window.
+        let _ = app.update(Message::EditorAllowancePeriodChanged(AllowancePeriodChoice::RollingWindow));
+        app.editor.allowance_mins = "30m".to_owned();
+        app.editor.allowance_window_mins.clear();
+        assert!(app.editor.build_settings().is_err());
+
+        let _ = app.update(Message::EditorAllowanceWindowMinsChanged("20m".to_owned()));
+        assert!(app.editor.build_settings().is_err());
+
+        let _ = app.update(Message::EditorAllowanceWindowMinsChanged("2h".to_owned()));
+        let rolling = app.editor.build_settings().expect("rolling allowance should build");
+        assert_eq!(
+            rolling.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: 1800,
+                count_background: false,
+                refill_period: RefillPeriod::RollingWindow { window_secs: 7200 },
+            })
+        );
+        block.settings = rolling;
+        let round_rolling = EditorState::from_block(&block);
+        assert_eq!(round_rolling.allowance_period, AllowancePeriodChoice::RollingWindow);
+        assert_eq!(round_rolling.allowance_window_mins, "120");
+
+        // Per-block session allows up to MAX_WEEKLY_SECS.
+        let _ = app.update(Message::EditorAllowancePeriodChanged(AllowancePeriodChoice::PerBlockSession));
+        app.editor.allowance_mins = "7d".to_owned();
+        let session = app.editor.build_settings().expect("per-session allowance should build");
+        assert_eq!(
+            session.allowance,
+            Some(DailyAllowance {
+                daily_limit_secs: MAX_WEEKLY_SECS,
+                count_background: false,
+                refill_period: RefillPeriod::PerBlockSession,
+            })
+        );
+        block.settings = session;
+        assert_eq!(EditorState::from_block(&block).allowance_period, AllowancePeriodChoice::PerBlockSession);
+
+        // Daily still caps at MAX_DAILY_SECS.
+        let _ = app.update(Message::EditorAllowancePeriodChanged(AllowancePeriodChoice::Daily));
+        app.editor.allowance_mins = "2d".to_owned();
+        assert!(app.editor.build_settings().is_err());
     }
 
     #[test]
@@ -3765,6 +3957,7 @@ mod tests {
             remaining_secs,
             exhausted: false,
             count_background: false,
+            refill_period: RefillPeriod::Daily,
         });
         block
     }
@@ -3866,7 +4059,7 @@ mod tests {
             remaining_secs,
         };
         assert_eq!(make(300).summary(), "Bastion: News (5 min left)");
-        assert_eq!(make(300).body(), "News has 5 min of daily allowance remaining before blocking starts.");
+        assert_eq!(make(300).body(), "News has 5 min of allowance remaining before blocking starts.");
         assert_eq!(make(60).summary(), "Bastion: News (1 min left)");
         assert_eq!(make(150).summary(), "Bastion: News (2m 30s left)");
         assert_eq!(make(45).summary(), "Bastion: News (<1 min left)");
@@ -3878,5 +4071,15 @@ mod tests {
         assert_eq!(escape_applescript_string("a\\b\"c"), "a\\\\b\\\"c");
         assert_eq!(escape_applescript_string("line1\r\nline2\rline3\nline4"), "line1 line2 line3 line4");
         assert_eq!(escape_applescript_string("say \"hi\"\r\n\\done\\"), "say \\\"hi\\\" \\\\done\\\\");
+    }
+
+    #[test]
+    fn parse_optional_duration_secs_formats_sub_minute_max_without_zero_minutes() {
+        let err = parse_optional_duration_secs("Allowance", "60s", 45).unwrap_err();
+        assert_eq!(err, "Allowance must be between 1s and 45s");
+        assert!(!err.contains("0m"));
+
+        let err_min = parse_optional_duration_secs("Allowance", "120s", 60).unwrap_err();
+        assert_eq!(err_min, "Allowance must be between 1s and 1m (60s)");
     }
 }

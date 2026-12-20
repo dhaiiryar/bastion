@@ -5,7 +5,9 @@ use bastion_ipc::AppAllowanceTrackingMode;
 use iced::widget::{button, column, container, progress_bar, row, rule, space, text};
 use iced::{Alignment, Color, Element, Length};
 
-use super::{format_duration_hms, page_header, pill_badge, progress_ratio, view_disconnected_card};
+use super::{
+    format_duration_hms, format_refill_period, page_header, pill_badge, progress_ratio, view_disconnected_card,
+};
 use crate::app::{BastionApp, Message, local_today_date};
 use crate::theme::{self, Palette};
 
@@ -145,7 +147,7 @@ fn view_allowances_section(
 ) -> Element<'_, Message> {
     let mut body = column![
         row![
-            text("DAILY ALLOWANCES").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+            text("ALLOWANCES").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
             space::horizontal(),
             text(format!("{} configured", allowances.len())).size(12).color(p.text_muted),
         ]
@@ -175,7 +177,7 @@ fn view_allowances_section(
     }
 
     if allowances.is_empty() {
-        body = body.push(text("No daily allowances configured on any block.").size(13).color(p.text_muted));
+        body = body.push(text("No allowances configured on any block.").size(13).color(p.text_muted));
     } else {
         for allowance in allowances {
             body = body.push(view_allowance_row(p, allowance));
@@ -196,6 +198,7 @@ fn view_allowance_row(p: Palette, allowance: &AllowanceStatus) -> Element<'_, Me
 
     let mut header = row![
         text(&allowance.block_name).size(14).font(theme::FONT_MEDIUM).color(p.text_primary),
+        pill_badge(format_refill_period(allowance.refill_period), p.text_secondary),
         text(format!("{used} / {limit}")).size(12).font(theme::FONT_MONO).color(p.text_primary),
         text(format!("({remaining} remaining)")).size(12).color(p.text_muted),
         space::horizontal(),

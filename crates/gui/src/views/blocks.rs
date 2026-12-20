@@ -6,8 +6,8 @@ use iced::widget::{button, column, container, progress_bar, row, rule, space, te
 use iced::{Alignment, Element, Length};
 
 use super::{
-    block_state_badge, format_duration_hms, format_lock, kv_row, page_header, pill_badge, progress_ratio,
-    view_disconnected_card,
+    block_state_badge, format_duration_hms, format_lock, format_refill_period, kv_row, page_header, pill_badge,
+    progress_ratio, view_disconnected_card,
 };
 use crate::app::{BastionApp, Message};
 use crate::theme::{self, Palette};
@@ -265,16 +265,18 @@ fn view_expanded_details(p: Palette, block: &BlockInfo) -> Element<'_, Message> 
 
     let allowance_text = match (&block.settings.allowance, &block.allowance_status) {
         (_, Some(st)) => format!(
-            "{} / {} ({} remaining{}{})",
+            "{} / {} · {} ({} remaining{}{})",
             format_duration_hms(u64::from(st.used_secs)),
             format_duration_hms(u64::from(st.daily_limit_secs)),
+            format_refill_period(st.refill_period),
             format_duration_hms(u64::from(st.remaining_secs)),
             if st.exhausted { ", exhausted" } else { "" },
             if st.count_background { ", counts background" } else { "" },
         ),
         (Some(cfg), None) => format!(
-            "{}/day{}",
+            "{} · {}{}",
             format_duration_hms(u64::from(cfg.daily_limit_secs)),
+            format_refill_period(cfg.refill_period),
             if cfg.count_background { " (counts background)" } else { "" },
         ),
         (None, None) => "None".to_owned(),
@@ -309,7 +311,7 @@ fn view_expanded_details(p: Palette, block: &BlockInfo) -> Element<'_, Message> 
             kv_row(p, "Schedule", block.settings.schedule.to_string()),
             kv_row(p, "Schedule Lock", block.settings.schedule_lock.to_string()),
             kv_row(p, "Lock", format_lock(&block.lock, block.locked)),
-            kv_row(p, "Daily Allowance", allowance_text),
+            kv_row(p, "Allowance", allowance_text),
             kv_row(p, "Pomodoro Breaks", breaks_text),
             kv_row(p, "Web Rules", web_list),
             kv_row(p, "App Rules", app_list),
