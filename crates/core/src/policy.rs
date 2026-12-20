@@ -52,7 +52,7 @@ impl fmt::Display for Weakening {
             Self::ScheduleReduced => f.write_str("reducing the schedule"),
             Self::ScheduleLockRemoved => f.write_str("removing the schedule lock"),
             Self::LockWeakened => f.write_str("weakening or removing the lock"),
-            Self::AllowanceWeakened => f.write_str("adding or increasing the daily allowance"),
+            Self::AllowanceWeakened => f.write_str("adding or loosening the daily allowance"),
             Self::BreaksWeakened => f.write_str("adding or loosening scheduled breaks"),
         }
     }
@@ -137,7 +137,10 @@ pub fn find_weakening(old: &Block, new: Option<&Block>, ctx: &Context<'_>) -> Op
     }
     match (o.allowance, n.allowance) {
         (None, Some(_)) => return Some(Weakening::AllowanceWeakened),
-        (Some(old_a), Some(new_a)) if new_a.daily_limit_secs > old_a.daily_limit_secs => {
+        (Some(old_a), Some(new_a))
+            if new_a.daily_limit_secs > old_a.daily_limit_secs
+                || (old_a.count_background && !new_a.count_background) =>
+        {
             return Some(Weakening::AllowanceWeakened);
         }
         _ => {}
@@ -408,24 +411,42 @@ mod tests {
 
         // Adding an allowance to an always-blocking block is weakening.
         let mut add_allowance = base.clone();
-        add_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        add_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
         assert_eq!(rejected_with(check(&base, &add_allowance)), Weakening::AllowanceWeakened);
 
         // Raising an existing allowance is weakening; lowering or removing is strengthening.
         let mut with_allowance = base.clone();
-        with_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800 });
+        with_allowance.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
 
         let mut raised = with_allowance.clone();
-        raised.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1801 });
+        raised.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1801, count_background: false });
         assert_eq!(rejected_with(check(&with_allowance, &raised)), Weakening::AllowanceWeakened);
 
         let mut lowered = with_allowance.clone();
-        lowered.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900 });
+        lowered.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900, count_background: false });
         assert_eq!(check(&with_allowance, &lowered), Ok(()));
 
         let mut removed_allowance = with_allowance.clone();
         removed_allowance.settings.allowance = None;
         assert_eq!(check(&with_allowance, &removed_allowance), Ok(()));
+
+        // Enabling count_background is strengthening; disabling it is weakening (even when lowering the limit).
+        let mut enable_bg = with_allowance.clone();
+        enable_bg.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: true });
+        assert_eq!(check(&with_allowance, &enable_bg), Ok(()));
+
+        let mut enable_bg_and_lower = with_allowance.clone();
+        enable_bg_and_lower.settings.allowance = Some(DailyAllowance { daily_limit_secs: 900, count_background: true });
+        assert_eq!(check(&with_allowance, &enable_bg_and_lower), Ok(()));
+
+        let mut disable_bg = enable_bg.clone();
+        disable_bg.settings.allowance = Some(DailyAllowance { daily_limit_secs: 1800, count_background: false });
+        assert_eq!(rejected_with(check(&enable_bg, &disable_bg)), Weakening::AllowanceWeakened);
+
+        let mut disable_bg_and_lower = enable_bg.clone();
+        disable_bg_and_lower.settings.allowance =
+            Some(DailyAllowance { daily_limit_secs: 900, count_background: false });
+        assert_eq!(rejected_with(check(&enable_bg, &disable_bg_and_lower)), Weakening::AllowanceWeakened);
 
         // Adding breaks is weakening.
         let mut add_breaks = base.clone();

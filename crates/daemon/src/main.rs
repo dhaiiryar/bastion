@@ -671,48 +671,42 @@ async fn run_window_tracking_tick(
     poll_secs_u32: u32,
 ) {
     let tracker_active = enforcers.window_tracker.status().active;
-    let fallback_needed =
-        state.lock().expect("daemon state mutex poisoned").should_run_proc_allowance_fallback(max_external_age);
-    if !tracker_active && !fallback_needed {
+    let bg_freshness = Duration::from_secs(u64::from(poll_secs_u32));
+    let empty_excluded = std::collections::HashSet::new();
+    let (fallback_needed, has_bg_app_blocks) = {
+        let guard = state.lock().expect("daemon state mutex poisoned");
+        (
+            !tracker_active && guard.should_run_proc_allowance_fallback(max_external_age),
+            if tracker_active {
+                !guard.active_background_allowance_app_blocks_excluding(&empty_excluded).is_empty()
+            } else {
+                !guard.active_background_allowance_app_blocks(bg_freshness).is_empty()
+            },
+        )
+    };
+    if !tracker_active && !fallback_needed && !has_bg_app_blocks {
         return;
     }
 
-    let locker = Arc::clone(&enforcers.session_locker);
-    match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
-        Ok(Ok(true)) => {
-            debug!("skipping allowance usage tick while session is locked");
-            return;
-        }
-        Ok(Ok(false)) => {}
-        Ok(Err(err)) => {
-            debug!(error = %err, "session lock check failed; proceeding as unlocked");
-        }
-        Err(err) => {
-            debug!(error = %err, "session lock check task failed; proceeding as unlocked");
-        }
+    if is_session_locked(enforcers).await {
+        return;
     }
 
-    let window_opt = if tracker_active {
-        let tracker = Arc::clone(&enforcers.window_tracker);
-        match tokio::task::spawn_blocking(move || tracker.active_window()).await {
-            Ok(Ok(win)) => win,
-            Ok(Err(err)) => {
-                warn!(error = %err, "active window poll failed");
-                None
-            }
-            Err(err) => {
-                warn!(error = %err, "active window poll task panicked");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let window_opt = if tracker_active { poll_active_window(enforcers).await } else { None };
 
     if let Some(win) = window_opt {
-        let triggered = {
+        let (triggered, bg_blocks) = {
             let mut guard = state.lock().expect("daemon state mutex poisoned");
-            guard.record_active_window_usage(&win, poll_secs_u32)
+            match guard.record_active_window_usage_with_matches(&win, poll_secs_u32) {
+                Ok((triggered, matched)) => {
+                    let bg_blocks = guard.active_background_allowance_app_blocks_excluding(&matched);
+                    (Ok(triggered), bg_blocks)
+                }
+                Err(err) => {
+                    let bg_blocks = guard.active_background_allowance_app_blocks_excluding(&empty_excluded);
+                    (Err(err), bg_blocks)
+                }
+            }
         };
         match triggered {
             Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
@@ -731,38 +725,110 @@ async fn run_window_tracking_tick(
                 warn!(error = %err, "failed to record active window usage");
             }
         }
+        if !bg_blocks.is_empty() {
+            run_proc_allowance_scan(
+                state,
+                enforcers,
+                apply_lock,
+                schedule_notify,
+                poll_secs_u32,
+                bg_blocks,
+                true,
+                "background allowance",
+            )
+            .await;
+        }
         return;
     }
 
-    run_proc_allowance_fallback(state, enforcers, apply_lock, schedule_notify, max_external_age, poll_secs_u32).await;
+    let scan_plan = {
+        let mut guard = state.lock().expect("daemon state mutex poisoned");
+        if tracker_active {
+            let bg_blocks = guard.active_background_allowance_app_blocks_excluding(&empty_excluded);
+            (!bg_blocks.is_empty()).then_some((bg_blocks, true, "background allowance"))
+        } else if guard.should_run_proc_allowance_fallback(max_external_age) {
+            guard.note_proc_fallback_run();
+            Some((guard.active_allowance_app_blocks(), false, "/proc fallback"))
+        } else {
+            let bg_blocks = guard.active_background_allowance_app_blocks(bg_freshness);
+            (!bg_blocks.is_empty()).then_some((bg_blocks, true, "background allowance"))
+        }
+    };
+    if let Some((blocks, only_subset, log_context)) = scan_plan {
+        run_proc_allowance_scan(
+            state,
+            enforcers,
+            apply_lock,
+            schedule_notify,
+            poll_secs_u32,
+            blocks,
+            only_subset,
+            log_context,
+        )
+        .await;
+    }
 }
 
-async fn run_proc_allowance_fallback(
+async fn is_session_locked(enforcers: &Enforcers) -> bool {
+    let locker = Arc::clone(&enforcers.session_locker);
+    match tokio::task::spawn_blocking(move || locker.is_session_locked()).await {
+        Ok(Ok(true)) => {
+            debug!("skipping allowance usage tick while session is locked");
+            true
+        }
+        Ok(Ok(false)) => false,
+        Ok(Err(err)) => {
+            debug!(error = %err, "session lock check failed; proceeding as unlocked");
+            false
+        }
+        Err(err) => {
+            debug!(error = %err, "session lock check task failed; proceeding as unlocked");
+            false
+        }
+    }
+}
+
+async fn poll_active_window(enforcers: &Enforcers) -> Option<bastion_platform::ActiveWindow> {
+    let tracker = Arc::clone(&enforcers.window_tracker);
+    match tokio::task::spawn_blocking(move || tracker.active_window()).await {
+        Ok(Ok(win)) => win,
+        Ok(Err(err)) => {
+            warn!(error = %err, "active window poll failed");
+            None
+        }
+        Err(err) => {
+            warn!(error = %err, "active window poll task panicked");
+            None
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared /proc scan helper for fallback and background-only allowance modes"
+)]
+async fn run_proc_allowance_scan(
     state: &Arc<Mutex<DaemonState>>,
     enforcers: &Enforcers,
     apply_lock: &Arc<AsyncMutex<()>>,
     schedule_notify: &Arc<Notify>,
-    max_external_age: Duration,
     poll_secs_u32: u32,
+    blocks: Vec<(bastion_core::BlockId, Vec<bastion_core::AppRule>)>,
+    only_subset: bool,
+    log_context: &str,
 ) {
-    let fallback_blocks = {
-        let guard = state.lock().expect("daemon state mutex poisoned");
-        if guard.should_run_proc_allowance_fallback(max_external_age) {
-            guard.active_allowance_app_blocks()
-        } else {
-            Vec::new()
-        }
-    };
-    if fallback_blocks.is_empty() {
+    if blocks.is_empty() {
         return;
     }
 
+    let only_blocks: Option<std::collections::HashSet<bastion_core::BlockId>> =
+        only_subset.then(|| blocks.iter().map(|(id, _)| *id).collect());
     let needs_sha256 =
-        fallback_blocks.iter().any(|(_, rules)| rules.iter().any(|r| matches!(r, bastion_core::AppRule::Sha256(_))));
+        blocks.iter().any(|(_, rules)| rules.iter().any(|r| matches!(r, bastion_core::AppRule::Sha256(_))));
     let scan_res = tokio::task::spawn_blocking(move || {
         let identities = crate::platform::scan_running_app_identities(needs_sha256);
         let mut resolved = std::collections::HashMap::new();
-        for (block_id, rules) in fallback_blocks {
+        for (block_id, rules) in blocks {
             let expanded = crate::platform::resolve_desktop_app_rules(&rules);
             if !expanded.is_empty() {
                 resolved.insert(block_id, expanded);
@@ -778,11 +844,11 @@ async fn run_proc_allowance_fallback(
                 let borrowed: Vec<_> =
                     identities.iter().map(crate::platform::ScannedAppIdentity::as_identity).collect();
                 let mut guard = state.lock().expect("daemon state mutex poisoned");
-                guard.record_scanned_allowance_usage(&borrowed, &resolved, poll_secs_u32)
+                guard.record_scanned_allowance_usage_filtered(&borrowed, &resolved, poll_secs_u32, only_blocks.as_ref())
             };
             match triggered {
                 Ok(triggered_blocks) if !triggered_blocks.is_empty() => {
-                    info!(?triggered_blocks, "daily allowance exhausted via /proc fallback tracking");
+                    info!(?triggered_blocks, context = log_context, "daily allowance exhausted via /proc scanning");
                     if let Err(err) = server::sync_policy(state, enforcers, apply_lock).await {
                         error!(error = %err, "failed to apply policy after allowance exhaustion");
                     }
@@ -790,13 +856,13 @@ async fn run_proc_allowance_fallback(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    warn!(error = %err, "failed to record /proc fallback app usage");
+                    warn!(error = %err, context = log_context, "failed to record /proc app usage");
                 }
             }
         }
         Ok(_) => {}
         Err(err) => {
-            warn!(error = %err, "/proc fallback allowance scan task panicked");
+            warn!(error = %err, context = log_context, "/proc allowance scan task panicked");
         }
     }
 }
@@ -1048,17 +1114,16 @@ mod tests {
         }
     }
 
-    fn make_test_state_with_allowance_block(
+    fn create_allowance_block(
+        state: &mut DaemonState,
+        name: &str,
         app_rule: &str,
         daily_limit_secs: u32,
-    ) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>, bastion_core::BlockId) {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let store = Store::open(&dir.path().join("state.db")).expect("open store");
-        let mut state = DaemonState::load(store, "boot-lock-test".to_owned()).expect("load state");
-
-        let mut settings = bastion_core::BlockSettings::new("app-allowance");
+        count_background: bool,
+    ) -> bastion_core::BlockId {
+        let mut settings = bastion_core::BlockSettings::new(name);
         settings.app_rules = vec![app_rule.parse().expect("parse app rule")];
-        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs });
+        settings.allowance = Some(bastion_core::DailyAllowance { daily_limit_secs, count_background });
         let (resp, _) = state.handle(
             bastion_ipc::Request::CreateBlock { settings, lock: None },
             1000,
@@ -1072,7 +1137,18 @@ mod tests {
         let bastion_ipc::Response::Block(block) = resp else {
             panic!("expected block response");
         };
-        (dir, Arc::new(Mutex::new(state)), block.id)
+        block.id
+    }
+
+    fn make_test_state_with_allowance_block(
+        app_rule: &str,
+        daily_limit_secs: u32,
+    ) -> (tempfile::TempDir, Arc<Mutex<DaemonState>>, bastion_core::BlockId) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut state = DaemonState::load(store, "boot-lock-test".to_owned()).expect("load state");
+        let id = create_allowance_block(&mut state, "app-allowance", app_rule, daily_limit_secs, false);
+        (dir, Arc::new(Mutex::new(state)), id)
     }
 
     fn block_used_secs(state: &Arc<Mutex<DaemonState>>, block_id: bastion_core::BlockId) -> u32 {
@@ -1220,5 +1296,179 @@ mod tests {
         assert_eq!(lock_queries.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(block_used_secs(&state, block_id), 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn window_tracking_tick_scans_background_apps_without_double_counting_or_counting_fg_only() {
+        let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let comm = child_comm.trim();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut daemon_state = DaemonState::load(store, "boot-bg-scan".to_owned()).expect("load state");
+        let bg_id = create_allowance_block(&mut daemon_state, "bg-app", comm, 60, true);
+        let fg_only_id = create_allowance_block(&mut daemon_state, "fg-only-app", comm, 60, false);
+        let state = Arc::new(Mutex::new(daemon_state));
+
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        // When another window is focused, only count_background: true block drains via /proc.
+        let other_window_enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: "other-app".to_owned(),
+                    process_name: Some("other-app".to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        run_window_tracking_tick(
+            &state,
+            &other_window_enforcers,
+            &apply_lock,
+            &schedule_notify,
+            Duration::from_secs(10),
+            5,
+        )
+        .await;
+        assert_eq!(block_used_secs(&state, bg_id), 5);
+        assert_eq!(block_used_secs(&state, fg_only_id), 0);
+
+        // When the app itself IS focused, both drain by 5s once (no double-counting bg_id).
+        let focused_enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: comm.to_owned(),
+                    process_name: Some(comm.to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        run_window_tracking_tick(&state, &focused_enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5)
+            .await;
+        assert_eq!(block_used_secs(&state, bg_id), 10);
+        assert_eq!(block_used_secs(&state, fg_only_id), 5);
+
+        // When session is locked, background app scanning is also skipped.
+        let locked_enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: true, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: "other-app".to_owned(),
+                    process_name: Some("other-app".to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        run_window_tracking_tick(&state, &locked_enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5)
+            .await;
+        assert_eq!(block_used_secs(&state, bg_id), 10);
+        assert_eq!(block_used_secs(&state, fg_only_id), 5);
+        drop(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn active_tracker_returning_none_keeps_fg_only_and_skips_fg_blocks() {
+        let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let comm = child_comm.trim();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut daemon_state = DaemonState::load(store, "boot-tracker-none".to_owned()).expect("load state");
+        let bg_id = create_allowance_block(&mut daemon_state, "bg-app", comm, 60, true);
+        let fg_only_id = create_allowance_block(&mut daemon_state, "fg-only-app", comm, 60, false);
+        let state = Arc::new(Mutex::new(daemon_state));
+
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enforcers = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker { active: true, window: None, polls: Arc::clone(&window_polls) }),
+        );
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        run_window_tracking_tick(&state, &enforcers, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+
+        assert_eq!(window_polls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(block_used_secs(&state, bg_id), 5);
+        assert_eq!(block_used_secs(&state, fg_only_id), 0);
+        assert_eq!(
+            state.lock().expect("state lock").app_allowance_tracking_mode(true, Duration::from_secs(15)),
+            bastion_ipc::AppAllowanceTrackingMode::ForegroundOnly
+        );
+        drop(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unfocusing_background_app_credits_immediately_on_next_tick() {
+        let child = ChildGuard(std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep"));
+        let child_comm = std::fs::read_to_string(format!("/proc/{}/comm", child.0.id())).expect("read child comm");
+        let comm = child_comm.trim();
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut daemon_state = DaemonState::load(store, "boot-unfocus".to_owned()).expect("load state");
+        let bg_id = create_allowance_block(&mut daemon_state, "bg-app", comm, 60, true);
+        let state = Arc::new(Mutex::new(daemon_state));
+
+        let lock_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let window_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let apply_lock = Arc::new(AsyncMutex::new(()));
+        let schedule_notify = Arc::new(Notify::new());
+
+        // Tick 1: app is focused -> credited 5s via foreground window tracking.
+        let focused = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: comm.to_owned(),
+                    process_name: Some(comm.to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        run_window_tracking_tick(&state, &focused, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+        assert_eq!(block_used_secs(&state, bg_id), 5);
+
+        // Tick 2 (immediately after unfocusing): credited +5s via /proc with no dropped tick.
+        let unfocused = make_enforcers(
+            Arc::new(MockSessionLocker { locked: false, queries: Arc::clone(&lock_queries) }),
+            Arc::new(MockWindowTracker {
+                active: true,
+                window: Some(bastion_platform::ActiveWindow {
+                    app_id: "other-app".to_owned(),
+                    process_name: Some("other-app".to_owned()),
+                    exe_path: None,
+                    title: None,
+                }),
+                polls: Arc::clone(&window_polls),
+            }),
+        );
+        run_window_tracking_tick(&state, &unfocused, &apply_lock, &schedule_notify, Duration::from_secs(10), 5).await;
+        assert_eq!(block_used_secs(&state, bg_id), 10);
+        drop(dir);
     }
 }

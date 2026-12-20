@@ -243,5 +243,100 @@ describe("NativeHostClient", () => {
       recorded_secs: 30,
       triggered_blocks: [],
     });
+
+    const promiseBackground = client.reportUsage(
+      "youtube.com",
+      20,
+      "https://youtube.com/watch?v=bg",
+      true,
+    );
+    expect(port.posted).toHaveLength(3);
+    const reqBackground = port.posted[2] as {
+      id: number;
+      type: string;
+      domain: string;
+      duration_secs: number;
+      url?: string;
+      background?: boolean;
+    };
+    expect(reqBackground.background).toBe(true);
+    port.emitMessage({
+      id: reqBackground.id,
+      type: "usage_ack",
+      recorded_secs: 20,
+      triggered_blocks: [],
+    });
+    await promiseBackground;
+
+    const promiseNotBackground = client.reportUsage(
+      "youtube.com",
+      15,
+      "https://youtube.com/watch?v=fg",
+      false,
+    );
+    expect(port.posted).toHaveLength(4);
+    const reqNotBackground = port.posted[3] as Record<string, unknown>;
+    expect("background" in reqNotBackground).toBe(false);
+    port.emitMessage({
+      id: reqNotBackground["id"],
+      type: "usage_ack",
+      recorded_secs: 15,
+      triggered_blocks: [],
+    });
+    await promiseNotBackground;
+  });
+
+  it("sends report_background_usage with and without foreground_target and resolves usage_ack", async () => {
+    const port = new MockPort();
+    const client = new NativeHostClient({ connectFn: () => port, timeoutMs: 1000 });
+
+    const targets = [
+      { domain: "reddit.com", url: "https://reddit.com/r/rust" },
+      { domain: "x.com", url: "https://x.com/home" },
+    ];
+    const withoutFgPromise = client.reportBackgroundUsage(targets, 15);
+    expect(port.posted).toHaveLength(1);
+    const reqWithoutFg = port.posted[0] as Record<string, unknown>;
+    expect(reqWithoutFg["type"]).toBe("report_background_usage");
+    expect(reqWithoutFg["targets"]).toEqual(targets);
+    expect(reqWithoutFg["duration_secs"]).toBe(15);
+    expect("foreground_target" in reqWithoutFg).toBe(false);
+
+    port.emitMessage({
+      id: reqWithoutFg["id"],
+      type: "usage_ack",
+      recorded_secs: 15,
+      triggered_blocks: ["blk-bg-1"],
+    });
+    const ackWithoutFg = await withoutFgPromise;
+    expect(ackWithoutFg).toEqual({
+      id: reqWithoutFg["id"],
+      type: "usage_ack",
+      recorded_secs: 15,
+      triggered_blocks: ["blk-bg-1"],
+    });
+
+    const fgTarget = { domain: "youtube.com", url: "https://youtube.com/watch?v=fg" };
+    const withFgPromise = client.reportBackgroundUsage(targets, 20, fgTarget);
+    expect(port.posted).toHaveLength(2);
+    const reqWithFg = port.posted[1] as Record<string, unknown>;
+    expect(reqWithFg["type"]).toBe("report_background_usage");
+    expect(reqWithFg["targets"]).toEqual(targets);
+    expect(reqWithFg["foreground_target"]).toEqual(fgTarget);
+    expect(reqWithFg["duration_secs"]).toBe(20);
+
+    port.emitMessage({
+      id: reqWithFg["id"],
+      type: "usage_ack",
+      recorded_secs: 20,
+      triggered_blocks: [],
+    });
+    const ackWithFg = await withFgPromise;
+    expect(ackWithFg).toEqual({
+      id: reqWithFg["id"],
+      type: "usage_ack",
+      recorded_secs: 20,
+      triggered_blocks: [],
+    });
   });
 });
