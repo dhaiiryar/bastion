@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
+use crate::single_instance::{self, ActivationEvent, ActivationListener};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
 use crate::views;
@@ -737,6 +738,7 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
     Tray(TrayEvent),
+    Activation(ActivationEvent),
     PollTick,
     RefreshRequested,
     SnapshotLoaded(Result<DaemonSnapshot, String>),
@@ -851,6 +853,7 @@ pub struct BastionApp {
     pub tray_handle: Option<TrayHandle>,
     pub last_tray_summary: Option<TraySummary>,
     pub tray_available: bool,
+    pub activation_listener: Option<ActivationListener>,
     pub start_minimized: bool,
     pub expanded_blocks: BTreeSet<BlockId>,
     pub editor: EditorState,
@@ -894,6 +897,15 @@ fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
 impl BastionApp {
     /// Initializes application state, opens the main window unless `start_minimized`, and fetches daemon status.
     pub fn boot(socket: PathBuf, start_minimized: bool) -> (Self, Task<Message>) {
+        Self::boot_with_activation(socket, start_minimized, None)
+    }
+
+    /// Initializes application state with an optional single-instance [`ActivationListener`].
+    pub fn boot_with_activation(
+        socket: PathBuf,
+        start_minimized: bool,
+        activation_listener: Option<ActivationListener>,
+    ) -> (Self, Task<Message>) {
         let tray_supported = tray::IS_SUPPORTED;
         let open_window = !start_minimized || !tray_supported;
         let mut app = Self {
@@ -907,6 +919,7 @@ impl BastionApp {
             tray_handle: None,
             last_tray_summary: None,
             tray_available: tray_supported,
+            activation_listener,
             start_minimized,
             expanded_blocks: BTreeSet::new(),
             editor: EditorState::new_blank(),
@@ -983,6 +996,9 @@ impl BastionApp {
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
         ];
+        if let Some(listener) = self.activation_listener.clone() {
+            subs.push(single_instance::activation_subscription(listener).map(Message::Activation));
+        }
         if self.should_poll_window() {
             subs.push(iced::time::every(WINDOW_POLL_INTERVAL).map(|_| Message::WindowPollTick));
         }
@@ -1006,6 +1022,7 @@ impl BastionApp {
                 self.sync_tray_task()
             }
             Message::Tray(event) => self.handle_tray_event(event),
+            Message::Activation(ActivationEvent::Show) => self.open_main_window(),
             Message::PollTick => self.refresh_all_for_active_page(false),
             Message::RefreshRequested => self.refresh_all_for_active_page(true),
             Message::SnapshotLoaded(result) => {
@@ -2316,6 +2333,7 @@ mod tests {
             tray_handle: None,
             last_tray_summary: None,
             tray_available: true,
+            activation_listener: None,
             start_minimized: false,
             expanded_blocks: BTreeSet::new(),
             editor: EditorState::new_blank(),
@@ -3363,5 +3381,19 @@ mod tests {
         assert_ne!(app.banner_seq, seq3);
         let _ = app.update(Message::BannerExpired(seq3));
         assert!(app.banner.is_none());
+    }
+
+    #[test]
+    fn activation_show_opens_window_when_hidden_and_focuses_when_open() {
+        let mut app = test_app();
+        app.main_window = None;
+        assert!(app.main_window.is_none());
+
+        let _ = app.update(Message::Activation(ActivationEvent::Show));
+        let opened_id = app.main_window.expect("ActivationEvent::Show should open main window");
+
+        // When already open, ActivationEvent::Show keeps the existing window id and focuses it.
+        let _ = app.update(Message::Activation(ActivationEvent::Show));
+        assert_eq!(app.main_window, Some(opened_id));
     }
 }

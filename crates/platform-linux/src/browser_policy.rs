@@ -104,7 +104,7 @@ impl LinuxBrowserPolicyEnforcer {
         ALL_BROWSERS.iter().copied().filter(|&kind| is_browser_present(&self.config.root_dir, kind)).collect()
     }
 
-    fn install_policies(&self) -> Result<(), PlatformError> {
+    fn write_nmh_manifests(&self) -> Result<Vec<BrowserKind>, PlatformError> {
         let targets = self.resolve_targets();
         let nmh_filename = format!("{}.json", self.config.nmh_host_name);
 
@@ -119,6 +119,12 @@ impl LinuxBrowserPolicyEnforcer {
                 write_json_atomically(&nmh_path, &nmh_value)?;
             }
         }
+
+        Ok(targets)
+    }
+
+    fn install_policies(&self) -> Result<(), PlatformError> {
+        let targets = self.write_nmh_manifests()?;
 
         // Remove any legacy Bastion enterprise managed policy files so upgrading users
         // immediately drop "Managed by your organization" banners and policy locks.
@@ -258,7 +264,13 @@ impl LinuxBrowserPolicyEnforcer {
 impl BrowserPolicyEnforcer for LinuxBrowserPolicyEnforcer {
     fn apply(&self, enforce: bool) -> Result<(), PlatformError> {
         let _guard = self.op_lock.lock().expect("browser policy enforcer op lock poisoned");
-        if enforce { self.install_policies() } else { self.remove_policies() }
+        if enforce {
+            self.install_policies()
+        } else {
+            self.remove_policies()?;
+            self.write_nmh_manifests()?;
+            Ok(())
+        }
     }
 
     fn shutdown(&self) -> Result<(), PlatformError> {
@@ -375,23 +387,72 @@ fn is_browser_present(root_dir: &Path, browser: BrowserKind) -> bool {
         return true;
     }
 
-    let (bin_names, opt_paths): (&[&str], &[&str]) = match browser {
+    let (bin_names, extra_paths): (&[&str], &[&str]) = match browser {
         BrowserKind::Chrome => (
             &["chrome", "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable"],
-            &["opt/google/chrome"],
+            &[
+                "opt/google/chrome",
+                "var/lib/flatpak/app/com.google.Chrome",
+                "var/lib/flatpak/exports/bin/com.google.Chrome",
+            ],
         ),
-        BrowserKind::Chromium => (&["chromium", "chromium-browser"], &["opt/chromium"]),
-        BrowserKind::Brave => (&["brave", "brave-browser", "brave-browser-stable"], &["opt/brave.com/brave"]),
-        BrowserKind::Edge => (&["msedge", "microsoft-edge", "microsoft-edge-stable"], &["opt/microsoft/msedge"]),
-        BrowserKind::Vivaldi => (&["vivaldi-bin", "vivaldi", "vivaldi-stable"], &["opt/vivaldi"]),
-        BrowserKind::Firefox => (&["firefox", "firefox-bin", "firefox-esr"], &["opt/firefox"]),
+        BrowserKind::Chromium => (
+            &["chromium", "chromium-browser"],
+            &[
+                "opt/chromium",
+                "var/lib/flatpak/app/org.chromium.Chromium",
+                "var/lib/flatpak/exports/bin/org.chromium.Chromium",
+                "snap/bin/chromium",
+                "snap/chromium",
+            ],
+        ),
+        BrowserKind::Brave => (
+            &["brave", "brave-browser", "brave-browser-stable"],
+            &[
+                "opt/brave.com/brave",
+                "var/lib/flatpak/app/com.brave.Browser",
+                "var/lib/flatpak/exports/bin/com.brave.Browser",
+                "snap/bin/brave",
+                "snap/brave",
+            ],
+        ),
+        BrowserKind::Edge => (
+            &["msedge", "microsoft-edge", "microsoft-edge-stable"],
+            &[
+                "opt/microsoft/msedge",
+                "var/lib/flatpak/app/com.microsoft.Edge",
+                "var/lib/flatpak/exports/bin/com.microsoft.Edge",
+            ],
+        ),
+        BrowserKind::Vivaldi => (
+            &["vivaldi-bin", "vivaldi", "vivaldi-stable"],
+            &[
+                "opt/vivaldi",
+                "var/lib/flatpak/app/com.vivaldi.Vivaldi",
+                "var/lib/flatpak/exports/bin/com.vivaldi.Vivaldi",
+            ],
+        ),
+        BrowserKind::Firefox => (
+            &["firefox", "firefox-bin", "firefox-esr", "firefox-developer-edition", "firefox-nightly"],
+            &[
+                "opt/firefox",
+                "usr/lib/firefox",
+                "usr/lib/firefox-esr",
+                "usr/lib/mozilla",
+                "usr/lib64/mozilla",
+                "var/lib/flatpak/exports/bin/org.mozilla.firefox",
+                "var/lib/flatpak/app/org.mozilla.firefox",
+                "snap/bin/firefox",
+                "snap/firefox",
+            ],
+        ),
     };
 
     bin_names.iter().any(|name| {
         root_dir.join("usr/bin").join(name).exists()
             || root_dir.join("usr/local/bin").join(name).exists()
             || root_dir.join("opt").join(name).exists()
-    }) || opt_paths.iter().any(|subpath| root_dir.join(subpath).exists())
+    }) || extra_paths.iter().any(|subpath| root_dir.join(subpath).exists())
 }
 
 fn json_file_matches(path: &Path, expected: &Value) -> bool {
@@ -759,6 +820,45 @@ mod tests {
     }
 
     #[test]
+    fn firefox_detection_covers_flatpak_snap_and_mozilla_dirs() {
+        let cases = [
+            "var/lib/flatpak/exports/bin/org.mozilla.firefox",
+            "var/lib/flatpak/app/org.mozilla.firefox",
+            "snap/bin/firefox",
+            "usr/lib/mozilla",
+        ];
+
+        for subpath in cases {
+            let dir = TempDir::new().expect("create temp dir");
+            fs::create_dir_all(dir.path().join(subpath)).expect("create firefox indicator");
+            assert!(is_browser_present(dir.path(), BrowserKind::Firefox), "expected Firefox detected for {subpath}");
+
+            let config = BrowserPolicyConfig {
+                root_dir: dir.path().to_path_buf(),
+                manage_all_targets: false,
+                ..BrowserPolicyConfig::default()
+            };
+            let enforcer = LinuxBrowserPolicyEnforcer::new(config);
+            enforcer.apply(true).expect("apply detected firefox target");
+
+            assert_eq!(enforcer.status().managed_browsers, vec![BrowserKind::Firefox], "subpath={subpath}");
+            assert!(dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json").exists());
+        }
+
+        // Empty temp root must not detect Firefox when manage_all_targets is false.
+        let empty = TempDir::new().expect("create empty temp dir");
+        assert!(!is_browser_present(empty.path(), BrowserKind::Firefox));
+        let enforcer = LinuxBrowserPolicyEnforcer::new(BrowserPolicyConfig {
+            root_dir: empty.path().to_path_buf(),
+            manage_all_targets: false,
+            ..BrowserPolicyConfig::default()
+        });
+        enforcer.apply(true).expect("apply on empty root");
+        assert_eq!(enforcer.status().managed_browsers, Vec::new());
+        assert!(!empty.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json").exists());
+    }
+
+    #[test]
     fn shutdown_preserving_files_clears_state_without_deleting_nmh() {
         let dir = TempDir::new().expect("create temp dir");
         let enforcer = LinuxBrowserPolicyEnforcer::new(test_config(dir.path()));
@@ -776,5 +876,31 @@ mod tests {
         assert_eq!(enforcer.managed_paths(), Vec::<PathBuf>::new());
         assert!(chrome_nmh_path.exists());
         assert!(ff_nmh_path.exists());
+    }
+
+    #[test]
+    fn apply_false_installs_nmh_manifests_while_keeping_inactive_status() {
+        let dir = TempDir::new().expect("create temp dir");
+        fs::create_dir_all(dir.path().join("etc/brave")).expect("create brave dir");
+        fs::create_dir_all(dir.path().join("usr/bin")).expect("create usr/bin");
+        fs::write(dir.path().join("usr/bin/firefox"), b"").expect("create firefox stub");
+
+        let config = BrowserPolicyConfig {
+            root_dir: dir.path().to_path_buf(),
+            manage_all_targets: false,
+            ..BrowserPolicyConfig::default()
+        };
+        let enforcer = LinuxBrowserPolicyEnforcer::new(config);
+        enforcer.apply(false).expect("apply(false)");
+
+        let status = enforcer.status();
+        assert!(!status.active);
+        assert_eq!(status.managed_browsers, Vec::new());
+
+        let ff_nmh_path = dir.path().join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
+        let brave_nmh_path = dir.path().join("etc/brave/native-messaging-hosts/com.bastion.nmh.json");
+        assert!(ff_nmh_path.exists());
+        assert!(brave_nmh_path.exists());
+        assert!(!dir.path().join("etc/opt/chrome/native-messaging-hosts/com.bastion.nmh.json").exists());
     }
 }

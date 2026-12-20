@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use bastion_gui::single_instance::{self, SingleInstanceOutcome};
 use bastion_gui::{BastionApp, ipc_client};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -25,10 +26,38 @@ fn main() -> iced::Result {
     let socket = cli.socket.unwrap_or_else(ipc_client::default_socket_path);
     let start_minimized = cli.start_minimized;
 
-    iced::daemon(move || BastionApp::boot(socket.clone(), start_minimized), BastionApp::update, BastionApp::view)
-        .title(BastionApp::title)
-        .theme(BastionApp::theme)
-        .style(BastionApp::style)
-        .subscription(BastionApp::subscription)
-        .run()
+    let instance_socket = single_instance::instance_socket_path(&socket);
+    let (_guard, activation_listener) = match single_instance::acquire_or_activate(&instance_socket, start_minimized) {
+        Ok(SingleInstanceOutcome::ActivatedExisting) => {
+            tracing::info!(
+                socket = %instance_socket.display(),
+                start_minimized,
+                "notified existing bastion-gui instance; exiting"
+            );
+            return Ok(());
+        }
+        Ok(SingleInstanceOutcome::Primary(guard)) => {
+            let listener = guard.listener_handle();
+            (Some(guard), Some(listener))
+        }
+        Err(err) => {
+            tracing::warn!(
+                socket = %instance_socket.display(),
+                %err,
+                "failed to acquire single-instance socket; continuing without single-instance guard"
+            );
+            (None, None)
+        }
+    };
+
+    iced::daemon(
+        move || BastionApp::boot_with_activation(socket.clone(), start_minimized, activation_listener.clone()),
+        BastionApp::update,
+        BastionApp::view,
+    )
+    .title(BastionApp::title)
+    .theme(BastionApp::theme)
+    .style(BastionApp::style)
+    .subscription(BastionApp::subscription)
+    .run()
 }

@@ -16,7 +16,7 @@ export interface NativePort {
     addListener(callback: (message: unknown) => void): void;
   };
   onDisconnect: {
-    addListener(callback: () => void): void;
+    addListener(callback: (port?: { error?: { message?: string } }) => void): void;
   };
 }
 
@@ -44,7 +44,7 @@ interface PendingRequest {
 }
 
 function defaultConnectNative(): NativePort {
-  return chrome.runtime.connectNative(NATIVE_HOST_NAME);
+  return chrome.runtime.connectNative(NATIVE_HOST_NAME) as unknown as NativePort;
 }
 
 export class NativeHostClient {
@@ -136,12 +136,13 @@ export class NativeHostClient {
     port.onMessage.addListener((rawMessage: unknown) => {
       this.handleMessage(rawMessage);
     });
-    port.onDisconnect.addListener(() => {
+    port.onDisconnect.addListener((disconnectedPort?: { error?: { message?: string } }) => {
       if (this.port === port) {
         this.port = null;
       }
       const lastError =
-        typeof chrome !== "undefined" ? chrome.runtime?.lastError?.message : undefined;
+        disconnectedPort?.error?.message ||
+        (typeof chrome !== "undefined" ? chrome.runtime?.lastError?.message : undefined);
       const reason = lastError
         ? `Native host disconnected: ${lastError}`
         : "Native host disconnected";

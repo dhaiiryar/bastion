@@ -9,4 +9,5 @@ Icon=bastion
 Terminal=false
 Categories=Utility;System;
 StartupWMClass=bastion-gui
+SingleMainWindow=true
 Keywords=blocker;focus;productivity;distraction;
