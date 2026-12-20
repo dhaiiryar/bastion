@@ -305,6 +305,10 @@ impl DaemonState {
         external_stale && !self.active_allowance_app_blocks().is_empty()
     }
 
+    pub(crate) fn note_external_window_report(&mut self) {
+        self.last_external_window_report = Some(Instant::now());
+    }
+
     pub fn policy_snapshot(&self) -> PolicySnapshot {
         let ctx = self.now_context();
         let blocks: Vec<Block> = self.blocks.values().cloned().collect();
@@ -743,6 +747,9 @@ impl DaemonState {
         duration_secs: u32,
     ) -> Result<(Response, bool), ApiError> {
         self.last_external_window_report = Some(Instant::now());
+        if duration_secs == 0 {
+            return Ok((Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() }, false));
+        }
         let triggered_blocks = self.record_active_window_usage(window, duration_secs)?;
         let mutated = !triggered_blocks.is_empty();
         Ok((Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks }, mutated))
@@ -1823,6 +1830,37 @@ mod tests {
         };
         let triggered = state.record_active_window_usage(&window, 20).expect("record window usage");
         assert_eq!(triggered, vec![block.id]);
+    }
+
+    #[test]
+    fn report_window_usage_zero_duration_refreshes_heartbeat_without_recording_usage() {
+        let (_dir, mut state) = test_state();
+        let mut settings = BlockSettings::new("idle-heartbeat-limit");
+        settings.app_rules = vec!["firefox".parse().unwrap()];
+        settings.allowance = Some(DailyAllowance { daily_limit_secs: 60 });
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings, lock: None });
+        let Response::Block(block) = resp else {
+            panic!("expected block");
+        };
+
+        assert!(state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
+
+        let idle_window = ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };
+        let (resp, mutated) = handle_req(&mut state, Request::ReportWindowUsage { window: idle_window, duration_secs: 0 });
+        assert_eq!(resp, Response::UsageRecorded { recorded_secs: 0, triggered_blocks: Vec::new() });
+        assert!(!mutated);
+        assert!(!state.should_run_proc_allowance_fallback(Duration::from_secs(10)));
+
+        let (list_resp, _) = handle_req(&mut state, Request::ListBlocks);
+        let Response::Blocks { blocks } = list_resp else {
+            panic!("expected blocks");
+        };
+        let used = blocks
+            .into_iter()
+            .find(|b| b.id == block.id)
+            .and_then(|b| b.allowance_status)
+            .map_or(0, |a| a.used_secs);
+        assert_eq!(used, 0);
     }
 
     #[test]

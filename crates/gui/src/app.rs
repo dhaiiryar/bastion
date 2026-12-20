@@ -33,6 +33,11 @@ const BANNER_SUCCESS_TTL: Duration = Duration::from_secs(5);
 const BANNER_ERROR_TTL: Duration = Duration::from_secs(10);
 const MAIN_WINDOW_SIZE: Size = Size::new(1080.0, 720.0);
 const MAIN_WINDOW_MIN_SIZE: Size = Size::new(820.0, 560.0);
+const MAIN_WINDOW_ICON_SIZE: u32 = 64;
+#[cfg(target_os = "linux")]
+const LINUX_APP_ID: &str = "bastion";
+#[cfg(target_os = "linux")]
+const DESKTOP_IDLE_THRESHOLD: Duration = Duration::from_secs(180);
 
 /// Active navigation destination in the main window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2219,6 +2224,11 @@ impl BastionApp {
     }
 
     fn poll_active_window_task(&mut self) -> Task<Message> {
+        enum WindowPollOutcome {
+            Idle,
+            Window(Option<ActiveWindow>),
+        }
+
         if self.polling_window
             || self.snapshot.as_ref().is_none_or(|s| s.status.window_tracker.active)
             || !self.window_tracker.status().active
@@ -2230,16 +2240,35 @@ impl BastionApp {
         let socket = self.socket_path.clone();
         Task::perform(
             async move {
-                let win = tokio::task::spawn_blocking(move || tracker.active_window())
-                    .await
-                    .map_err(|err| format!("active window poll panicked: {err}"))?
-                    .map_err(|err| err.to_string())?;
-                let Some(win) = win.filter(|w| active_window_target(w).is_some()) else {
-                    return Ok(Vec::new());
-                };
-                let (_recorded_secs, triggered_blocks) =
-                    ipc_client::report_window_usage(&socket, win, WINDOW_POLL_SECS).await?;
-                Ok(triggered_blocks)
+                let outcome = tokio::task::spawn_blocking(move || {
+                    #[cfg(target_os = "linux")]
+                    if bastion_platform_linux::window_tracker::query_desktop_idle_duration()
+                        .is_some_and(|idle| idle >= DESKTOP_IDLE_THRESHOLD)
+                    {
+                        return Ok(WindowPollOutcome::Idle);
+                    }
+                    tracker.active_window().map(WindowPollOutcome::Window)
+                })
+                .await
+                .map_err(|err| format!("active window poll panicked: {err}"))?
+                .map_err(|err| err.to_string())?;
+                match outcome {
+                    WindowPollOutcome::Idle => {
+                        let idle_window =
+                            ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };
+                        let (_recorded_secs, triggered_blocks) =
+                            ipc_client::report_window_usage(&socket, idle_window, 0).await?;
+                        Ok(triggered_blocks)
+                    }
+                    WindowPollOutcome::Window(win) => {
+                        let Some(win) = win.filter(|w| active_window_target(w).is_some()) else {
+                            return Ok(Vec::new());
+                        };
+                        let (_recorded_secs, triggered_blocks) =
+                            ipc_client::report_window_usage(&socket, win, WINDOW_POLL_SECS).await?;
+                        Ok(triggered_blocks)
+                    }
+                }
             },
             Message::WindowUsageReported,
         )
@@ -2288,11 +2317,120 @@ pub fn active_window_target(window: &ActiveWindow) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+struct ShieldShape {
+    top: f64,
+    shoulder: f64,
+    bottom: f64,
+    right_x: f64,
+    ctrl1: (f64, f64),
+    ctrl2: (f64, f64),
+}
+
+impl ShieldShape {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        if y < self.top || y > self.bottom {
+            return false;
+        }
+        let dx = (x - 64.0).abs();
+        if y <= self.shoulder {
+            return dx <= self.right_x - 64.0;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..20 {
+            let mid = f64::midpoint(lo, hi);
+            if cubic_bezier(self.shoulder, self.ctrl1.1, self.ctrl2.1, self.bottom, mid) < y {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t = f64::midpoint(lo, hi);
+        let edge_x = cubic_bezier(self.right_x, self.ctrl1.0, self.ctrl2.0, 64.0, t);
+        dx <= edge_x - 64.0
+    }
+}
+
+fn cubic_bezier(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let inv = 1.0 - t;
+    inv * inv * inv * p0 + 3.0 * inv * inv * t * p1 + 3.0 * inv * t * t * p2 + t * t * t * p3
+}
+
+fn in_battlement(x: f64, y: f64) -> bool {
+    if !(34.56..=85.76).contains(&y) {
+        return false;
+    }
+    if y < 46.08 {
+        (38.4..=49.28).contains(&x) || (58.24..=69.76).contains(&x) || (78.72..=89.6).contains(&x)
+    } else if y < 65.28 {
+        (38.4..=89.6).contains(&x)
+    } else {
+        (38.4..=55.68).contains(&x) || (72.32..=89.6).contains(&x)
+    }
+}
+
+fn render_main_window_icon_rgba() -> Vec<u8> {
+    const OUTER_SHIELD: ShieldShape = ShieldShape {
+        top: 7.68,
+        shoulder: 66.25,
+        bottom: 120.32,
+        right_x: 115.2,
+        ctrl1: (115.2, 86.0),
+        ctrl2: (94.0, 108.0),
+    };
+    const INNER_SHIELD: ShieldShape = ShieldShape {
+        top: 16.64,
+        shoulder: 65.23,
+        bottom: 110.08,
+        right_x: 104.96,
+        ctrl1: (104.96, 82.0),
+        ctrl2: (88.0, 100.0),
+    };
+    const OUTER_COLOR: [u8; 4] = [0x38, 0xbd, 0xf8, 0xff];
+    const INNER_COLOR: [u8; 4] = [0x1e, 0x29, 0x3b, 0xff];
+    const BATTLEMENT_COLOR: [u8; 4] = [0xf8, 0xfa, 0xfc, 0xff];
+    const TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+    let scale = 128.0 / f64::from(MAIN_WINDOW_ICON_SIZE);
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for py in 0..MAIN_WINDOW_ICON_SIZE {
+        let y = (f64::from(py) + 0.5) * scale;
+        for px in 0..MAIN_WINDOW_ICON_SIZE {
+            let x = (f64::from(px) + 0.5) * scale;
+            let pixel = if in_battlement(x, y) {
+                BATTLEMENT_COLOR
+            } else if INNER_SHIELD.contains(x, y) {
+                INNER_COLOR
+            } else if OUTER_SHIELD.contains(x, y) {
+                OUTER_COLOR
+            } else {
+                TRANSPARENT
+            };
+            rgba.extend_from_slice(&pixel);
+        }
+    }
+    rgba
+}
+
+fn main_window_icon() -> Option<window::Icon> {
+    window::icon::from_rgba(render_main_window_icon_rgba(), MAIN_WINDOW_ICON_SIZE, MAIN_WINDOW_ICON_SIZE).ok()
+}
+
 fn main_window_settings() -> window::Settings {
+    #[cfg(target_os = "linux")]
+    let platform_specific = window::settings::PlatformSpecific {
+        application_id: LINUX_APP_ID.to_owned(),
+        ..window::settings::PlatformSpecific::default()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let platform_specific = window::settings::PlatformSpecific::default();
+
     window::Settings {
         size: MAIN_WINDOW_SIZE,
         min_size: Some(MAIN_WINDOW_MIN_SIZE),
+        icon: main_window_icon(),
         exit_on_close_request: false,
+        platform_specific,
         ..window::Settings::default()
     }
 }
@@ -3395,5 +3533,37 @@ mod tests {
         // When already open, ActivationEvent::Show keeps the existing window id and focuses it.
         let _ = app.update(Message::Activation(ActivationEvent::Show));
         assert_eq!(app.main_window, Some(opened_id));
+    }
+
+    #[test]
+    fn main_window_settings_sets_icon() {
+        assert!(main_window_settings().icon.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main_window_settings_sets_linux_application_id() {
+        assert_eq!(main_window_settings().platform_specific.application_id, "bastion");
+    }
+
+    #[test]
+    fn main_window_icon_matches_bastion_shield_palette() {
+        let rgba = render_main_window_icon_rgba();
+        let pixel_at = |x: usize, y: usize| -> [u8; 4] {
+            let offset = (y * 64 + x) * 4;
+            [rgba[offset], rgba[offset + 1], rgba[offset + 2], rgba[offset + 3]]
+        };
+
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert!(main_window_icon().is_some());
+        assert_eq!(pixel_at(0, 0)[3], 0);
+        // Outer blue shield border (viewBox x=18, y=12)
+        assert_eq!(pixel_at(9, 6), [0x38, 0xbd, 0xf8, 0xff]);
+        // Inner dark slate shield (viewBox x=64, y=24)
+        assert_eq!(pixel_at(32, 12), [0x1e, 0x29, 0x3b, 0xff]);
+        // White battlement body (viewBox x=64, y=56)
+        assert_eq!(pixel_at(32, 28), [0xf8, 0xfa, 0xfc, 0xff]);
+        // Inner doorway dark slate cutout (viewBox x=64, y=76)
+        assert_eq!(pixel_at(32, 38), [0x1e, 0x29, 0x3b, 0xff]);
     }
 }
