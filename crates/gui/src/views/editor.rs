@@ -3,139 +3,148 @@
 use bastion_core::Mode;
 use bastion_core::schedule::Weekday;
 use iced::widget::{button, checkbox, column, container, radio, row, rule, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Font, Length};
+use iced::{Alignment, Element, Length};
 
 use super::{page_header, pill_badge};
 use crate::app::{BastionApp, EditorState, Message};
 use crate::schedule_grid::SchedulePreset;
-use crate::theme;
+use crate::theme::{self, Palette};
 
 /// Renders the Block Editor page.
 pub fn view(app: &BastionApp) -> Element<'_, Message> {
+    let p = app.palette();
     let editor = &app.editor;
     let is_edit = editor.editing_id.is_some();
     let title = if is_edit { "Edit Block" } else { "New Block" };
     let subtitle = editor.editing_id.map(|id| format!("Editing block {id}"));
 
     let header = row![
-        page_header(title, subtitle),
+        page_header(p, title, subtitle),
         space::horizontal(),
-        button(text("Cancel").size(13))
-            .padding([8, 14])
-            .style(theme::secondary_button_style)
+        button(text("Cancel").size(12).font(theme::FONT_MEDIUM))
+            .padding([7, 13])
+            .style(theme::quiet_button_style(p))
             .on_press(Message::EditorCancelPressed),
     ]
     .align_y(Alignment::Center);
 
-    let mut content = column![header].spacing(16).width(Length::Fill);
+    let mut content = column![header].spacing(18).width(Length::Fill);
 
     if editor.was_locked {
         content = content.push(
             container(
                 row![
-                    pill_badge("Locked", theme::RED_LOCKED),
+                    pill_badge("Locked", p.danger),
                     text("This block is currently locked. Weakening changes will prompt for unlock proof.")
                         .size(13)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(p.text_primary),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
             .padding(14)
-            .style(theme::elevated_card_style),
+            .style(theme::elevated_card_style(p)),
         );
     }
 
     if let Some(err) = &editor.validation_error {
         content = content.push(
-            container(text(err).size(13).color(theme::RED_LOCKED))
+            container(text(err).size(13).color(p.danger))
                 .width(Length::Fill)
                 .padding(12)
-                .style(theme::elevated_card_style),
+                .style(theme::elevated_card_style(p)),
         );
     }
 
     content = content
-        .push(view_general_section(editor))
-        .push(view_web_rules_section(editor))
-        .push(view_app_rules_section(editor))
-        .push(view_schedule_section(editor))
-        .push(view_allowance_and_breaks_section(editor))
-        .push(view_action_bar(editor));
+        .push(view_general_section(p, editor))
+        .push(view_web_rules_section(p, editor))
+        .push(view_app_rules_section(p, editor))
+        .push(view_schedule_section(p, editor))
+        .push(view_allowance_and_breaks_section(p, editor))
+        .push(view_action_bar(p, editor));
 
     content.into()
 }
 
-fn view_general_section(editor: &EditorState) -> Element<'_, Message> {
+fn view_general_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let name_input = text_input("e.g. Focus Workday", &editor.name)
         .on_input(Message::EditorNameChanged)
         .padding(10)
-        .style(theme::input_style);
+        .style(theme::input_style(p));
 
     let mode_row = row![
-        radio("Blocklist (block listed sites)", Mode::Blocklist, Some(editor.mode), Message::EditorModeChanged),
-        radio("Allowlist (allow only listed sites)", Mode::Allowlist, Some(editor.mode), Message::EditorModeChanged),
+        radio("Blocklist (block listed sites)", Mode::Blocklist, Some(editor.mode), Message::EditorModeChanged)
+            .style(theme::radio_style(p)),
+        radio("Allowlist (allow only listed sites)", Mode::Allowlist, Some(editor.mode), Message::EditorModeChanged)
+            .style(theme::radio_style(p)),
     ]
     .spacing(20)
     .wrap()
     .vertical_spacing(8);
 
-    let enabled_cb = checkbox(editor.enabled).label("Enabled").on_toggle(Message::EditorEnabledToggled);
+    let enabled_cb = checkbox(editor.enabled)
+        .label("Enabled")
+        .on_toggle(Message::EditorEnabledToggled)
+        .style(theme::checkbox_style(p));
     let sched_lock_cb = checkbox(editor.schedule_lock)
         .label("Schedule Lock (prevent weakening edits while weekly schedule is active)")
-        .on_toggle(Message::EditorScheduleLockToggled);
+        .on_toggle(Message::EditorScheduleLockToggled)
+        .style(theme::checkbox_style(p));
 
     container(
         column![
-            text("General").size(16).color(theme::TEXT_PRIMARY),
-            column![text("Block Name").size(13).color(theme::TEXT_MUTED), name_input].spacing(6),
-            column![text("Website Mode").size(13).color(theme::TEXT_MUTED), mode_row].spacing(6),
+            text("GENERAL").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+            column![text("Block Name").size(13).font(theme::FONT_MEDIUM).color(p.text_secondary), name_input]
+                .spacing(6),
+            column![text("Website Mode").size(13).font(theme::FONT_MEDIUM).color(p.text_secondary), mode_row]
+                .spacing(6),
             row![enabled_cb, sched_lock_cb].spacing(24).wrap().vertical_spacing(8),
         ]
         .spacing(12),
     )
     .width(Length::Fill)
     .padding(18)
-    .style(theme::card_style)
+    .style(theme::card_style(p))
     .into()
 }
 
-fn view_web_rules_section(editor: &EditorState) -> Element<'_, Message> {
+fn view_web_rules_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let input_row = row![
         text_input("reddit.com, *.x.com, youtube.com/shorts, keyword:casino", &editor.web_rule_input)
             .on_input(Message::EditorWebRuleInputChanged)
             .on_submit(Message::EditorAddWebRule)
             .padding(9)
-            .style(theme::input_style)
+            .style(theme::input_style(p))
             .width(Length::Fill),
-        button(text("Add").size(13))
+        button(text("Add").size(13).font(theme::FONT_SEMIBOLD))
             .padding([9, 16])
-            .style(theme::primary_button_style)
+            .style(theme::primary_button_style(p))
             .on_press(Message::EditorAddWebRule),
     ]
     .spacing(10);
 
     let mut col = column![
         row![
-            text("Website Rules").size(16).color(theme::TEXT_PRIMARY),
+            text("WEBSITE RULES").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
             space::horizontal(),
-            text(format!("{} rule(s)", editor.web_rules.len())).size(12).color(theme::TEXT_MUTED),
+            text(format!("{} rule(s)", editor.web_rules.len())).size(12).color(p.text_muted),
         ]
         .align_y(Alignment::Center),
         text("Formats: domain (`reddit.com`), wildcard (`*.x.com`), URL path (`youtube.com/shorts`), or `keyword:casino`.")
             .size(12)
-            .color(theme::TEXT_MUTED),
+            .color(p.text_muted),
         input_row,
     ]
     .spacing(10);
 
     if let Some(err) = &editor.web_rule_error {
-        col = col.push(text(err).size(12).color(theme::RED_LOCKED));
+        col = col.push(text(err).size(12).color(p.danger));
     }
 
     if editor.web_rules.is_empty() {
-        col = col.push(text("No website rules added yet.").size(13).color(theme::TEXT_MUTED));
+        col = col.push(text("No website rules added yet.").size(13).color(p.text_muted));
     } else {
         let mut list = column![].spacing(6);
         for (idx, rule_item) in editor.web_rules.iter().enumerate() {
@@ -144,12 +153,12 @@ fn view_web_rules_section(editor: &EditorState) -> Element<'_, Message> {
                     row![
                         text(rule_item.to_string())
                             .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(theme::TEXT_PRIMARY)
+                            .font(theme::FONT_MONO)
+                            .color(p.text_primary)
                             .width(Length::Fill),
-                        button(text("Remove").size(12))
+                        button(text("Remove").size(12).font(theme::FONT_MEDIUM))
                             .padding([4, 10])
-                            .style(theme::danger_button_style)
+                            .style(theme::quiet_button_style(p))
                             .on_press(Message::EditorRemoveWebRule(idx)),
                     ]
                     .spacing(10)
@@ -157,16 +166,16 @@ fn view_web_rules_section(editor: &EditorState) -> Element<'_, Message> {
                 )
                 .width(Length::Fill)
                 .padding([6, 10])
-                .style(theme::elevated_card_style),
+                .style(theme::elevated_card_style(p)),
             );
         }
         col = col.push(list);
     }
 
-    container(col).width(Length::Fill).padding(18).style(theme::card_style).into()
+    container(col).width(Length::Fill).padding(18).style(theme::card_style(p)).into()
 }
 
-fn view_app_rules_section(editor: &EditorState) -> Element<'_, Message> {
+fn view_app_rules_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let input_row = row![
         text_input(
             "steam, /usr/bin/steam, flatpak:..., snap:..., appimage:..., desktop:..., sha256:...",
@@ -175,35 +184,35 @@ fn view_app_rules_section(editor: &EditorState) -> Element<'_, Message> {
         .on_input(Message::EditorAppRuleInputChanged)
         .on_submit(Message::EditorAddAppRule)
         .padding(9)
-        .style(theme::input_style)
+        .style(theme::input_style(p))
         .width(Length::Fill),
-        button(text("Add").size(13))
+        button(text("Add").size(13).font(theme::FONT_SEMIBOLD))
             .padding([9, 16])
-            .style(theme::primary_button_style)
+            .style(theme::primary_button_style(p))
             .on_press(Message::EditorAddAppRule),
     ]
     .spacing(10);
 
     let mut col = column![
         row![
-            text("Application Rules").size(16).color(theme::TEXT_PRIMARY),
+            text("APPLICATION RULES").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
             space::horizontal(),
-            text(format!("{} rule(s)", editor.app_rules.len())).size(12).color(theme::TEXT_MUTED),
+            text(format!("{} rule(s)", editor.app_rules.len())).size(12).color(p.text_muted),
         ]
         .align_y(Alignment::Center),
         text("Formats: `steam`, `/usr/bin/steam`, `sha256:...`, `flatpak:...`, `snap:...`, `appimage:...`, `desktop:...`.")
             .size(12)
-            .color(theme::TEXT_MUTED),
+            .color(p.text_muted),
         input_row,
     ]
     .spacing(10);
 
     if let Some(err) = &editor.app_rule_error {
-        col = col.push(text(err).size(12).color(theme::RED_LOCKED));
+        col = col.push(text(err).size(12).color(p.danger));
     }
 
     if editor.app_rules.is_empty() {
-        col = col.push(text("No application rules added yet.").size(13).color(theme::TEXT_MUTED));
+        col = col.push(text("No application rules added yet.").size(13).color(p.text_muted));
     } else {
         let mut list = column![].spacing(6);
         for (idx, rule_item) in editor.app_rules.iter().enumerate() {
@@ -212,12 +221,12 @@ fn view_app_rules_section(editor: &EditorState) -> Element<'_, Message> {
                     row![
                         text(rule_item.to_string())
                             .size(13)
-                            .font(Font::MONOSPACE)
-                            .color(theme::TEXT_PRIMARY)
+                            .font(theme::FONT_MONO)
+                            .color(p.text_primary)
                             .width(Length::Fill),
-                        button(text("Remove").size(12))
+                        button(text("Remove").size(12).font(theme::FONT_MEDIUM))
                             .padding([4, 10])
-                            .style(theme::danger_button_style)
+                            .style(theme::quiet_button_style(p))
                             .on_press(Message::EditorRemoveAppRule(idx)),
                     ]
                     .spacing(10)
@@ -225,50 +234,53 @@ fn view_app_rules_section(editor: &EditorState) -> Element<'_, Message> {
                 )
                 .width(Length::Fill)
                 .padding([6, 10])
-                .style(theme::elevated_card_style),
+                .style(theme::elevated_card_style(p)),
             );
         }
         col = col.push(list);
     }
 
-    container(col).width(Length::Fill).padding(18).style(theme::card_style).into()
+    container(col).width(Length::Fill).padding(18).style(theme::card_style(p)).into()
 }
 
-fn view_schedule_section(editor: &EditorState) -> Element<'_, Message> {
+fn view_schedule_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let kind_row = row![
         radio(
             "Always (active whenever enabled)",
             true,
             Some(editor.schedule_is_always),
             Message::EditorScheduleKindChanged
-        ),
+        )
+        .style(theme::radio_style(p)),
         radio(
             "Weekly (active during selected hours)",
             false,
             Some(editor.schedule_is_always),
             Message::EditorScheduleKindChanged
-        ),
+        )
+        .style(theme::radio_style(p)),
     ]
     .spacing(20)
     .wrap()
     .vertical_spacing(8);
 
-    let mut col = column![text("Schedule").size(16).color(theme::TEXT_PRIMARY), kind_row].spacing(12);
+    let mut col =
+        column![text("SCHEDULE").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted), kind_row].spacing(12);
 
     if !editor.schedule_is_always {
-        col = col.push(view_weekly_schedule(editor));
+        col = col.push(view_weekly_schedule(p, editor));
     }
 
-    container(col).width(Length::Fill).padding(18).style(theme::card_style).into()
+    container(col).width(Length::Fill).padding(18).style(theme::card_style(p)).into()
 }
 
-fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
+fn view_weekly_schedule(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let presets = row![
-        preset_button("Workdays 09-17", SchedulePreset::Workdays),
-        preset_button("Evenings 18-23", SchedulePreset::Evenings),
-        preset_button("Weekends", SchedulePreset::Weekends),
-        preset_button("All", SchedulePreset::AllDay),
-        preset_button("Clear", SchedulePreset::Clear),
+        preset_button(p, "Workdays 09-17", SchedulePreset::Workdays),
+        preset_button(p, "Evenings 18-23", SchedulePreset::Evenings),
+        preset_button(p, "Weekends", SchedulePreset::Weekends),
+        preset_button(p, "All", SchedulePreset::AllDay),
+        preset_button(p, "Clear", SchedulePreset::Clear),
     ]
     .spacing(8)
     .wrap()
@@ -279,43 +291,39 @@ fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
             .on_input(Message::EditorCustomSlotInputChanged)
             .on_submit(Message::EditorAddCustomSlot)
             .padding(8)
-            .style(theme::input_style)
+            .style(theme::input_style(p))
             .width(Length::Fill),
-        button(text("Add Slot").size(13))
+        button(text("Add Slot").size(12).font(theme::FONT_MEDIUM))
             .padding([8, 14])
-            .style(theme::secondary_button_style)
+            .style(theme::secondary_button_style(p))
             .on_press(Message::EditorAddCustomSlot),
     ]
     .spacing(10);
 
-    let grid_scroll = view_schedule_grid(editor);
+    let grid_scroll = view_schedule_grid(p, editor);
 
     let mut col = column![
         presets,
         grid_scroll,
-        rule::horizontal(1),
-        text("Custom or sub-hour slot (e.g. `mon-fri 09:30-17:15`):").size(12).color(theme::TEXT_MUTED),
+        rule::horizontal(1).style(theme::rule_style(p)),
+        text("Custom or sub-hour slot (e.g. `mon-fri 09:30-17:15`):").size(12).color(p.text_muted),
         custom_slot_row,
     ]
     .spacing(10);
 
     if let Some(err) = &editor.custom_slot_error {
-        col = col.push(text(err).size(12).color(theme::RED_LOCKED));
+        col = col.push(text(err).size(12).color(p.danger));
     }
 
     if !editor.schedule_grid.extra_slots.is_empty() {
-        let mut extras = column![text("Sub-hour Slots").size(12).color(theme::TEXT_MUTED)].spacing(4);
+        let mut extras = column![text("Sub-hour Slots").size(12).color(p.text_muted)].spacing(4);
         for (idx, slot) in editor.schedule_grid.extra_slots.iter().enumerate() {
             extras = extras.push(
                 row![
-                    text(slot.to_string())
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_PRIMARY)
-                        .width(Length::Fill),
-                    button(text("Remove").size(11))
+                    text(slot.to_string()).size(12).font(theme::FONT_MONO).color(p.text_primary).width(Length::Fill),
+                    button(text("Remove").size(11).font(theme::FONT_MEDIUM))
                         .padding([3, 8])
-                        .style(theme::danger_button_style)
+                        .style(theme::quiet_button_style(p))
                         .on_press(Message::EditorRemoveExtraSlot(idx)),
                 ]
                 .align_y(Alignment::Center),
@@ -333,24 +341,24 @@ fn view_weekly_schedule(editor: &EditorState) -> Element<'_, Message> {
     col = col.push(
         container(
             column![
-                text("Schedule Preview").size(12).color(theme::TEXT_MUTED),
-                text(preview_display).size(12).font(Font::MONOSPACE).color(theme::TEXT_PRIMARY),
+                text("Schedule Preview").size(12).color(p.text_muted),
+                text(preview_display).size(12).font(theme::FONT_MONO).color(p.text_primary),
             ]
             .spacing(4),
         )
         .width(Length::Fill)
         .padding(10)
-        .style(theme::elevated_card_style),
+        .style(theme::elevated_card_style(p)),
     );
 
     col.into()
 }
 
-fn view_schedule_grid(editor: &EditorState) -> Element<'_, Message> {
+fn view_schedule_grid(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let mut hour_header = row![space::horizontal().width(48)].spacing(2);
     for hour in 0..24 {
         hour_header = hour_header.push(
-            container(text(format!("{hour:02}")).size(10).color(theme::TEXT_MUTED))
+            container(text(format!("{hour:02}")).size(10).color(p.text_muted))
                 .width(Length::Fill)
                 .center_x(Length::Fill),
         );
@@ -359,10 +367,10 @@ fn view_schedule_grid(editor: &EditorState) -> Element<'_, Message> {
     let mut grid_rows = column![hour_header].spacing(3);
     for (day_idx, day) in Weekday::ALL.iter().enumerate() {
         let day_full = editor.schedule_grid.is_day_full(day_idx);
-        let day_btn = button(text(day.to_string().to_uppercase()).size(11))
+        let day_btn = button(text(day.to_string().to_uppercase()).size(11).font(theme::FONT_MEDIUM))
             .width(48)
             .padding([4, 6])
-            .style(theme::nav_button_style(day_full))
+            .style(theme::nav_button_style(p, day_full))
             .on_press(Message::EditorToggleScheduleDay(day_idx));
 
         let mut cells = row![day_btn].spacing(2).align_y(Alignment::Center);
@@ -372,7 +380,7 @@ fn view_schedule_grid(editor: &EditorState) -> Element<'_, Message> {
                 button(text(""))
                     .width(Length::Fill)
                     .height(22)
-                    .style(theme::grid_cell_style(active))
+                    .style(theme::grid_cell_style(p, active))
                     .on_press(Message::EditorToggleScheduleCell(day_idx, hour)),
             );
         }
@@ -385,56 +393,62 @@ fn view_schedule_grid(editor: &EditorState) -> Element<'_, Message> {
         .into()
 }
 
-fn preset_button(label: &str, preset: SchedulePreset) -> Element<'_, Message> {
-    button(text(label).size(12))
+fn preset_button(p: Palette, label: &str, preset: SchedulePreset) -> Element<'_, Message> {
+    button(text(label).size(12).font(theme::FONT_MEDIUM))
         .padding([6, 10])
-        .style(theme::secondary_button_style)
+        .style(theme::preset_button_style(p, false))
         .on_press(Message::EditorApplyPreset(preset))
         .into()
 }
 
-fn view_allowance_and_breaks_section(editor: &EditorState) -> Element<'_, Message> {
+fn view_allowance_and_breaks_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let mut allowance_col = column![
-        text("Optional Daily Allowance (minutes, or e.g. 30s)").size(14).color(theme::TEXT_PRIMARY),
+        text("Optional Daily Allowance (minutes, or e.g. 30s)")
+            .size(14)
+            .font(theme::FONT_MEDIUM)
+            .color(p.text_primary),
         text(
             "Permit up to N minutes per day (1..=1440, or s/m/h like 30s) before this block starts enforcing. Leave empty for no allowance.",
         )
         .size(12)
-        .color(theme::TEXT_MUTED),
+        .color(p.text_muted),
         text_input("e.g. 30 (mins, or 30s)", &editor.allowance_mins)
             .on_input(Message::EditorAllowanceMinsChanged)
             .padding(9)
-            .style(theme::input_style)
+            .style(theme::input_style(p))
             .width(240),
     ]
     .spacing(8);
 
     if editor.mode == Mode::Allowlist && !editor.allowance_mins.trim().is_empty() {
-        allowance_col = allowance_col
-            .push(text("Daily allowance is only valid in Blocklist mode.").size(12).color(theme::AMBER_SCHEDULED));
+        allowance_col =
+            allowance_col.push(text("Daily allowance is only valid in Blocklist mode.").size(12).color(p.warn));
     }
 
     let breaks_col = column![
-        text("Optional Pomodoro Break Cycle (minutes, or s/m/h)").size(14).color(theme::TEXT_PRIMARY),
+        text("Optional Pomodoro Break Cycle (minutes, or s/m/h)")
+            .size(14)
+            .font(theme::FONT_MEDIUM)
+            .color(p.text_primary),
         text("Alternate between enforcement (work) and brief rest windows (break). Leave both empty to disable.")
             .size(12)
-            .color(theme::TEXT_MUTED),
+            .color(p.text_muted),
         row![
             column![
-                text("Work").size(12).color(theme::TEXT_MUTED),
+                text("Work").size(12).color(p.text_muted),
                 text_input("e.g. 25 (mins, or 90s)", &editor.break_work_mins)
                     .on_input(Message::EditorBreakWorkMinsChanged)
                     .padding(9)
-                    .style(theme::input_style),
+                    .style(theme::input_style(p)),
             ]
             .spacing(4)
             .width(180),
             column![
-                text("Break").size(12).color(theme::TEXT_MUTED),
+                text("Break").size(12).color(p.text_muted),
                 text_input("e.g. 5 (mins, or 30s)", &editor.break_break_mins)
                     .on_input(Message::EditorBreakBreakMinsChanged)
                     .padding(9)
-                    .style(theme::input_style),
+                    .style(theme::input_style(p)),
             ]
             .spacing(4)
             .width(180),
@@ -447,20 +461,20 @@ fn view_allowance_and_breaks_section(editor: &EditorState) -> Element<'_, Messag
 
     container(
         column![
-            text("Allowances & Pomodoro Breaks").size(16).color(theme::TEXT_PRIMARY),
+            text("ALLOWANCES & POMODORO BREAKS").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
             allowance_col,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::rule_style(p)),
             breaks_col,
         ]
         .spacing(12),
     )
     .width(Length::Fill)
     .padding(18)
-    .style(theme::card_style)
+    .style(theme::card_style(p))
     .into()
 }
 
-fn view_action_bar(editor: &EditorState) -> Element<'_, Message> {
+fn view_action_bar(p: Palette, editor: &EditorState) -> Element<'_, Message> {
     let save_label = if editor.saving {
         "Saving..."
     } else if editor.editing_id.is_some() {
@@ -471,13 +485,13 @@ fn view_action_bar(editor: &EditorState) -> Element<'_, Message> {
 
     row![
         space::horizontal(),
-        button(text("Cancel").size(14))
-            .padding([10, 18])
-            .style(theme::secondary_button_style)
+        button(text("Cancel").size(13).font(theme::FONT_MEDIUM))
+            .padding([9, 16])
+            .style(theme::secondary_button_style(p))
             .on_press_maybe((!editor.saving).then_some(Message::EditorCancelPressed)),
-        button(text(save_label).size(14))
-            .padding([10, 20])
-            .style(theme::primary_button_style)
+        button(text(save_label).size(13).font(theme::FONT_SEMIBOLD))
+            .padding([9, 20])
+            .style(theme::primary_button_style(p))
             .on_press_maybe((!editor.saving).then_some(Message::EditorSavePressed)),
     ]
     .spacing(12)

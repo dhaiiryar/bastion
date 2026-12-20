@@ -13,12 +13,13 @@ use bastion_core::{
 };
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
 use bastion_platform::{ActiveWindow, ActiveWindowTracker};
-use iced::{Size, Subscription, Task, Theme, window};
+use iced::{Color, Size, Subscription, Task, Theme, window};
 use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
 
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
+use crate::settings::{self, GuiSettings, ThemePreset};
 use crate::single_instance::{self, ActivationEvent, ActivationListener};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
@@ -44,6 +45,7 @@ pub enum Page {
     Stats,
     RuleTester,
     Frozen,
+    Settings,
 }
 
 /// Severity of the transient top status banner.
@@ -837,6 +839,10 @@ pub enum Message {
     FrozenStartConfirmed,
     FrozenCancelSessionPressed,
     FrozenCompleted(Result<FrozenStatus, String>),
+
+    SelectTheme(ThemePreset),
+    ToggleMatchSidebarMark(bool),
+    ToggleLiveTrayEyeStatus(bool),
 }
 
 /// Root `iced::daemon` application state for `bastion-gui`.
@@ -873,6 +879,7 @@ pub struct BastionApp {
     pub polling_window: bool,
     pub banner: Option<Banner>,
     banner_seq: u64,
+    pub settings: GuiSettings,
 }
 
 fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
@@ -939,6 +946,7 @@ impl BastionApp {
             polling_window: false,
             banner: None,
             banner_seq: 0,
+            settings: settings::load_settings(),
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
@@ -978,6 +986,16 @@ impl BastionApp {
         }
     }
 
+    /// Active color palette derived from the selected [`ThemePreset`].
+    pub fn palette(&self) -> theme::Palette {
+        theme::palette(self.settings.theme)
+    }
+
+    /// Eye accent color for the sidebar fortress-badger emblem.
+    pub fn sidebar_eye_color(&self) -> Color {
+        if self.settings.match_sidebar_mark { self.palette().accent } else { Color::from_rgb8(0xE8, 0x50, 0x3A) }
+    }
+
     /// Dark theme used for all windows.
     pub fn theme(&self, _window: window::Id) -> Theme {
         Theme::Dark
@@ -985,7 +1003,8 @@ impl BastionApp {
 
     /// Root window background and text style.
     pub fn style(&self, _theme: &Theme) -> iced::theme::Style {
-        iced::theme::Style { background_color: theme::BG_BASE, text_color: theme::TEXT_PRIMARY }
+        let p = self.palette();
+        iced::theme::Style { background_color: p.bg_base, text_color: p.text_primary }
     }
 
     /// Background polling, system tray events, and window lifecycle subscriptions.
@@ -1086,6 +1105,13 @@ impl BastionApp {
             }
             Message::OpenUnlockDialog(id) => self.open_proof_dialog(id, ProofAction::Unlock),
             Message::OpenDeleteDialog(id) => self.open_proof_dialog(id, ProofAction::Delete),
+            Message::SelectTheme(preset) => self.apply_settings_change(&Message::SelectTheme(preset)),
+            Message::ToggleMatchSidebarMark(enabled) => {
+                self.apply_settings_change(&Message::ToggleMatchSidebarMark(enabled))
+            }
+            Message::ToggleLiveTrayEyeStatus(enabled) => {
+                self.apply_settings_change(&Message::ToggleLiveTrayEyeStatus(enabled))
+            }
             other => self.update_subsystems(other),
         }
     }
@@ -1324,6 +1350,47 @@ impl BastionApp {
         Task::batch(tasks)
     }
 
+    fn apply_settings_state(&mut self, message: &Message) -> Option<bool> {
+        match message {
+            Message::SelectTheme(preset) => {
+                self.settings.theme = *preset;
+                None
+            }
+            Message::ToggleMatchSidebarMark(enabled) => {
+                self.settings.match_sidebar_mark = *enabled;
+                None
+            }
+            Message::ToggleLiveTrayEyeStatus(enabled) => {
+                self.settings.live_tray_eye_status = *enabled;
+                Some(*enabled)
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_settings_change(&mut self, message: &Message) -> Task<Message> {
+        let tray_eye_update = self.apply_settings_state(message);
+        let mut tasks = vec![self.persist_settings()];
+        if let Some(enabled) = tray_eye_update
+            && let Some(handle) = self.tray_handle.clone()
+        {
+            tasks.push(
+                Task::future(async move {
+                    handle.set_live_eye_status(enabled).await;
+                })
+                .discard(),
+            );
+        }
+        Task::batch(tasks)
+    }
+
+    fn persist_settings(&mut self) -> Task<Message> {
+        if let Err(err) = settings::save_settings(&self.settings) {
+            return self.set_banner(BannerKind::Error, format!("Failed to save settings: {err}"));
+        }
+        Task::none()
+    }
+
     fn sync_tray_task(&mut self) -> Task<Message> {
         let Some(handle) = self.tray_handle.clone() else {
             return Task::none();
@@ -1368,9 +1435,14 @@ impl BastionApp {
         match event {
             TrayEvent::Ready(handle) => {
                 self.tray_available = true;
-                self.tray_handle = Some(handle);
+                self.tray_handle = Some(handle.clone());
                 self.last_tray_summary = None;
-                self.sync_tray_task()
+                let live_eyes = self.settings.live_tray_eye_status;
+                let eye_task = Task::future(async move {
+                    handle.set_live_eye_status(live_eyes).await;
+                })
+                .discard();
+                Task::batch([eye_task, self.sync_tray_task()])
             }
             TrayEvent::ToggleWindow => {
                 if let Some(id) = self.main_window {
@@ -2292,6 +2364,7 @@ fn main_window_settings() -> window::Settings {
     window::Settings {
         size: MAIN_WINDOW_SIZE,
         min_size: Some(MAIN_WINDOW_MIN_SIZE),
+        icon: crate::icon::window_icon(),
         exit_on_close_request: false,
         ..window::Settings::default()
     }
@@ -2353,6 +2426,7 @@ mod tests {
             polling_window: false,
             banner: None,
             banner_seq: 0,
+            settings: GuiSettings::default(),
         }
     }
 
@@ -3395,5 +3469,27 @@ mod tests {
         // When already open, ActivationEvent::Show keeps the existing window id and focuses it.
         let _ = app.update(Message::Activation(ActivationEvent::Show));
         assert_eq!(app.main_window, Some(opened_id));
+    }
+
+    #[test]
+    fn settings_navigation_and_theme_toggles_update_state() {
+        let mut app = test_app();
+        assert_eq!(app.settings.theme, ThemePreset::ObsidianEmber);
+        assert!(app.settings.match_sidebar_mark);
+        assert!(app.settings.live_tray_eye_status);
+
+        let _ = app.update(Message::Navigate(Page::Settings));
+        assert_eq!(app.page, Page::Settings);
+
+        let ember_eye = app.sidebar_eye_color();
+        assert_eq!(app.apply_settings_state(&Message::SelectTheme(ThemePreset::ColdSteel)), None);
+        assert_eq!(app.palette(), theme::palette(ThemePreset::ColdSteel));
+        assert_ne!(app.sidebar_eye_color(), ember_eye);
+
+        assert_eq!(app.apply_settings_state(&Message::ToggleMatchSidebarMark(false)), None);
+        assert_eq!(app.sidebar_eye_color(), ember_eye);
+
+        assert_eq!(app.apply_settings_state(&Message::ToggleLiveTrayEyeStatus(false)), Some(false));
+        assert!(!app.settings.live_tray_eye_status);
     }
 }
