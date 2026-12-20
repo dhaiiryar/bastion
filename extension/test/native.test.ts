@@ -5,7 +5,7 @@ class MockPort implements NativePort {
   readonly posted: unknown[] = [];
   disconnected = false;
   private messageListeners: Array<(msg: unknown) => void> = [];
-  private disconnectListeners: Array<() => void> = [];
+  private disconnectListeners: Array<(port?: { error?: { message?: string } }) => void> = [];
 
   readonly onMessage = {
     addListener: (callback: (message: unknown) => void) => {
@@ -14,7 +14,7 @@ class MockPort implements NativePort {
   };
 
   readonly onDisconnect = {
-    addListener: (callback: () => void) => {
+    addListener: (callback: (port?: { error?: { message?: string } }) => void) => {
       this.disconnectListeners.push(callback);
     },
   };
@@ -33,10 +33,10 @@ class MockPort implements NativePort {
     }
   }
 
-  emitDisconnect(): void {
+  emitDisconnect(disconnectedPort?: { error?: { message?: string } }): void {
     this.disconnected = true;
     for (const listener of this.disconnectListeners) {
-      listener();
+      listener(disconnectedPort);
     }
   }
 }
@@ -44,6 +44,7 @@ class MockPort implements NativePort {
 describe("NativeHostClient", () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it("correlates request and response IDs even when responses arrive out of order", async () => {
@@ -133,6 +134,27 @@ describe("NativeHostClient", () => {
     expect(status.daemon_version).toBe("0.1.0");
     expect(status.active_block_count).toBe(2);
     expect(status.locked_block_count).toBe(1);
+  });
+
+  it("includes disconnect error details from Firefox port.error and Chrome runtime.lastError", async () => {
+    const ffPort = new MockPort();
+    const ffClient = new NativeHostClient({ connectFn: () => ffPort, timeoutMs: 1000 });
+    const ffPending = ffClient.getStatus();
+    ffPort.emitDisconnect({ error: { message: "No such native application com.bastion.nmh" } });
+    await expect(ffPending).rejects.toThrow(
+      "Native host disconnected: No such native application com.bastion.nmh",
+    );
+
+    vi.stubGlobal("chrome", {
+      runtime: { lastError: { message: "Specified native messaging host not found." } },
+    });
+    const chromePort = new MockPort();
+    const chromeClient = new NativeHostClient({ connectFn: () => chromePort, timeoutMs: 1000 });
+    const chromePending = chromeClient.getStatus();
+    chromePort.emitDisconnect();
+    await expect(chromePending).rejects.toThrow(
+      "Native host disconnected: Specified native messaging host not found.",
+    );
   });
 
   it("rejects with NativeHostError when the host responds with an error payload", async () => {

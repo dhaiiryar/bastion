@@ -688,10 +688,15 @@ async fn browser_enforcer_installs_nmh_manifests_without_managed_policies() {
     let firefox_nmh = policy_root.join("usr/lib/mozilla/native-messaging-hosts/com.bastion.nmh.json");
     let chrome_policy = policy_root.join("etc/opt/chrome/policies/managed/bastion.json");
     let firefox_policy = policy_root.join("etc/firefox/policies/policies.json");
-    assert!(!chrome_nmh.exists());
-    assert!(!firefox_nmh.exists());
+    assert!(chrome_nmh.exists());
+    assert!(firefox_nmh.exists());
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
+
+    let Response::Status(status) = client.call(&Request::Status).await.unwrap() else {
+        panic!("expected daemon status");
+    };
+    assert!(!status.browser_enforcer.policy_active);
 
     // Creating an active web block installs NMH manifests without writing managed policy files.
     let mut settings = BlockSettings::new("web-block");

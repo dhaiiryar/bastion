@@ -23,7 +23,9 @@ pub fn classify_browser_name(name: &str) -> Option<BrowserKind> {
         "brave" | "brave-browser" | "brave-browser-stable" => Some(BrowserKind::Brave),
         "msedge" | "microsoft-edge" | "microsoft-edge-stable" => Some(BrowserKind::Edge),
         "vivaldi-bin" | "vivaldi" | "vivaldi-stable" => Some(BrowserKind::Vivaldi),
-        "firefox" | "firefox-bin" | "firefox-esr" => Some(BrowserKind::Firefox),
+        "firefox" | "firefox-bin" | "firefox-esr" | "firefox-developer-edition" | "firefox-nightly" => {
+            Some(BrowserKind::Firefox)
+        }
         _ => None,
     }
 }
@@ -236,6 +238,8 @@ mod tests {
             ("firefox", Some(BrowserKind::Firefox)),
             ("firefox-bin", Some(BrowserKind::Firefox)),
             ("/usr/lib/firefox-esr/firefox-esr", Some(BrowserKind::Firefox)),
+            ("firefox-developer-edition", Some(BrowserKind::Firefox)),
+            ("/opt/firefox/firefox-nightly", Some(BrowserKind::Firefox)),
             ("bash", None),
             ("", None),
         ];
