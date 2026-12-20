@@ -208,10 +208,29 @@ impl DnsForwarder {
 }
 
 async fn bind_pair(addr: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener, SocketAddr)> {
-    let udp = UdpSocket::bind(addr).await?;
-    let actual_addr = udp.local_addr()?;
-    let tcp = TcpListener::bind(actual_addr).await?;
-    Ok((udp, tcp, actual_addr))
+    const MAX_EPHEMERAL_ATTEMPTS: u8 = 16;
+
+    if addr.port() != 0 {
+        let udp = UdpSocket::bind(addr).await?;
+        let actual_addr = udp.local_addr()?;
+        let tcp = TcpListener::bind(actual_addr).await?;
+        return Ok((udp, tcp, actual_addr));
+    }
+
+    // UDP and TCP ephemeral port spaces are independent, so port 0 can yield a UDP port
+    // that is already bound on TCP.
+    let mut attempt = 1;
+    loop {
+        let udp = UdpSocket::bind(addr).await?;
+        let actual_addr = udp.local_addr()?;
+        match TcpListener::bind(actual_addr).await {
+            Ok(tcp) => return Ok((udp, tcp, actual_addr)),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && attempt < MAX_EPHEMERAL_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn run_udp_loop(socket: Arc<UdpSocket>, state: Arc<ForwarderState>, mut shutdown_rx: watch::Receiver<bool>) {
@@ -766,6 +785,25 @@ mod tests {
     #[test]
     fn discover_upstreams_always_returns_at_least_one() {
         assert_ne!(discover_upstreams(), [] as [SocketAddr; 0]);
+    }
+
+    #[tokio::test]
+    async fn bind_pair_ephemeral_returns_matching_addresses() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let (udp, tcp, actual) = bind_pair(addr).await.expect("bind ephemeral pair");
+        assert_ne!(actual.port(), 0);
+        assert_eq!(udp.local_addr().expect("udp local addr"), actual);
+        assert_eq!(tcp.local_addr().expect("tcp local addr"), actual);
+    }
+
+    #[tokio::test]
+    async fn bind_pair_explicit_port_returns_addr_in_use() {
+        let occupied = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind occupying tcp listener");
+        let addr = occupied.local_addr().expect("occupied local addr");
+        let err = bind_pair(addr).await.expect_err("explicit occupied port must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 
     #[tokio::test]

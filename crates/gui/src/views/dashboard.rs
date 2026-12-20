@@ -1,6 +1,6 @@
 //! Overview dashboard view with hero enforcement banner, hairline KPI strip, and subsystem matrix.
 
-use bastion_ipc::{AppEnforcerKind, DaemonStatus, WebEnforcerKind, WindowTrackerStatus};
+use bastion_ipc::{AppAllowanceTrackingMode, AppEnforcerKind, DaemonStatus, WebEnforcerKind, WindowTrackerStatus};
 use iced::widget::{button, column, container, row, rule, space, text};
 use iced::{Alignment, Color, Element, Length};
 
@@ -191,14 +191,16 @@ fn view_subsystem_matrix(
     };
     let (browser_detail, browser_active) = browser_summary(status);
     let app_detail = app_enforcer_detail(status);
-    let tracker_active = status.window_tracker.active || session_tracker.active;
-    let tracker_detail = if status.window_tracker.active {
-        format!("Daemon: {}", status.window_tracker.kind)
-    } else if session_tracker.active {
-        format!("GUI session: {}", session_tracker.kind)
-    } else {
-        "No active window tracker".to_owned()
-    };
+    let (tracker_detail, tracker_state) =
+        if status.app_allowance_tracking_mode == AppAllowanceTrackingMode::ProcFallback {
+            ("Using /proc fallback (counts running apps)".to_owned(), ("Fallback", p.warn))
+        } else if status.window_tracker.active {
+            (format!("Daemon: {}", status.window_tracker.kind), ("Tracking", p.ok))
+        } else if session_tracker.active {
+            (format!("GUI session: {}", session_tracker.kind), ("Tracking", p.ok))
+        } else {
+            ("No active window tracker".to_owned(), ("Standby", p.idle))
+        };
     let tamper_detail = format!(
         "{} watched · {} immutable · {} repairs",
         status.tamper_guard.watched_paths, status.tamper_guard.immutable_paths, status.tamper_guard.repair_count
@@ -241,12 +243,7 @@ fn view_subsystem_matrix(
         rule::horizontal(1).style(theme::rule_style(p)),
         row![
             subsystem_cell(p, "App Enforcer", app_detail, active_state(p, status.app_enforcer.active)),
-            subsystem_cell(
-                p,
-                "Window Tracker",
-                tracker_detail,
-                if tracker_active { ("Tracking", p.ok) } else { ("Standby", p.idle) },
-            ),
+            subsystem_cell(p, "Window Tracker", tracker_detail, tracker_state),
         ]
         .spacing(1),
         rule::horizontal(1).style(theme::rule_style(p)),

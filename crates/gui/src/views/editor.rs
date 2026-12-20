@@ -402,6 +402,7 @@ fn preset_button(p: Palette, label: &str, preset: SchedulePreset) -> Element<'_,
 }
 
 fn view_allowance_and_breaks_section(p: Palette, editor: &EditorState) -> Element<'_, Message> {
+    let has_allowance = !editor.allowance_mins.trim().is_empty();
     let mut allowance_col = column![
         text("Optional Daily Allowance (minutes, or e.g. 30s)")
             .size(14)
@@ -417,10 +418,17 @@ fn view_allowance_and_breaks_section(p: Palette, editor: &EditorState) -> Elemen
             .padding(9)
             .style(theme::input_style(p))
             .width(240),
+        checkbox(editor.allowance_count_background && has_allowance)
+            .label("Count background tabs and apps (stricter)")
+            .on_toggle_maybe(has_allowance.then_some(Message::EditorAllowanceCountBackgroundToggled))
+            .style(theme::checkbox_style(p)),
+        text("Applies once a daily allowance is set. Counts unfocused/background tabs and apps toward this allowance. Cannot be disabled while the block is locked.")
+            .size(12)
+            .color(p.text_muted),
     ]
     .spacing(8);
 
-    if editor.mode == Mode::Allowlist && !editor.allowance_mins.trim().is_empty() {
+    if editor.mode == Mode::Allowlist && has_allowance {
         allowance_col =
             allowance_col.push(text("Daily allowance is only valid in Blocklist mode.").size(12).color(p.warn));
     }

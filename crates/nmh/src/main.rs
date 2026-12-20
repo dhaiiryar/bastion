@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use bastion_core::UsageKind;
-use bastion_ipc::{ApiError, Client, IpcError, Request, Response};
+use bastion_ipc::{ApiError, Client, IpcError, Request, Response, WebUsageTarget};
 use bastion_platform::BrowserKind;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,16 @@ enum NmhRequest {
         #[serde(default)]
         url: Option<String>,
         duration_secs: u32,
+        #[serde(default)]
+        background: bool,
+    },
+    ReportBackgroundUsage {
+        #[serde(default)]
+        id: Option<u64>,
+        targets: Vec<WebUsageTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground_target: Option<WebUsageTarget>,
+        duration_secs: u32,
     },
 }
 
@@ -71,7 +81,7 @@ impl NmhRequest {
     const fn id(&self) -> Option<u64> {
         match self {
             Self::Heartbeat { id, .. } | Self::CheckUrl { id, .. } | Self::Status { id } => Some(*id),
-            Self::ReportUsage { id, .. } => *id,
+            Self::ReportUsage { id, .. } | Self::ReportBackgroundUsage { id, .. } => *id,
         }
     }
 }
@@ -84,6 +94,8 @@ enum NmhResponse {
         server_time: String,
         active_web_blocks: bool,
         next_heartbeat_secs: u64,
+        #[serde(default)]
+        background_allowance_tracking: bool,
     },
     UrlCheck {
         id: u64,
@@ -160,20 +172,27 @@ impl DaemonBridge {
             }
             NmhRequest::CheckUrl { url, .. } => Request::CheckUrl { url },
             NmhRequest::Status { .. } => Request::Status,
-            NmhRequest::ReportUsage { domain, url, duration_secs, .. } => {
-                Request::ReportUsage { kind: UsageKind::Site, target: domain, url, duration_secs }
+            NmhRequest::ReportUsage { domain, url, duration_secs, background, .. } => {
+                Request::ReportUsage { kind: UsageKind::Site, target: domain, url, duration_secs, background }
+            }
+            NmhRequest::ReportBackgroundUsage { targets, foreground_target, duration_secs, .. } => {
+                Request::ReportBackgroundWebUsage { targets, foreground_target, duration_secs }
             }
         };
 
         match self.call_daemon(&ipc_req).await {
-            Ok(Response::HeartbeatAck { server_time, active_web_blocks, next_heartbeat_secs }) => {
-                NmhResponse::HeartbeatAck {
-                    id: req_id.unwrap_or(0),
-                    server_time: server_time.to_string(),
-                    active_web_blocks,
-                    next_heartbeat_secs,
-                }
-            }
+            Ok(Response::HeartbeatAck {
+                server_time,
+                active_web_blocks,
+                next_heartbeat_secs,
+                background_allowance_tracking,
+            }) => NmhResponse::HeartbeatAck {
+                id: req_id.unwrap_or(0),
+                server_time: server_time.to_string(),
+                active_web_blocks,
+                next_heartbeat_secs,
+                background_allowance_tracking,
+            },
             Ok(Response::UrlCheck { url, blocked, matched_blocks, matched_block_names }) => {
                 NmhResponse::UrlCheck { id: req_id.unwrap_or(0), url, blocked, matched_blocks, matched_block_names }
             }
@@ -346,7 +365,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nmh_request_and_response_serde_round_trip() {
+    fn nmh_request_serde_round_trip() {
         let hb_json = serde_json::json!({
             "id": 1,
             "type": "heartbeat",
@@ -400,7 +419,13 @@ mod tests {
         .expect("parse report_usage");
         assert_eq!(
             report_usage,
-            NmhRequest::ReportUsage { id: Some(5), domain: "youtube.com".to_owned(), url: None, duration_secs: 30 }
+            NmhRequest::ReportUsage {
+                id: Some(5),
+                domain: "youtube.com".to_owned(),
+                url: None,
+                duration_secs: 30,
+                background: false,
+            }
         );
 
         let report_usage_no_id: NmhRequest = serde_json::from_value(serde_json::json!({
@@ -411,18 +436,48 @@ mod tests {
         .expect("parse report_usage without id");
         assert_eq!(
             report_usage_no_id,
-            NmhRequest::ReportUsage { id: None, domain: "reddit.com".to_owned(), url: None, duration_secs: 15 }
+            NmhRequest::ReportUsage {
+                id: None,
+                domain: "reddit.com".to_owned(),
+                url: None,
+                duration_secs: 15,
+                background: false,
+            }
         );
+    }
 
+    #[test]
+    fn nmh_response_serde_round_trip() {
         let ack = NmhResponse::HeartbeatAck {
             id: 1,
             server_time: "2026-12-18T00:00:00Z".to_owned(),
             active_web_blocks: true,
             next_heartbeat_secs: 5,
+            background_allowance_tracking: true,
         };
         let ack_val = serde_json::to_value(&ack).expect("serialize ack");
         assert_eq!(ack_val["type"], "heartbeat_ack");
+        assert_eq!(ack_val["background_allowance_tracking"], true);
         assert_eq!(serde_json::from_value::<NmhResponse>(ack_val).expect("round-trip ack"), ack);
+
+        let legacy_ack: NmhResponse = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "type": "heartbeat_ack",
+            "server_time": "2026-12-18T00:00:00Z",
+            "active_web_blocks": false,
+            "next_heartbeat_secs": 5
+        }))
+        .expect("parse legacy heartbeat_ack");
+        assert_eq!(
+            legacy_ack,
+            NmhResponse::HeartbeatAck {
+                id: 1,
+                server_time: "2026-12-18T00:00:00Z".to_owned(),
+                active_web_blocks: false,
+                next_heartbeat_secs: 5,
+                background_allowance_tracking: false,
+            }
+        );
 
         let usage_ack = NmhResponse::UsageAck {
             id: Some(5),
@@ -458,7 +513,8 @@ mod tests {
             "type": "report_usage",
             "domain": "youtube.com",
             "url": "https://youtube.com/shorts/abc",
-            "duration_secs": 20
+            "duration_secs": 20,
+            "background": true
         }))
         .expect("parse report_usage with url");
         assert_eq!(
@@ -468,6 +524,58 @@ mod tests {
                 domain: "youtube.com".to_owned(),
                 url: Some("https://youtube.com/shorts/abc".to_owned()),
                 duration_secs: 20,
+                background: true,
+            }
+        );
+    }
+
+    #[test]
+    fn report_background_usage_serde_round_trip() {
+        let req: NmhRequest = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "type": "report_background_usage",
+            "targets": [
+                { "domain": "youtube.com", "url": "https://youtube.com/watch?v=1" },
+                { "domain": "reddit.com" }
+            ],
+            "foreground_target": { "domain": "youtube.com", "url": "https://youtube.com/shorts/abc" },
+            "duration_secs": 15
+        }))
+        .expect("parse report_background_usage");
+        assert_eq!(req.id(), Some(7));
+        assert_eq!(
+            req,
+            NmhRequest::ReportBackgroundUsage {
+                id: Some(7),
+                targets: vec![
+                    WebUsageTarget {
+                        domain: "youtube.com".to_owned(),
+                        url: Some("https://youtube.com/watch?v=1".to_owned()),
+                    },
+                    WebUsageTarget { domain: "reddit.com".to_owned(), url: None },
+                ],
+                foreground_target: Some(WebUsageTarget {
+                    domain: "youtube.com".to_owned(),
+                    url: Some("https://youtube.com/shorts/abc".to_owned()),
+                }),
+                duration_secs: 15,
+            }
+        );
+
+        let minimal: NmhRequest = serde_json::from_value(serde_json::json!({
+            "type": "report_background_usage",
+            "targets": [{ "domain": "reddit.com" }],
+            "duration_secs": 10
+        }))
+        .expect("parse minimal report_background_usage");
+        assert_eq!(minimal.id(), None);
+        assert_eq!(
+            minimal,
+            NmhRequest::ReportBackgroundUsage {
+                id: None,
+                targets: vec![WebUsageTarget { domain: "reddit.com".to_owned(), url: None }],
+                foreground_target: None,
+                duration_secs: 10,
             }
         );
     }
@@ -480,9 +588,9 @@ mod unix_tests {
 
     use bastion_core::StatsError;
     use bastion_ipc::{
-        AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, FrozenStatus, PROTOCOL_VERSION,
-        SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus, read_frame, server_handshake,
-        write_frame,
+        AppAllowanceTrackingMode, AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus,
+        FrozenStatus, PROTOCOL_VERSION, SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
+        read_frame, server_handshake, write_frame,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -518,6 +626,7 @@ mod unix_tests {
                                 server_time: Timestamp::UNIX_EPOCH,
                                 active_web_blocks: true,
                                 next_heartbeat_secs: 5,
+                                background_allowance_tracking: true,
                             }
                         }
                         Request::CheckUrl { url } => Response::UrlCheck {
@@ -544,12 +653,18 @@ mod unix_tests {
                             window_tracker: WindowTrackerStatus::default(),
                             active_allowance_count: 0,
                             active_break_count: 0,
+                            app_allowance_tracking_mode: AppAllowanceTrackingMode::ForegroundOnly,
                         }),
-                        Request::ReportUsage { kind, target, url, duration_secs } => {
+                        Request::ReportUsage { kind, target, url, duration_secs, background } => {
                             assert_eq!(kind, UsageKind::Site);
                             if duration_secs == 0 {
                                 Response::Error {
                                     error: ApiError::Stats { source: StatsError::InvalidDuration(duration_secs) },
+                                }
+                            } else if background && target == "music.example" {
+                                Response::UsageRecorded {
+                                    recorded_secs: duration_secs,
+                                    triggered_blocks: vec![Uuid::from_u128(99)],
                                 }
                             } else if target == "youtube.com"
                                 || url.as_deref() == Some("https://youtube.com/shorts/abc")
@@ -557,6 +672,20 @@ mod unix_tests {
                                 Response::UsageRecorded {
                                     recorded_secs: duration_secs,
                                     triggered_blocks: vec![Uuid::from_u128(42)],
+                                }
+                            } else {
+                                Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: Vec::new() }
+                            }
+                        }
+                        Request::ReportBackgroundWebUsage { targets, foreground_target, duration_secs } => {
+                            if duration_secs == 0 {
+                                Response::Error {
+                                    error: ApiError::Stats { source: StatsError::InvalidDuration(duration_secs) },
+                                }
+                            } else if !targets.is_empty() && foreground_target.is_none() {
+                                Response::UsageRecorded {
+                                    recorded_secs: duration_secs,
+                                    triggered_blocks: vec![Uuid::from_u128(77)],
                                 }
                             } else {
                                 Response::UsageRecorded { recorded_secs: duration_secs, triggered_blocks: Vec::new() }
@@ -604,6 +733,7 @@ mod unix_tests {
                 server_time: "1970-01-01T00:00:00Z".to_owned(),
                 active_web_blocks: true,
                 next_heartbeat_secs: 5,
+                background_allowance_tracking: true,
             }
         );
 
@@ -663,6 +793,20 @@ mod unix_tests {
             }
         );
 
+        let resp = firefox_bridge
+            .handle_raw(
+                br#"{"id":18,"type":"report_usage","domain":"music.example","duration_secs":10,"background":true}"#,
+            )
+            .await;
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: Some(18),
+                recorded_secs: 10,
+                triggered_blocks: vec![Uuid::from_u128(99).to_string()],
+            }
+        );
+
         let resp =
             firefox_bridge.handle_raw(br#"{"type":"report_usage","domain":"example.com","duration_secs":10}"#).await;
         assert_eq!(resp, NmhResponse::UsageAck { id: None, recorded_secs: 10, triggered_blocks: Vec::new() });
@@ -676,6 +820,44 @@ mod unix_tests {
         let mut dead_bridge = DaemonBridge::new(dir.path().join("missing.sock"), Some(BrowserKind::Chrome));
         let resp = dead_bridge.handle_raw(br#"{"id":14,"type":"status"}"#).await;
         assert!(matches!(resp, NmhResponse::Error { id: Some(14), ref code, .. } if code == "daemon_unavailable"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_forwards_report_background_usage() {
+        let dir = TempDir::new().expect("create temp dir");
+        let socket_path = dir.path().join("bastiond.sock");
+        let (_connections, server_task) = spawn_mock_daemon(&socket_path);
+        let mut bridge = DaemonBridge::new(socket_path, Some(BrowserKind::Chrome));
+
+        let resp = bridge
+            .handle_raw(
+                br#"{"id":20,"type":"report_background_usage","targets":[{"domain":"youtube.com"},{"domain":"reddit.com"}],"duration_secs":15}"#,
+            )
+            .await;
+        assert_eq!(
+            resp,
+            NmhResponse::UsageAck {
+                id: Some(20),
+                recorded_secs: 15,
+                triggered_blocks: vec![Uuid::from_u128(77).to_string()],
+            }
+        );
+
+        let resp = bridge
+            .handle_raw(
+                br#"{"type":"report_background_usage","targets":[{"domain":"reddit.com"}],"foreground_target":{"domain":"youtube.com"},"duration_secs":10}"#,
+            )
+            .await;
+        assert_eq!(resp, NmhResponse::UsageAck { id: None, recorded_secs: 10, triggered_blocks: Vec::new() });
+
+        let resp = bridge
+            .handle_raw(
+                br#"{"id":21,"type":"report_background_usage","targets":[{"domain":"reddit.com"}],"duration_secs":0}"#,
+            )
+            .await;
+        assert!(matches!(resp, NmhResponse::Error { id: Some(21), ref code, .. } if code == "stats_error"));
 
         server_task.abort();
     }

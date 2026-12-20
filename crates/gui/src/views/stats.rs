@@ -1,6 +1,7 @@
 //! Daily usage stats, allowance progress, and Pomodoro break management view.
 
 use bastion_core::{AllowanceStatus, BreakPhase, BreakStatus, DailyReport, UsageEntry};
+use bastion_ipc::AppAllowanceTrackingMode;
 use iced::widget::{button, column, container, progress_bar, row, rule, space, text};
 use iced::{Alignment, Color, Element, Length};
 
@@ -67,9 +68,10 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         );
     }
 
+    let tracking_mode = app.snapshot.as_ref().map(|s| s.status.app_allowance_tracking_mode);
     content = content
         .push(view_summary_totals(p, app.daily_report.as_ref(), app.stats_loading))
-        .push(view_allowances_section(p, &app.allowances))
+        .push(view_allowances_section(p, &app.allowances, tracking_mode))
         .push(view_breaks_section(p, &app.breaks, app.skipping_break));
 
     if let Some(report) = &app.daily_report {
@@ -136,7 +138,11 @@ fn total_metric_cell(p: Palette, label: &str, value: String, meta: String, dot_c
     .into()
 }
 
-fn view_allowances_section(p: Palette, allowances: &[AllowanceStatus]) -> Element<'_, Message> {
+fn view_allowances_section(
+    p: Palette,
+    allowances: &[AllowanceStatus],
+    tracking_mode: Option<AppAllowanceTrackingMode>,
+) -> Element<'_, Message> {
     let mut body = column![
         row![
             text("DAILY ALLOWANCES").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
@@ -147,6 +153,26 @@ fn view_allowances_section(p: Palette, allowances: &[AllowanceStatus]) -> Elemen
         rule::horizontal(1).style(theme::rule_style(p)),
     ]
     .spacing(12);
+
+    if tracking_mode == Some(AppAllowanceTrackingMode::ProcFallback) {
+        body = body.push(
+            container(
+                row![
+                    pill_badge("Fallback", p.warn),
+                    text(
+                        "Active window tracking is unavailable (e.g. GNOME Wayland). App allowances are using /proc process fallback mode, which counts all running matching apps.",
+                    )
+                    .size(12)
+                    .color(p.text_secondary),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(10)
+            .style(theme::elevated_card_style(p)),
+        );
+    }
 
     if allowances.is_empty() {
         body = body.push(text("No daily allowances configured on any block.").size(13).color(p.text_muted));
@@ -168,17 +194,19 @@ fn view_allowance_row(p: Palette, allowance: &AllowanceStatus) -> Element<'_, Me
 
     let badge = if allowance.exhausted { pill_badge("Exhausted", p.danger) } else { pill_badge("Available", p.ok) };
 
-    let header = row![
+    let mut header = row![
         text(&allowance.block_name).size(14).font(theme::FONT_MEDIUM).color(p.text_primary),
         text(format!("{used} / {limit}")).size(12).font(theme::FONT_MONO).color(p.text_primary),
         text(format!("({remaining} remaining)")).size(12).color(p.text_muted),
         space::horizontal(),
-        badge,
     ]
     .spacing(10)
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(6);
+    .align_y(Alignment::Center);
+
+    if allowance.count_background {
+        header = header.push(pill_badge("Background", p.warn));
+    }
+    let header = header.push(badge).wrap().vertical_spacing(6);
 
     column![header, progress_bar(0.0..=1.0, ratio).girth(7.0).style(theme::progress_bar_style(p, bar_color))]
         .spacing(8)
