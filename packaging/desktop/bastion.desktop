@@ -8,6 +8,6 @@ Exec=/usr/bin/bastion-gui
 Icon=bastion
 Terminal=false
 Categories=Utility;System;
-StartupWMClass=bastion-gui
+StartupWMClass=bastion
 SingleMainWindow=true
 Keywords=blocker;focus;productivity;distraction;

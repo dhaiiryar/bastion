@@ -131,6 +131,7 @@ DESKTOP_FILE="$REPO_ROOT/packaging/desktop/bastion.desktop"
 assert_file_contains "$DESKTOP_FILE" "[Desktop Entry]"
 assert_file_contains "$DESKTOP_FILE" "Exec=/usr/bin/bastion-gui"
 assert_file_contains "$DESKTOP_FILE" "Icon=bastion"
+assert_file_contains "$DESKTOP_FILE" "StartupWMClass=bastion"
 pass "NMH JSON manifests, bastion.desktop, and bastion.svg are valid"
 
 echo "=== 4. install.sh --dry-run OS/arch detection matrix ==="
