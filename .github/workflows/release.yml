@@ -120,7 +120,7 @@ jobs:
           (cd extension/dist/firefox && zip -r -X "${OUT_DIR}/bastion-extension-firefox-v${VER}.xpi" .)
 
       - name: Upload extension-dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: extension-dist
           path: |
@@ -196,7 +196,7 @@ jobs:
             --out-dir release-assets
 
       - name: Upload Linux release packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-${{ matrix.arch }}
           path: |
@@ -205,7 +205,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload compiled Linux binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-binaries-${{ matrix.arch }}
           path: |
@@ -262,7 +262,7 @@ jobs:
             --out-dir release-assets
 
       - name: Upload RPM release package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-rpm-${{ matrix.arch }}
           path: release-assets/*.rpm
