@@ -1,4 +1,4 @@
-//! Linux `systemd-logind` session locker and unlock monitor for Frozen Turkey modes.
+//! Linux `systemd-logind` session locker and unlock monitor for Lockdown modes.
 
 use std::fmt;
 use std::io::{ErrorKind, Read};

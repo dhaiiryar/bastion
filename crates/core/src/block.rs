@@ -16,7 +16,7 @@ pub type BlockId = Uuid;
 pub const MAX_NAME_LEN: usize = 128;
 
 /// How website rules are interpreted.
-/// Application rules are always a blocklist; "only these apps" belongs to Frozen Turkey mode.
+/// Application rules are always a blocklist; "only these apps" belongs to Lockdown mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {

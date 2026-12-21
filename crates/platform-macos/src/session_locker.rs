@@ -1,4 +1,4 @@
-//! macOS session locker (`CGSession`/`pmset`, `ioreg`, `launchctl bootout`) for Frozen Turkey modes.
+//! macOS session locker (`CGSession`/`pmset`, `ioreg`, `launchctl bootout`) for Lockdown modes.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -209,7 +209,7 @@ struct SharedState {
     cvar: Condvar,
 }
 
-/// macOS [`SessionLocker`] enforcing Frozen Turkey `lock`, `logout`, and `allowlist` modes.
+/// macOS [`SessionLocker`] enforcing Lockdown `lock`, `logout`, and `allowlist` modes.
 #[derive(Debug)]
 pub struct MacosSessionLocker<R: MacosSessionRunner = SystemMacosSessionRunner> {
     runner: Arc<R>,

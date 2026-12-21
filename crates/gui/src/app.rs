@@ -839,7 +839,7 @@ fn non_empty(value: &str) -> Option<String> {
     if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
 }
 
-/// Form state for configuring and confirming a Frozen Turkey session.
+/// Form state for configuring and confirming a Lockdown session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrozenFormState {
     pub mode: FrozenMode,
@@ -941,25 +941,28 @@ impl FrozenFormState {
     ) -> Result<(FrozenMode, i64, Vec<AppRule>), String> {
         let secs = parse_duration_secs(&self.duration_input)?;
         if secs <= 0 {
-            return Err("frozen duration must be positive".to_owned());
+            return Err("lockdown duration must be positive".to_owned());
         }
 
         if let Some(active) = active_frozen.filter(|f| f.active) {
             if let Some(active_mode) = active.mode
                 && self.mode != active_mode
             {
-                return Err(format!("cannot change frozen mode from `{active_mode}` to `{}` while active", self.mode));
+                return Err(format!(
+                    "cannot change lockdown mode from `{active_mode}` to `{}` while active",
+                    self.mode
+                ));
             }
             if secs < active.remaining_secs {
                 return Err(format!(
-                    "cannot shorten active frozen session (remaining: {}s, requested: {secs}s)",
+                    "cannot shorten active lockdown session (remaining: {}s, requested: {secs}s)",
                     active.remaining_secs
                 ));
             }
             if self.mode == FrozenMode::Allowlist
                 && self.allow_apps.iter().any(|rule| !active.allowed_apps.contains(rule))
             {
-                return Err("cannot weaken active frozen allowlist by adding allowed apps".to_owned());
+                return Err("cannot weaken active lockdown allowlist by adding allowed apps".to_owned());
             }
         }
 
@@ -1211,7 +1214,7 @@ impl BastionApp {
         match &self.snapshot {
             Some(snap) if snap.status.frozen.active => {
                 let mode = snap.status.frozen.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
-                format!("Bastion (Frozen: {mode})")
+                format!("Bastion (Lockdown: {mode})")
             }
             Some(snap) if snap.status.locked_block_count > 0 => {
                 format!(
@@ -2416,10 +2419,10 @@ impl BastionApp {
                             let mode_str = status.mode.map_or_else(|| "unknown".to_owned(), |m| m.to_string());
                             self.set_banner(
                                 BannerKind::Success,
-                                format!("Frozen Turkey ({mode_str}) active for {}s.", status.remaining_secs),
+                                format!("Lockdown ({mode_str}) active for {}s.", status.remaining_secs),
                             )
                         } else {
-                            self.set_banner(BannerKind::Success, "Cleared Frozen Turkey session.")
+                            self.set_banner(BannerKind::Success, "Cleared Lockdown session.")
                         };
                         if let Some(snap) = &mut self.snapshot {
                             snap.status.frozen = status;
