@@ -107,6 +107,8 @@ sha256sum -c SHA256SUMS --ignore-missing
 
 ### Uninstalling
 
+For built-in lockout protections and manual recovery steps across Linux, macOS, and Windows, see [docs/safety-net-and-recovery.md](docs/safety-net-and-recovery.md).
+
 Package removal hooks (`prerm`, RPM `%preun`, Arch `pre_remove`, and `install.sh --uninstall`) run `bastiond --check-locks` and refuse removal while any Bastion lock is active.
 Once all locks have expired or been unlocked, uninstall using the installer script or your system package manager:
 
