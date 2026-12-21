@@ -159,11 +159,8 @@ mod tests {
     #[test]
     fn window_icon_and_emblem_handles_build() {
         assert!(window_icon().is_some());
-        let _default = emblem_handle(iced::Color::from_rgb8(
-            DEFAULT_EYE_COLOR[0],
-            DEFAULT_EYE_COLOR[1],
-            DEFAULT_EYE_COLOR[2],
-        ));
+        let _default =
+            emblem_handle(iced::Color::from_rgb8(DEFAULT_EYE_COLOR[0], DEFAULT_EYE_COLOR[1], DEFAULT_EYE_COLOR[2]));
         let _custom = emblem_handle(iced::Color::from_rgb8(0x2D, 0xA6, 0x75));
     }
 

@@ -1,4 +1,4 @@
-//! Linux PAM account-management module (`pam_bastion.so`) enforcing Bastion Frozen Turkey login checks.
+//! Linux PAM account-management module (`pam_bastion.so`) enforcing Bastion Lockdown login checks.
 
 pub mod client;
 
@@ -84,8 +84,8 @@ fn format_denial_message(reason: Option<&str>, frozen_until: Option<&str>) -> St
     match (reason.map(str::trim).filter(|s| !s.is_empty()), frozen_until.map(str::trim).filter(|s| !s.is_empty())) {
         (Some(r), Some(until)) if !r.contains(until) => format!("{r} (until {until})"),
         (Some(r), _) => r.to_owned(),
-        (None, Some(until)) => format!("Login denied by Bastion Frozen mode until {until}."),
-        (None, None) => "Login denied by Bastion Frozen mode.".to_owned(),
+        (None, Some(until)) => format!("Login denied by Bastion Lockdown mode until {until}."),
+        (None, None) => "Login denied by Bastion Lockdown mode.".to_owned(),
     }
 }
 
@@ -280,7 +280,7 @@ mod ffi {
         }
     }
 
-    /// PAM account management entry point checking whether login is permitted under Frozen Turkey rules.
+    /// PAM account management entry point checking whether login is permitted under Lockdown rules.
     ///
     /// # Safety
     ///

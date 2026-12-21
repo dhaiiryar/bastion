@@ -45,11 +45,11 @@ fn view_hero_banner<'a>(app: &BastionApp, p: Palette, status: &'a DaemonStatus) 
     let (eyebrow, heading, sub, timer_val, timer_label, dot_color) = if status.frozen.active {
         let mode = status.frozen.mode.map_or_else(|| "Unknown", format_frozen_mode);
         (
-            "Frozen Turkey Active".to_owned(),
+            "Lockdown Active".to_owned(),
             format!("Full session lockdown ({mode})"),
             "Non-cancellable session enforcement is active until the timer expires.".to_owned(),
             format_remaining_secs(status.frozen.remaining_secs),
-            "until freeze expires".to_owned(),
+            "until lockdown expires".to_owned(),
             p.danger,
         )
     } else if status.locked_block_count > 0 {
@@ -74,7 +74,7 @@ fn view_hero_banner<'a>(app: &BastionApp, p: Palette, status: &'a DaemonStatus) 
         (
             "Standby".to_owned(),
             "All quiet · no blocks enforcing".to_owned(),
-            "Configure a block or arm Frozen Turkey to start an enforcement session.".to_owned(),
+            "Configure a block or start Lockdown to begin an enforcement session.".to_owned(),
             format!("{}", status.block_count),
             "configured blocks".to_owned(),
             p.idle,
@@ -259,7 +259,7 @@ fn view_subsystem_matrix(
         .spacing(1),
         rule::horizontal(1).style(theme::rule_style(p)),
         row![
-            subsystem_cell(p, "Frozen Turkey", frozen_detail, frozen_state),
+            subsystem_cell(p, "Lockdown", frozen_detail, frozen_state),
             subsystem_cell(p, "Daemon", daemon_detail, ("Healthy", p.ok)),
         ]
         .spacing(1),

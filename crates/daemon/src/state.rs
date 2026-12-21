@@ -843,7 +843,7 @@ impl DaemonState {
         let matched_blocks = blocks.iter().map(|b| b.id).collect();
         let mut matched_block_names: Vec<String> = blocks.iter().map(|b| b.settings.name.clone()).collect();
         if blocked_by_frozen {
-            matched_block_names.push("Frozen Turkey (allowlist)".to_owned());
+            matched_block_names.push("Lockdown (allowlist)".to_owned());
         }
         Ok(Response::AppCheck { blocked, matched_blocks, matched_block_names })
     }
@@ -918,10 +918,7 @@ impl DaemonState {
             );
             return Response::LoginCheck {
                 allowed: false,
-                reason: Some(format!(
-                    "Frozen Turkey (logout mode) active until {} ({remaining}s remaining)",
-                    active.end
-                )),
+                reason: Some(format!("Lockdown (logout mode) active until {} ({remaining}s remaining)", active.end)),
                 frozen_until: Some(active.end),
             };
         }
@@ -2085,7 +2082,7 @@ mod tests {
             Response::AppCheck {
                 blocked: true,
                 matched_blocks: vec![],
-                matched_block_names: vec!["Frozen Turkey (allowlist)".to_owned()],
+                matched_block_names: vec!["Lockdown (allowlist)".to_owned()],
             }
         );
 

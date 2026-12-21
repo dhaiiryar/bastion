@@ -54,7 +54,7 @@ impl TraySummary {
             return "Bastion — Disconnected".to_owned();
         }
         if let Some(mode) = self.frozen_mode {
-            return format!("Bastion — Frozen ({mode})");
+            return format!("Bastion — Lockdown ({mode})");
         }
         match (self.active_blocks, self.locked_blocks) {
             (0, 0) => "Bastion — Idle".to_owned(),
@@ -334,7 +334,7 @@ mod tests {
             window_visible: true,
         };
         assert_eq!(frozen.visual_state(), TrayVisualState::Locked);
-        assert_eq!(frozen.status_title(), "Bastion — Frozen (logout)");
+        assert_eq!(frozen.status_title(), "Bastion — Lockdown (logout)");
     }
 
     #[cfg(target_os = "linux")]

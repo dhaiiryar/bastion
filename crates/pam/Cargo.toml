@@ -1,6 +1,6 @@
 [package]
 name = "bastion-pam"
-description = "Linux PAM account-management module (pam_bastion.so) enforcing Bastion Frozen Turkey login restrictions."
+description = "Linux PAM account-management module (pam_bastion.so) enforcing Bastion Lockdown login restrictions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

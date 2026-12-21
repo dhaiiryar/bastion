@@ -1,4 +1,4 @@
-//! Frozen Turkey configuration and live session status view.
+//! Lockdown configuration and live session status view.
 
 use bastion_core::FrozenMode;
 use bastion_ipc::{FrozenStatus, SessionLockerStatus};
@@ -14,15 +14,11 @@ use crate::theme::{self, Palette};
 
 const DURATION_PRESETS: [&str; 4] = ["15m", "30m", "1h", "2h"];
 
-/// Renders the Frozen Turkey page.
+/// Renders the Lockdown page.
 pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let p = app.palette();
     let header = row![
-        page_header(
-            p,
-            "Frozen Turkey",
-            Some("Unbreakable full-session lockdown when willpower isn't enough.".to_owned()),
-        ),
+        page_header(p, "Lockdown", Some("Unbreakable full-session lockdown when willpower isn't enough.".to_owned()),),
         button(text("Refresh").size(12).font(theme::FONT_MEDIUM))
             .padding([7, 13])
             .style(theme::quiet_button_style(p))
@@ -53,14 +49,14 @@ fn view_status_card<'a>(
         let mode_str = frozen.mode.map_or_else(|| "unknown", format_frozen_mode);
         (
             format!("Session Lockdown Active · {mode_str}"),
-            format!("{} remaining until this freeze can expire.", format_remaining_secs(frozen.remaining_secs)),
+            format!("{} remaining until this lockdown can expire.", format_remaining_secs(frozen.remaining_secs)),
             "Active",
             p.danger,
         )
     } else {
         (
             "Session Lockdown Ready".to_owned(),
-            "Once armed, Frozen Turkey cannot be cancelled until the timer expires — even after a reboot.".to_owned(),
+            "Once started, Lockdown cannot be cancelled until the timer expires — even after a reboot.".to_owned(),
             "Standby",
             p.idle,
         )
@@ -115,7 +111,7 @@ fn view_status_card<'a>(
     } else {
         body = body.push(
             row![
-                text("No Frozen Turkey session is currently active.").size(13).color(p.text_muted).width(Length::Fill),
+                text("No Lockdown session is currently active.").size(13).color(p.text_muted).width(Length::Fill),
                 button(
                     text(if submitting { "Clearing..." } else { "Clear Expired Record" })
                         .size(12)
@@ -160,7 +156,7 @@ fn view_session_locker_section(p: Palette, locker: &SessionLockerStatus) -> Elem
 
 fn view_form_card<'a>(p: Palette, form: &'a FrozenFormState, active_frozen: &'a FrozenStatus) -> Element<'a, Message> {
     let is_active = active_frozen.active;
-    let title = if is_active { "EXTEND ACTIVE FROZEN SESSION" } else { "START FROZEN SESSION" };
+    let title = if is_active { "EXTEND ACTIVE LOCKDOWN" } else { "START LOCKDOWN SESSION" };
 
     let mut col = column![
         text(title).size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
@@ -194,7 +190,7 @@ fn view_mode_selector(p: Palette, form: &FrozenFormState, is_active: bool) -> El
             text("Enforcement Mode").size(13).font(theme::FONT_MEDIUM).color(p.text_muted),
             row![
                 pill_badge(format_frozen_mode(form.mode), p.warn),
-                text("Mode is locked while a Frozen Turkey session is active.").size(12).color(p.text_muted),
+                text("Mode is locked while a Lockdown session is active.").size(12).color(p.text_muted),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -342,7 +338,7 @@ fn view_allow_apps_section(p: Palette, form: &FrozenFormState, is_active: bool) 
 
 fn view_confirmation_bar(p: Palette, form: &FrozenFormState, is_active: bool) -> Element<'_, Message> {
     if !form.confirm_armed {
-        let arm_label = if is_active { "Extend Frozen Session →" } else { "Arm Frozen Turkey →" };
+        let arm_label = if is_active { "Extend Lockdown →" } else { "Start Lockdown →" };
         let summary = if is_active {
             "Extends the active lockdown timer".to_owned()
         } else {
@@ -370,13 +366,13 @@ fn view_confirmation_bar(p: Palette, form: &FrozenFormState, is_active: bool) ->
     } else if is_active {
         "Confirm Extend"
     } else {
-        "Confirm Freeze"
+        "Confirm Lockdown"
     };
 
     container(
         row![
             text(format!(
-                "Confirm {} Frozen Turkey for `{}`? This cannot be cancelled until it expires.",
+                "Confirm {} Lockdown for `{}`? This cannot be cancelled until it expires.",
                 format_frozen_mode(form.mode),
                 form.duration_input.trim(),
             ))
