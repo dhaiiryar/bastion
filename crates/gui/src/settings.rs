@@ -48,11 +48,48 @@ impl ThemePreset {
     }
 }
 
+/// Selectable runtime UI display scale factor for `bastion-gui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiScale {
+    Compact,
+    #[default]
+    Default,
+    Large,
+    ExtraLarge,
+}
+
+impl UiScale {
+    /// All selectable UI scale presets in ascending order.
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Default, Self::Large, Self::ExtraLarge];
+
+    /// Multiplier passed to `iced::Daemon::scale_factor`.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.9,
+            Self::Default => 1.0,
+            Self::Large => 1.15,
+            Self::ExtraLarge => 1.25,
+        }
+    }
+
+    /// Short percentage label shown in Settings.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "90%",
+            Self::Default => "100%",
+            Self::Large => "115%",
+            Self::ExtraLarge => "125%",
+        }
+    }
+}
+
 /// Persisted user preferences for `bastion-gui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiSettings {
     pub theme: ThemePreset,
+    pub ui_scale: UiScale,
     pub match_sidebar_mark: bool,
     pub live_tray_eye_status: bool,
     pub allowance_notifications_enabled: bool,
@@ -63,6 +100,7 @@ impl Default for GuiSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreset::default(),
+            ui_scale: UiScale::Default,
             match_sidebar_mark: true,
             live_tray_eye_status: true,
             allowance_notifications_enabled: true,
@@ -128,6 +166,7 @@ mod tests {
 
         let custom = GuiSettings {
             theme: ThemePreset::BasaltBrass,
+            ui_scale: UiScale::Large,
             match_sidebar_mark: false,
             live_tray_eye_status: false,
             allowance_notifications_enabled: false,
@@ -145,6 +184,7 @@ mod tests {
         let legacy = r#"{"theme":"cold_steel","match_sidebar_mark":false,"live_tray_eye_status":true}"#;
         let parsed: GuiSettings = serde_json::from_str(legacy).expect("parse legacy gui.json");
         assert_eq!(parsed.theme, ThemePreset::ColdSteel);
+        assert_eq!(parsed.ui_scale, UiScale::Default);
         assert!(!parsed.match_sidebar_mark);
         assert!(parsed.live_tray_eye_status);
         assert!(parsed.allowance_notifications_enabled);
@@ -165,6 +205,31 @@ mod tests {
         for preset in ThemePreset::ALL {
             assert_ne!(preset.label(), "");
             assert_ne!(preset.description(), "");
+        }
+    }
+
+    #[test]
+    fn ui_scale_metadata_is_ordered_and_valid() {
+        let mut prev = 0.0_f32;
+        for preset in UiScale::ALL {
+            assert_ne!(preset.label(), "");
+            let factor = preset.factor();
+            assert!(factor > prev, "expected {preset:?} factor ({factor}) > {prev}");
+            prev = factor;
+        }
+        assert!((UiScale::Default.factor() - 1.0).abs() < f32::EPSILON);
+
+        let expected_json = [
+            (UiScale::Compact, r#""compact""#),
+            (UiScale::Default, r#""default""#),
+            (UiScale::Large, r#""large""#),
+            (UiScale::ExtraLarge, r#""extra_large""#),
+        ];
+        for (variant, expected) in expected_json {
+            let encoded = serde_json::to_string(&variant).expect("serialize UiScale");
+            assert_eq!(encoded, expected);
+            let decoded: UiScale = serde_json::from_str(&encoded).expect("deserialize UiScale");
+            assert_eq!(decoded, variant);
         }
     }
 }

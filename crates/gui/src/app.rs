@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
-use crate::settings::{self, GuiSettings, ThemePreset};
+use crate::settings::{self, GuiSettings, ThemePreset, UiScale};
 use crate::single_instance::{self, ActivationEvent, ActivationListener};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
@@ -1079,6 +1079,7 @@ pub enum Message {
     FrozenCompleted(Result<FrozenStatus, String>),
 
     SelectTheme(ThemePreset),
+    SelectUiScale(UiScale),
     ToggleMatchSidebarMark(bool),
     ToggleLiveTrayEyeStatus(bool),
 }
@@ -1198,7 +1199,7 @@ impl BastionApp {
             ));
         }
         if open_window {
-            let (id, open_task) = window::open(main_window_settings());
+            let (id, open_task) = window::open(main_window_settings(app.settings.ui_scale.factor()));
             app.main_window = Some(id);
             tasks.push(open_task.map(Message::WindowOpened));
         }
@@ -1240,6 +1241,11 @@ impl BastionApp {
     /// Dark theme used for all windows.
     pub fn theme(&self, _window: window::Id) -> Theme {
         Theme::Dark
+    }
+
+    /// Display scale factor applied across all windows.
+    pub fn scale_factor(&self, _window: window::Id) -> f32 {
+        self.settings.ui_scale.factor()
     }
 
     /// Root window background and text style.
@@ -1361,6 +1367,7 @@ impl BastionApp {
             Message::OpenUnlockDialog(id) => self.open_proof_dialog(id, ProofAction::Unlock),
             Message::OpenDeleteDialog(id) => self.open_proof_dialog(id, ProofAction::Delete),
             Message::SelectTheme(preset) => self.apply_settings_change(&Message::SelectTheme(preset)),
+            Message::SelectUiScale(scale) => self.apply_settings_change(&Message::SelectUiScale(scale)),
             Message::ToggleMatchSidebarMark(enabled) => {
                 self.apply_settings_change(&Message::ToggleMatchSidebarMark(enabled))
             }
@@ -1614,6 +1621,10 @@ impl BastionApp {
                 self.settings.theme = *preset;
                 None
             }
+            Message::SelectUiScale(scale) => {
+                self.settings.ui_scale = *scale;
+                None
+            }
             Message::ToggleMatchSidebarMark(enabled) => {
                 self.settings.match_sidebar_mark = *enabled;
                 None
@@ -1629,6 +1640,11 @@ impl BastionApp {
     fn apply_settings_change(&mut self, message: &Message) -> Task<Message> {
         let tray_eye_update = self.apply_settings_state(message);
         let mut tasks = vec![self.persist_settings()];
+        if matches!(message, Message::SelectUiScale(_))
+            && let Some(id) = self.main_window
+        {
+            tasks.push(window::set_min_size(id, Some(MAIN_WINDOW_MIN_SIZE)));
+        }
         if let Some(enabled) = tray_eye_update
             && let Some(handle) = self.tray_handle.clone()
         {
@@ -1680,7 +1696,7 @@ impl BastionApp {
         if let Some(id) = self.main_window {
             return window::gain_focus(id);
         }
-        let (id, open_task) = window::open(main_window_settings());
+        let (id, open_task) = window::open(main_window_settings(self.settings.ui_scale.factor()));
         self.main_window = Some(id);
         Task::batch([open_task.map(Message::WindowOpened), window::gain_focus(id), self.sync_tray_task()])
     }
@@ -2655,7 +2671,7 @@ pub fn active_window_target(window: &ActiveWindow) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn main_window_settings() -> window::Settings {
+fn main_window_settings(scale_factor: f32) -> window::Settings {
     #[cfg(target_os = "linux")]
     let platform_specific = window::settings::PlatformSpecific {
         application_id: LINUX_APP_ID.to_owned(),
@@ -2666,7 +2682,10 @@ fn main_window_settings() -> window::Settings {
 
     window::Settings {
         size: MAIN_WINDOW_SIZE,
-        min_size: Some(MAIN_WINDOW_MIN_SIZE),
+        min_size: Some(Size::new(
+            MAIN_WINDOW_MIN_SIZE.width * scale_factor,
+            MAIN_WINDOW_MIN_SIZE.height * scale_factor,
+        )),
         icon: crate::icon::window_icon(),
         exit_on_close_request: false,
         platform_specific,
@@ -3908,7 +3927,10 @@ mod tests {
     #[test]
     fn settings_navigation_and_theme_toggles_update_state() {
         let mut app = test_app();
+        let win_id = app.main_window.expect("test window id");
         assert_eq!(app.settings.theme, ThemePreset::ObsidianEmber);
+        assert_eq!(app.settings.ui_scale, UiScale::Default);
+        assert!((app.scale_factor(win_id) - 1.0).abs() < f32::EPSILON);
         assert!(app.settings.match_sidebar_mark);
         assert!(app.settings.live_tray_eye_status);
 
@@ -3920,6 +3942,10 @@ mod tests {
         assert_eq!(app.palette(), theme::palette(ThemePreset::ColdSteel));
         assert_ne!(app.sidebar_eye_color(), ember_eye);
 
+        assert_eq!(app.apply_settings_state(&Message::SelectUiScale(UiScale::Large)), None);
+        assert_eq!(app.settings.ui_scale, UiScale::Large);
+        assert!((app.scale_factor(win_id) - 1.15).abs() < f32::EPSILON);
+
         assert_eq!(app.apply_settings_state(&Message::ToggleMatchSidebarMark(false)), None);
         assert_eq!(app.sidebar_eye_color(), ember_eye);
 
@@ -3929,13 +3955,29 @@ mod tests {
 
     #[test]
     fn main_window_settings_sets_icon() {
-        assert!(main_window_settings().icon.is_some());
+        assert!(main_window_settings(UiScale::Default.factor()).icon.is_some());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn main_window_settings_sets_linux_application_id() {
-        assert_eq!(main_window_settings().platform_specific.application_id, "bastion");
+        assert_eq!(main_window_settings(UiScale::Default.factor()).platform_specific.application_id, "bastion");
+    }
+
+    #[test]
+    fn main_window_settings_scales_min_size() {
+        let cases = [
+            (UiScale::Compact, Size::new(738.0, 504.0)),
+            (UiScale::Default, Size::new(820.0, 560.0)),
+            (UiScale::ExtraLarge, Size::new(1025.0, 700.0)),
+        ];
+        for (scale, expected_min) in cases {
+            let settings = main_window_settings(scale.factor());
+            let min = settings.min_size.expect("min_size should be set");
+            assert!((min.width - expected_min.width).abs() < 1e-3, "{scale:?} width: {}", min.width);
+            assert!((min.height - expected_min.height).abs() < 1e-3, "{scale:?} height: {}", min.height);
+            assert_eq!(settings.size, MAIN_WINDOW_SIZE);
+        }
     }
 
     fn allowance_block(

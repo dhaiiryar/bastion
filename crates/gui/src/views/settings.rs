@@ -5,7 +5,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use super::{page_header, pill_badge};
 use crate::app::{BastionApp, Message};
-use crate::settings::ThemePreset;
+use crate::settings::{ThemePreset, UiScale};
 use crate::theme::{self, Palette};
 
 /// Renders the Settings page.
@@ -18,10 +18,16 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     .spacing(16)
     .align_y(Alignment::Center);
 
-    column![header, view_theme_section(app, p), view_icon_tray_section(app, p), view_daemon_section(app, p),]
-        .spacing(22)
-        .width(Length::Fill)
-        .into()
+    column![
+        header,
+        view_theme_section(app, p),
+        view_display_scale_section(app, p),
+        view_icon_tray_section(app, p),
+        view_daemon_section(app, p),
+    ]
+    .spacing(22)
+    .width(Length::Fill)
+    .into()
 }
 
 fn view_theme_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
@@ -94,6 +100,39 @@ fn view_theme_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
     }
 
     column![section_head, cards].spacing(10).width(Length::Fill).into()
+}
+
+fn view_display_scale_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = text("DISPLAY SCALE").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted);
+
+    let mut scale_buttons = row![].spacing(2).align_y(Alignment::Center);
+    for preset in UiScale::ALL {
+        let active = app.settings.ui_scale == preset;
+        scale_buttons = scale_buttons.push(
+            button(text(preset.label()).size(12).font(theme::FONT_MEDIUM))
+                .padding([6, 12])
+                .style(theme::segmented_button_style(p, active))
+                .on_press(Message::SelectUiScale(preset)),
+        );
+    }
+
+    let segmented = container(scale_buttons).padding(3).style(theme::card_style(p));
+
+    let scale_row = row![
+        column![
+            text("Interface scale").size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            text("Scales text and interface elements across the window.").size(12).color(p.text_muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        segmented,
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    let group = container(scale_row).width(Length::Fill).padding([16, 18]).style(theme::list_container_style(p));
+
+    column![section_head, group].spacing(10).width(Length::Fill).into()
 }
 
 fn view_icon_tray_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
