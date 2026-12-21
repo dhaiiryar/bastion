@@ -117,7 +117,7 @@ fn view_sidebar(app: &BastionApp, p: Palette) -> Element<'_, Message> {
 
     let enforcement_group = column![
         nav_group_label("ENFORCEMENT", p),
-        nav_button("Frozen Turkey", None, p, app.page == Page::Frozen, Message::Navigate(Page::Frozen)),
+        nav_button("Lockdown", None, p, app.page == Page::Frozen, Message::Navigate(Page::Frozen)),
         nav_button("Rule Tester", None, p, app.page == Page::RuleTester, Message::Navigate(Page::RuleTester)),
     ]
     .spacing(2);
