@@ -57,6 +57,7 @@ fn main() -> iced::Result {
     )
     .title(BastionApp::title)
     .theme(BastionApp::theme)
+    .scale_factor(BastionApp::scale_factor)
     .style(BastionApp::style)
     .subscription(BastionApp::subscription)
     .run()
