@@ -21,6 +21,7 @@ bastion-ipc.workspace = true
 bastion-platform.workspace = true
 clap.workspace = true
 iced.workspace = true
+image.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -45,14 +45,17 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
             "Stats & Breaks",
             Some("Daily usage telemetry across tracked websites and applications.".to_owned()),
         ),
-        space::horizontal(),
-        date_controls,
-        button(text(refresh_label).size(12).font(theme::FONT_MEDIUM))
-            .padding([7, 13])
-            .style(theme::quiet_button_style(p))
-            .on_press_maybe((!app.stats_loading).then_some(Message::StatsRefresh)),
+        row![
+            date_controls,
+            button(text(refresh_label).size(12).font(theme::FONT_MEDIUM))
+                .padding([7, 13])
+                .style(theme::quiet_button_style(p))
+                .on_press_maybe((!app.stats_loading).then_some(Message::StatsRefresh)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     ]
-    .spacing(10)
+    .spacing(16)
     .align_y(Alignment::Center);
 
     if app.snapshot.is_none() {

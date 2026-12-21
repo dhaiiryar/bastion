@@ -2,7 +2,7 @@
 
 use bastion_core::{BlockId, BreakPhase, Mode};
 use bastion_ipc::{BlockInfo, LockInfo};
-use iced::widget::{button, column, container, progress_bar, row, rule, space, text};
+use iced::widget::{button, column, container, progress_bar, row, rule, text};
 use iced::{Alignment, Element, Length};
 
 use super::{
@@ -18,17 +18,20 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let count_text = app.snapshot.as_ref().map(|s| format!("{} block(s) configured", s.blocks.len()));
     let header = row![
         page_header(p, "Blocks", count_text),
-        space::horizontal(),
-        button(text("Refresh").size(12).font(theme::FONT_MEDIUM))
-            .padding([7, 13])
-            .style(theme::quiet_button_style(p))
-            .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
-        button(text("+ New Block").size(12).font(theme::FONT_SEMIBOLD))
-            .padding([7, 14])
-            .style(theme::secondary_button_style(p))
-            .on_press(Message::NewBlockPressed),
+        row![
+            button(text("Refresh").size(12).font(theme::FONT_MEDIUM))
+                .padding([7, 13])
+                .style(theme::quiet_button_style(p))
+                .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
+            button(text("+ New Block").size(12).font(theme::FONT_SEMIBOLD))
+                .padding([7, 14])
+                .style(theme::secondary_button_style(p))
+                .on_press(Message::NewBlockPressed),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
     ]
-    .spacing(8)
+    .spacing(16)
     .align_y(Alignment::Center);
 
     let Some(snapshot) = &app.snapshot else {

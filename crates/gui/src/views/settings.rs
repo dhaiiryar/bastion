@@ -13,9 +13,9 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let p = app.palette();
     let header = row![
         page_header(p, "Settings", Some("Appearance, tray icon behavior, and daemon connection details.".to_owned()),),
-        space::horizontal(),
         pill_badge("Saved locally", p.ok),
     ]
+    .spacing(16)
     .align_y(Alignment::Center);
 
     column![header, view_theme_section(app, p), view_icon_tray_section(app, p), view_daemon_section(app, p),]

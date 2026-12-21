@@ -20,12 +20,12 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
 
     let header = row![
         page_header(p, title, subtitle),
-        space::horizontal(),
         button(text("Cancel").size(12).font(theme::FONT_MEDIUM))
             .padding([7, 13])
             .style(theme::quiet_button_style(p))
             .on_press(Message::EditorCancelPressed),
     ]
+    .spacing(16)
     .align_y(Alignment::Center);
 
     let mut content = column![header].spacing(18).width(Length::Fill);
