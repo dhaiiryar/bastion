@@ -15,12 +15,12 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let p = app.palette();
     let header = row![
         page_header(p, "Overview", Some("Live enforcement status, active locks, and system guardrails.".to_owned())),
-        space::horizontal(),
         button(text("Manage Blocks →").size(12).font(theme::FONT_MEDIUM))
             .padding([7, 13])
             .style(theme::secondary_button_style(p))
             .on_press(Message::Navigate(Page::Blocks)),
     ]
+    .spacing(16)
     .align_y(Alignment::Center);
 
     let Some(snapshot) = &app.snapshot else {

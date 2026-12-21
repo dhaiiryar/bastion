@@ -23,12 +23,12 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
             "Frozen Turkey",
             Some("Unbreakable full-session lockdown when willpower isn't enough.".to_owned()),
         ),
-        space::horizontal(),
         button(text("Refresh").size(12).font(theme::FONT_MEDIUM))
             .padding([7, 13])
             .style(theme::quiet_button_style(p))
             .on_press_maybe((!app.refreshing).then_some(Message::RefreshRequested)),
     ]
+    .spacing(16)
     .align_y(Alignment::Center);
 
     let Some(snapshot) = &app.snapshot else {

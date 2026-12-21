@@ -2,17 +2,20 @@
 
 use iced::border::Radius;
 use iced::font::{Family, Weight};
-use iced::widget::{button, checkbox, column, container, progress_bar, radio, row, rule, space, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Font, Shadow, Theme, Vector};
+use iced::widget::{button, checkbox, container, progress_bar, radio, rule, space, text_input};
+use iced::{Background, Border, Color, Element, Font, Shadow, Theme, Vector};
 
 use crate::settings::ThemePreset;
 
+// Linux system sans-serif fonts (Noto Sans, DejaVu Sans, Liberation Sans) typically ship
+// only Regular and Bold weights. Requesting Weight::Medium or Weight::Semibold on
+// Font::DEFAULT causes cosmic-text/fontdb cross-family fallback to tofu/serif glyphs.
 /// Bold UI display font.
 pub const FONT_BOLD: Font = Font { weight: Weight::Bold, ..Font::DEFAULT };
-/// Semibold UI heading font.
-pub const FONT_SEMIBOLD: Font = Font { weight: Weight::Semibold, ..Font::DEFAULT };
-/// Medium UI body/button font.
-pub const FONT_MEDIUM: Font = Font { weight: Weight::Medium, ..Font::DEFAULT };
+/// Semibold UI heading font (mapped to Bold for reliable Linux font fallback).
+pub const FONT_SEMIBOLD: Font = Font { weight: Weight::Bold, ..Font::DEFAULT };
+/// Medium UI body/button font (mapped to Normal for reliable Linux font fallback).
+pub const FONT_MEDIUM: Font = Font::DEFAULT;
 /// Monospace font for IDs, paths, timers, and rule patterns.
 pub const FONT_MONO: Font = Font { family: Family::Monospace, ..Font::MONOSPACE };
 
@@ -159,136 +162,10 @@ pub fn status_dot<'a, M: 'a>(size: f32, color: Color) -> Element<'a, M> {
         .into()
 }
 
-struct EmblemMetrics {
-    head_w: f32,
-    head_h: f32,
-    stripe_w: f32,
-    cheek_w: f32,
-    eye_w: f32,
-    eye_h: f32,
-    nose_w: f32,
-    nose_h: f32,
-    spacing: f32,
-    eye_top_pad: f32,
-}
-
-fn emblem_metrics(size: f32) -> EmblemMetrics {
+/// Renders the refined Bastion fortress-badger icon using the embedded raster asset.
+pub fn bastion_emblem<'a, M: 'a>(size: f32, _p: Palette, eye_color: Color) -> Element<'a, M> {
     let s = size.max(16.0);
-    EmblemMetrics {
-        head_w: (s * 0.86).round(),
-        head_h: (s * 0.72).round(),
-        stripe_w: (s * 0.16).max(2.0).floor(),
-        cheek_w: (s * 0.09).max(2.0).floor(),
-        eye_w: (s * 0.14).max(2.0).floor(),
-        eye_h: (s * 0.10).max(2.0).round(),
-        nose_w: (s * 0.15).max(2.0).floor(),
-        nose_h: (s * 0.11).max(2.0).round(),
-        spacing: if s < 24.0 { 0.0 } else { 1.0 },
-        eye_top_pad: (s * 0.18).round(),
-    }
-}
-
-/// Renders a crisp geometric Bastion fortress-badger crest using pure `iced` containers.
-pub fn bastion_emblem<'a, M: 'a>(size: f32, p: Palette, eye_color: Color) -> Element<'a, M> {
-    let s = size.max(16.0);
-    let m = emblem_metrics(s);
-    let merlon_w = (s * 0.17).round();
-    let merlon_gap = (s * 0.09).round();
-    let merlon_h = (s * 0.16).round();
-    let crown_w = merlon_w * 3.0 + merlon_gap * 2.0;
-
-    let armor_hi = p.icon_armor_hi;
-    let armor = p.icon_armor;
-    let stripe = p.icon_stripe;
-    let stroke = Color::from_rgb8(0x09, 0x0A, 0x0C);
-
-    let merlon = move || {
-        container(space::horizontal().width(merlon_w).height(merlon_h)).width(merlon_w).height(merlon_h).style(
-            move |_t: &Theme| container::Style {
-                background: Some(Background::Color(armor_hi)),
-                border: Border { color: stroke, width: 1.0, radius: Radius::from((s * 0.03).max(1.0)) },
-                ..container::Style::default()
-            },
-        )
-    };
-
-    let crown = row![merlon(), merlon(), merlon()].spacing(merlon_gap).align_y(Alignment::End);
-
-    let eye = move || {
-        container(space::horizontal().width(m.eye_w).height(m.eye_h)).width(m.eye_w).height(m.eye_h).style(
-            move |_t: &Theme| container::Style {
-                background: Some(Background::Color(eye_color)),
-                border: Border { color: stroke, width: 0.5, radius: Radius::from(1.0) },
-                shadow: Shadow { color: with_alpha(eye_color, 0.55), offset: Vector::ZERO, blur_radius: 4.0 },
-                ..container::Style::default()
-            },
-        )
-    };
-
-    let side_stripe = move || {
-        container(space::horizontal().width(m.cheek_w).height(m.head_h * 0.58))
-            .width(m.cheek_w)
-            .height(m.head_h * 0.58)
-            .style(move |_t: &Theme| container::Style {
-                background: Some(Background::Color(stripe)),
-                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: Radius::from(1.5) },
-                ..container::Style::default()
-            })
-    };
-
-    let center_stripe = container(
-        column![
-            space::vertical().height((m.head_h - m.nose_h - (s * 0.14)).max(0.0)),
-            container(space::horizontal().width(m.nose_w).height(m.nose_h)).width(m.nose_w).height(m.nose_h).style(
-                move |_t: &Theme| container::Style {
-                    background: Some(Background::Color(stroke)),
-                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: Radius::from(1.5) },
-                    ..container::Style::default()
-                }
-            ),
-        ]
-        .align_x(Alignment::Center),
-    )
-    .width(m.stripe_w)
-    .height(m.head_h - 4.0)
-    .align_x(Alignment::Center)
-    .style(move |_t: &Theme| container::Style {
-        background: Some(Background::Color(stripe)),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: Radius::from(1.5) },
-        ..container::Style::default()
-    });
-
-    let left_col = column![space::vertical().height(m.eye_top_pad), eye()].align_x(Alignment::End);
-    let right_col = column![space::vertical().height(m.eye_top_pad), eye()].align_x(Alignment::Start);
-
-    let face_row = row![side_stripe(), left_col, center_stripe, right_col, side_stripe()]
-        .spacing(m.spacing)
-        .align_y(Alignment::Center);
-
-    let head = container(face_row).width(m.head_w).height(m.head_h).center_x(m.head_w).center_y(m.head_h).style(
-        move |_t: &Theme| container::Style {
-            background: Some(Background::Color(armor)),
-            border: Border {
-                color: armor_hi,
-                width: 1.5,
-                radius: Radius {
-                    top_left: (s * 0.10),
-                    top_right: (s * 0.10),
-                    bottom_right: (s * 0.34),
-                    bottom_left: (s * 0.34),
-                },
-            },
-            shadow: Shadow { color: with_alpha(stroke, 0.55), offset: Vector::new(0.0, 2.0), blur_radius: 6.0 },
-            ..container::Style::default()
-        },
-    );
-
-    container(column![container(crown).width(crown_w).center_x(crown_w), head,].spacing(1.0).align_x(Alignment::Center))
-        .width(s)
-        .height(s)
-        .center_x(s)
-        .center_y(s)
-        .into()
+    iced::widget::image(crate::icon::emblem_handle(eye_color)).width(s).height(s).into()
 }
 
 /// Container style for the left navigation sidebar.
@@ -669,14 +546,17 @@ mod tests {
     }
 
     #[test]
-    fn emblem_face_row_fits_inside_head_border() {
-        for size in [16.0_f32, 28.0, 32.0, 34.0, 42.0, 44.0, 46.0, 48.0, 52.0, 64.0] {
-            let m = emblem_metrics(size);
-            let face_width = 2.0 * m.cheek_w + 2.0 * m.eye_w + m.stripe_w + 4.0 * m.spacing;
+    fn font_constants_use_only_universal_weights() {
+        for (name, font) in [
+            ("FONT_BOLD", FONT_BOLD),
+            ("FONT_SEMIBOLD", FONT_SEMIBOLD),
+            ("FONT_MEDIUM", FONT_MEDIUM),
+            ("FONT_MONO", FONT_MONO),
+        ] {
             assert!(
-                face_width + 3.0 <= m.head_w,
-                "emblem size {size}: face width {face_width} + 3.0 border overflows head_w {}",
-                m.head_w
+                matches!(font.weight, Weight::Normal | Weight::Bold),
+                "{name} uses non-universal weight {:?}",
+                font.weight
             );
         }
     }
