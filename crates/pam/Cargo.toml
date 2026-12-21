@@ -4,6 +4,10 @@ description = "Linux PAM account-management module (pam_bastion.so) enforcing Ba
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
 publish.workspace = true
 
 [lib]
