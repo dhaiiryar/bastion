@@ -1,7 +1,9 @@
 # Bastion
 
+[![CI](https://github.com/dhaiiryar/bastion/actions/workflows/ci.yml/badge.svg)](https://github.com/dhaiiryar/bastion/actions/workflows/ci.yml)
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
+
 A Cold Turkey-style distraction blocker for Linux, macOS, and Windows written in Rust.
-The licence is not yet finalised.
 
 ## Workspace layout
 
@@ -168,3 +170,16 @@ Run the self-contained packaging test suite (requires no root privileges or netw
 ```bash
 ./packaging/tests/test-packaging.sh
 ```
+
+## Contributing & Community
+
+Contributions are welcome!
+Please see [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, build/test commands, and pull request guidelines.
+All participants are expected to follow our [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+To report a security vulnerability, please follow [SECURITY.md](SECURITY.md).
+See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## License
+
+Bastion is licensed under the GNU General Public License v3.0 only (`GPL-3.0-only`).
+See [LICENSE](LICENSE) for the full license text.

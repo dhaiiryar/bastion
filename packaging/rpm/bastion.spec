@@ -5,7 +5,7 @@ Name:           bastion
 Version:        %{bastion_version}
 Release:        1%{?dist}
 Summary:        Cold Turkey-style distraction blocker for Linux
-License:        LicenseRef-TBD
+License:        GPL-3.0-only
 URL:            https://github.com/dhaiiryar/bastion
 
 Requires:       systemd

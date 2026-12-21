@@ -19,6 +19,13 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
+license = "GPL-3.0-only"
+repository = "https://github.com/dhaiiryar/bastion"
+homepage = "https://github.com/dhaiiryar/bastion"
+authors = ["Dhairya <dhaiiryar@users.noreply.github.com>"]
+readme = "README.md"
+keywords = ["blocker", "productivity", "focus", "daemon", "linux"]
+categories = ["command-line-utilities", "gui"]
 publish = false
 
 [workspace.dependencies]
