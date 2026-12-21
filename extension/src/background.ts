@@ -606,9 +606,24 @@ async function handleActiveTabAudibleChanged(
   }
 }
 
-async function handleIdleStateChanged(
+let idleTransitionQueue: Promise<void> = Promise.resolve();
+
+function handleIdleStateChanged(
   nextState: chrome.idle.IdleState,
   now = Date.now(),
+): Promise<void> {
+  const run = idleTransitionQueue.then(() =>
+    applyIdleStateChanged(nextState, now),
+  );
+  idleTransitionQueue = run.catch(() => {
+    // Keep the queue healthy for subsequent idle transitions.
+  });
+  return run;
+}
+
+async function applyIdleStateChanged(
+  nextState: chrome.idle.IdleState,
+  now: number,
 ): Promise<void> {
   await ensureTrackingHydrated();
   trackingInitialized = true;
