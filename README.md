@@ -3,7 +3,7 @@
 [![CI](https://github.com/dhaiiryar/bastion/actions/workflows/ci.yml/badge.svg)](https://github.com/dhaiiryar/bastion/actions/workflows/ci.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-A Cold Turkey-style distraction blocker for Linux, macOS, and Windows written in Rust.
+A relentless website and app blocker for Linux, macOS, and Windows written in Rust.
 
 ## Workspace layout
 

@@ -3,7 +3,7 @@
 pkgname=bastion
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Cold Turkey-style distraction blocker for Linux"
+pkgdesc="Relentless website and app blocker for Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/dhaiiryar/bastion"
 license=('GPL-3.0-only')
