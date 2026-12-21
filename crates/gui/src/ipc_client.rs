@@ -297,7 +297,7 @@ pub async fn check_app(socket: &Path, req: Request) -> Result<Response, String> 
     .await
 }
 
-/// Starts or extends a Frozen Turkey session on `bastiond`.
+/// Starts or extends a Lockdown session on `bastiond`.
 pub async fn start_frozen(
     socket: impl AsRef<Path>,
     mode: FrozenMode,
@@ -312,7 +312,7 @@ pub async fn start_frozen(
     .await
 }
 
-/// Clears an expired Frozen Turkey session record on `bastiond`.
+/// Clears an expired Lockdown session record on `bastiond`.
 pub async fn cancel_frozen(socket: impl AsRef<Path>) -> Result<FrozenStatus, String> {
     call_once(socket.as_ref(), &Request::CancelFrozen, |resp| match resp {
         Response::Frozen(status) => Ok(status),

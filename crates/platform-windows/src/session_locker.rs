@@ -1,4 +1,4 @@
-//! Windows session locking and logoff enforcement for Frozen Turkey modes.
+//! Windows session locking and logoff enforcement for Lockdown modes.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

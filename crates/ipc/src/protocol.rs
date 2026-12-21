@@ -138,7 +138,7 @@ pub enum ClientProof {
     },
 }
 
-/// Runtime status of the daemon's Frozen Turkey session.
+/// Runtime status of the daemon's Lockdown session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenStatus {
     pub active: bool,

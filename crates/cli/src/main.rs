@@ -79,7 +79,7 @@ enum Command {
         #[arg(long)]
         desktop: Option<String>,
     },
-    /// Manage Frozen Turkey mode (temporary lockdown, logout, or app allowlist).
+    /// Manage Lockdown mode (temporary lockdown, logout, or app allowlist).
     Freeze {
         #[command(subcommand)]
         action: FreezeAction,
@@ -177,9 +177,9 @@ impl From<FrozenModeArg> for FrozenMode {
 
 #[derive(Debug, Subcommand)]
 enum FreezeAction {
-    /// Show current Frozen Turkey session status.
+    /// Show current Lockdown session status.
     Status,
-    /// Start or extend a non-cancellable Frozen Turkey session.
+    /// Start or extend a non-cancellable Lockdown session.
     Start {
         /// Enforcement mode (`lock`, `logout`, or `allowlist`).
         #[arg(long, value_enum)]
@@ -194,7 +194,7 @@ enum FreezeAction {
         #[arg(long = "allow-app")]
         allow_apps: Vec<String>,
     },
-    /// Clear an expired Frozen Turkey session record (fails while active).
+    /// Clear an expired Lockdown session record (fails while active).
     Cancel,
     /// Query whether PAM login is allowed for a user right now.
     CheckLogin {

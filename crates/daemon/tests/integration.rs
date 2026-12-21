@@ -1552,7 +1552,7 @@ async fn frozen_allowlist_filters_check_app_and_rejects_weakening() {
     };
     assert!(blocked);
     assert_eq!(matched_blocks, Vec::<bastion_core::BlockId>::new());
-    assert_eq!(matched_block_names, vec!["Frozen Turkey (allowlist)"]);
+    assert_eq!(matched_block_names, vec!["Lockdown (allowlist)"]);
 
     // Adding an allowed app weakens the allowlist and must be rejected.
     let weaken_resp = client
@@ -1590,7 +1590,7 @@ async fn frozen_allowlist_filters_check_app_and_rejects_weakening() {
         panic!("expected AppCheck");
     };
     assert!(blocked);
-    assert_eq!(matched_block_names, vec!["Frozen Turkey (allowlist)"]);
+    assert_eq!(matched_block_names, vec!["Lockdown (allowlist)"]);
 
     drop(client);
     daemon.stop_gracefully().await;

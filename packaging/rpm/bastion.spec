@@ -23,7 +23,7 @@ BuildRequires:  pnpm
 
 %description
 Bastion blocks distracting websites and applications on a weekly schedule
-with tamper-resistant locks, browser enforcement, and Frozen Turkey mode.
+with tamper-resistant locks, browser enforcement, and Lockdown mode.
 
 %prep
 %if 0%{!?_bastion_prebuilt_dir:1}

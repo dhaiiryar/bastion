@@ -178,7 +178,7 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = TamperGuardMode::Auto, env = "BASTIOND_TAMPER_GUARD")]
     pub(crate) tamper_guard: TamperGuardMode,
 
-    /// Session-locking backend for Frozen Turkey modes.
+    /// Session-locking backend for Lockdown modes.
     #[arg(long, value_enum, default_value_t = SessionLockerMode::Auto, env = "BASTIOND_SESSION_LOCKER")]
     pub(crate) session_locker: SessionLockerMode,
 

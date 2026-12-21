@@ -1,4 +1,4 @@
-//! Frozen Turkey mode: temporary whole-system lockdown, session logout, or app allowlisting.
+//! Lockdown mode: temporary whole-system lockdown, session logout, or app allowlisting.
 
 use std::fmt;
 use std::str::FromStr;
@@ -14,7 +14,7 @@ use crate::rules::AppRule;
 #[error("unknown frozen mode `{0}` (expected one of: lock, logout, allowlist)")]
 pub struct ParseFrozenModeError(String);
 
-/// Enforcement mode for a Frozen Turkey session.
+/// Enforcement mode for a Lockdown session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FrozenMode {
@@ -75,7 +75,7 @@ pub enum FrozenError {
     ActiveUntil { end: Timestamp },
 }
 
-/// Active or expired Frozen Turkey session state.
+/// Active or expired Lockdown session state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenSession {
     pub mode: FrozenMode,
