@@ -5,6 +5,10 @@
 
 A relentless website and app blocker for Linux, macOS, and Windows written in Rust.
 
+> **Beta:** v0.1.0 is currently a beta release.
+> Linux is the primary verified platform.
+> macOS and Windows backends are included in the source tree, but they have not been verified on hardware yet.
+
 ## Workspace layout
 
 - `crates/core`: Pure domain model, rule matching, weekly schedules, locks, and change policy (no I/O).
