@@ -50,22 +50,58 @@ jobs:
 
           python3 - "$VERSION" <<'PY'
           import json
+          import re
           import sys
           import tomllib
 
           expected = sys.argv[1]
+          validated = []
+
+          def check_match(path, label, actual):
+              if actual != expected:
+                  raise SystemExit(f"{path} {label} '{actual}' != '{expected}'")
+              validated.append(path)
+
+          def extract_single(path, pattern, text, label):
+              matches = re.findall(pattern, text, re.M)
+              if len(matches) != 1:
+                  raise SystemExit(f"{path}: expected exactly 1 match for {label}, found {len(matches)}")
+              return matches[0]
+
           with open("Cargo.toml", "rb") as f:
               cargo = tomllib.load(f)
           cargo_ver = cargo.get("workspace", {}).get("package", {}).get("version")
-          if cargo_ver != expected:
-              raise SystemExit(f"Cargo.toml workspace version '{cargo_ver}' != '{expected}'")
+          check_match("Cargo.toml", "workspace version", cargo_ver)
 
           with open("extension/package.json", "r", encoding="utf-8") as f:
               ext_ver = json.load(f).get("version")
-          if ext_ver != expected:
-              raise SystemExit(f"extension/package.json version '{ext_ver}' != '{expected}'")
+          check_match("extension/package.json", "version", ext_ver)
 
-          print(f"Validated version {expected} across Cargo.toml and extension/package.json")
+          with open("extension/build.mjs", "r", encoding="utf-8") as f:
+              build_mjs = f.read()
+          base_fn = re.search(r"^function\s+baseManifest\s*\(\)\s*\{(.*?)^\}", build_mjs, re.S | re.M)
+          if not base_fn:
+              raise SystemExit("extension/build.mjs: missing baseManifest() function")
+          build_ver = extract_single(
+              "extension/build.mjs",
+              r'\bversion:\s*"([^"]+)"',
+              base_fn.group(1),
+              "baseManifest() version",
+          )
+          check_match("extension/build.mjs", "baseManifest() version", build_ver)
+
+          for path, pattern, label in [
+              ("packaging/rpm/bastion.spec", r"%global\s+bastion_version\s+([^\s}]+)", "%global bastion_version"),
+              ("packaging/aur/PKGBUILD", r"^pkgver=(\S+)\s*$", "pkgver"),
+              ("packaging/aur/.SRCINFO", r"^\s*pkgver\s*=\s*(\S+)\s*$", "pkgver"),
+              ("packaging/aur/bastion-bin/PKGBUILD", r"^pkgver=(\S+)\s*$", "pkgver"),
+              ("packaging/aur/bastion-bin/.SRCINFO", r"^\s*pkgver\s*=\s*(\S+)\s*$", "pkgver"),
+          ]:
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+              check_match(path, label, extract_single(path, pattern, content, label))
+
+          print(f"Validated version {expected} across: " + ", ".join(validated))
           PY
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"

@@ -9,9 +9,17 @@ A relentless website and app blocker for Linux, macOS, and Windows written in Ru
 
 - `crates/core`: Pure domain model, rule matching, weekly schedules, locks, and change policy (no I/O).
 - `crates/ipc`: Versioned newline-delimited JSON protocol and async Unix-socket and Windows named-pipe helpers.
+- `crates/platform`: OS-agnostic platform enforcement traits and status types.
+- `crates/platform-common`: Shared OS-agnostic enforcement building blocks (DNS forwarder, hosts blocker, DoH IPs, SHA-256 cache).
+- `crates/platform-linux`: Linux enforcement backends for web blocking, app blocking, browser policy, tamper/clock guards, session locking, and active window tracking.
+- `crates/platform-macos`: macOS website and application blocking enforcers.
+- `crates/platform-windows`: Windows website and application blocking enforcers.
 - `crates/daemon`: `bastiond`, the state-owning daemon with SQLite persistence and `SO_PEERCRED` peer logging.
 - `crates/cli`: `bastionctl`, the command-line client for `bastiond`.
+- `crates/nmh`: `bastion-nmh`, the native messaging host bridge for `bastiond`.
 - `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
+- `crates/pam`: `pam_bastion.so`, Linux PAM account-management module enforcing Bastion Lockdown login restrictions.
+- `extension/`: Browser extension for Chrome and Firefox (TypeScript, esbuild, Vitest).
 - `packaging/systemd/bastiond.service`: Systemd unit template with `Restart=always` and `RefuseManualStop=yes`.
 - `packaging/macos/`: macOS LaunchDaemon plist, entitlements template, and `install-macos.sh` installer.
 - `packaging/windows/`: Windows PowerShell scheduled-task installer (`install-windows.ps1`).

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.0] - Initial Release
+## [0.1.0] - 2026-12-22
 
 ### Added
 
@@ -21,3 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Browser Integration (`bastion-nmh` & `extension/`)**: Native messaging host and browser extension for web blocking and allowances.
 - **Cross-Platform Support**: Platform backends for Linux, macOS (LaunchDaemon), and Windows (SYSTEM scheduled task).
 - **Packaging & Releases**: Systemd unit, `.deb`, `.rpm`, `.tar.gz`, AUR (`bastion`, `bastion-bin`), `install.sh`, and Cosign/GPG signed release verification.
+
+[Unreleased]: https://github.com/dhaiiryar/bastion/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/dhaiiryar/bastion/releases/tag/v0.1.0

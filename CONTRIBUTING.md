@@ -63,7 +63,7 @@ pnpm test
 ## Coding Conventions
 
 - Format Rust code with `cargo fmt` (configured by `rustfmt.toml`).
-- `unsafe_code` is forbidden at the workspace level (`unsafe_code = "forbid"` in `Cargo.toml`).
+- `unsafe_code` is forbidden at the workspace level (`unsafe_code = "forbid"` in `Cargo.toml`), with intentional `unsafe_code = "deny"` overrides in `crates/pam/Cargo.toml` and `crates/platform-linux/Cargo.toml`.
 - Workspace lints enable `clippy::pedantic` as warnings; CI treats warnings as errors (`-D warnings`).
 - In Markdown files, put each full sentence on its own line so diffs stay readable.
 

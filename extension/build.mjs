@@ -36,7 +36,6 @@ function createChromeManifest() {
     key: CHROME_PUBLIC_KEY,
     background: {
       service_worker: "background.js",
-      type: "module",
     },
   };
 }

@@ -1,6 +1,6 @@
 [package]
 name = "bastion-platform-linux"
-description = "Linux website blocking enforcers (DNS forwarder, nftables, and /etc/hosts fallback)."
+description = "Linux enforcement backends for web blocking, app blocking, browser policy, tamper/clock guards, session locking, and active window tracking."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
