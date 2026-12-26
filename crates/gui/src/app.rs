@@ -15,12 +15,19 @@ use bastion_core::{
 use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
 use bastion_platform::{ActiveWindow, ActiveWindowTracker};
 use iced::{Color, Size, Subscription, Task, Theme, window};
+use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
 
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
+#[cfg(test)]
+use crate::notification::escape_applescript_string;
+use crate::notification::{self, ALLOWANCE_ICON, REMINDER_ICON, Urgency};
+use crate::reminder::{BlockStartReminder, ReminderTracker};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
-use crate::settings::{self, GuiSettings, ThemePreset, UiScale};
+use crate::settings::{
+    self, GuiSettings, ThemePreset, UiScale, is_valid_block_start_reminder_lead, parse_block_start_reminder_lead,
+};
 use crate::single_instance::{self, ActivationEvent, ActivationListener};
 use crate::theme;
 use crate::tray::{self, TrayEvent, TrayHandle, TraySummary};
@@ -183,53 +190,10 @@ impl AllowanceWarningTracker {
     }
 }
 
-#[cfg(target_os = "linux")]
-async fn send_desktop_notification(warning: &AllowanceWarning) {
-    let urgency = if warning.threshold_secs <= 60 { "critical" } else { "normal" };
-    let status = tokio::process::Command::new("notify-send")
-        .arg("--app-name=Bastion")
-        .arg(format!("--urgency={urgency}"))
-        .arg("--icon=dialog-warning")
-        .arg("--")
-        .arg(warning.summary())
-        .arg(warning.body())
-        .status()
-        .await;
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => tracing::warn!(status = %s, block_id = %warning.block_id, "notify-send exited with non-zero status"),
-        Err(err) => tracing::warn!(error = %err, block_id = %warning.block_id, "failed to spawn notify-send"),
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn escape_applescript_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace("\r\n", " ").replace(['\r', '\n'], " ")
-}
-
-#[cfg(target_os = "macos")]
-async fn send_desktop_notification(warning: &AllowanceWarning) {
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        escape_applescript_string(&warning.body()),
-        escape_applescript_string(&warning.summary()),
-    );
-    let status = tokio::process::Command::new("osascript").arg("-e").arg(script).status().await;
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => tracing::warn!(status = %s, block_id = %warning.block_id, "osascript exited with non-zero status"),
-        Err(err) => tracing::warn!(error = %err, block_id = %warning.block_id, "failed to spawn osascript"),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[expect(clippy::unused_async, reason = "matches platform notification helper signature")]
-async fn send_desktop_notification(warning: &AllowanceWarning) {
-    tracing::debug!(
-        block_id = %warning.block_id,
-        remaining_secs = warning.remaining_secs,
-        "desktop notifications are not supported on this platform"
-    );
+/// Builds the unchanged allowance warning notification payload.
+fn allowance_notification(warning: &AllowanceWarning) -> (String, String, Urgency, &'static str) {
+    let urgency = if warning.threshold_secs <= 60 { Urgency::Critical } else { Urgency::Normal };
+    (warning.summary(), warning.body(), urgency, ALLOWANCE_ICON)
 }
 
 /// Refill period selector option in the block editor.
@@ -1085,6 +1049,10 @@ pub enum Message {
     SelectUiScale(UiScale),
     ToggleMatchSidebarMark(bool),
     ToggleLiveTrayEyeStatus(bool),
+    ToggleBlockStartReminders(bool),
+    SelectBlockReminderLead(u32),
+    BlockReminderLeadInputChanged(String),
+    BlockReminderLeadSubmitted,
 }
 
 /// Root `iced::daemon` application state for `bastion-gui`.
@@ -1123,6 +1091,10 @@ pub struct BastionApp {
     banner_seq: u64,
     pub allowance_warnings: AllowanceWarningTracker,
     pub settings: GuiSettings,
+    pub reminder_tracker: ReminderTracker,
+    pub reminder_timezone: TimeZone,
+    pub block_reminder_lead_input: String,
+    pub block_reminder_lead_error: Option<String>,
 }
 
 fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
@@ -1159,6 +1131,7 @@ impl BastionApp {
         let tray_supported = tray::IS_SUPPORTED;
         let open_window = !start_minimized || !tray_supported;
         let loaded_settings = settings::load_settings();
+        let block_reminder_lead_input = loaded_settings.block_start_reminder_lead_minutes.to_string();
         let mut app = Self {
             socket_path: socket,
             main_window: None,
@@ -1192,6 +1165,10 @@ impl BastionApp {
             banner_seq: 0,
             allowance_warnings: AllowanceWarningTracker::new(loaded_settings.allowance_warning_thresholds_secs.clone()),
             settings: loaded_settings,
+            reminder_tracker: ReminderTracker::load_default(),
+            reminder_timezone: TimeZone::system(),
+            block_reminder_lead_input,
+            block_reminder_lead_error: None,
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
@@ -1294,24 +1271,7 @@ impl BastionApp {
             Message::Activation(ActivationEvent::Show) => self.open_main_window(),
             Message::PollTick => self.refresh_all_for_active_page(false),
             Message::RefreshRequested => self.refresh_all_for_active_page(true),
-            Message::SnapshotLoaded(result) => {
-                self.apply_snapshot(result);
-                let mut tasks = Vec::new();
-                if self.settings.allowance_notifications_enabled
-                    && let Some(snap) = &self.snapshot
-                {
-                    for warning in self.allowance_warnings.evaluate(&snap.blocks) {
-                        tasks.push(
-                            Task::future(async move {
-                                send_desktop_notification(&warning).await;
-                            })
-                            .discard(),
-                        );
-                    }
-                }
-                tasks.push(self.sync_tray_task());
-                Task::batch(tasks)
-            }
+            Message::SnapshotLoaded(result) => self.handle_snapshot_loaded(result),
             Message::QuitRequested => self.quit_task(),
             Message::Navigate(page) => {
                 self.page = page;
@@ -1377,8 +1337,72 @@ impl BastionApp {
             Message::ToggleLiveTrayEyeStatus(enabled) => {
                 self.apply_settings_change(&Message::ToggleLiveTrayEyeStatus(enabled))
             }
+            Message::ToggleBlockStartReminders(enabled) => {
+                self.apply_settings_change(&Message::ToggleBlockStartReminders(enabled))
+            }
+            Message::SelectBlockReminderLead(minutes) => {
+                self.apply_settings_change(&Message::SelectBlockReminderLead(minutes))
+            }
+            Message::BlockReminderLeadInputChanged(input) => {
+                self.block_reminder_lead_input = input;
+                self.block_reminder_lead_error = None;
+                Task::none()
+            }
+            Message::BlockReminderLeadSubmitted => {
+                if self.submit_block_reminder_lead().is_ok() {
+                    self.persist_settings()
+                } else {
+                    Task::none()
+                }
+            }
             other => self.update_subsystems(other),
         }
+    }
+
+    fn handle_snapshot_loaded(&mut self, result: Result<DaemonSnapshot, String>) -> Task<Message> {
+        self.apply_snapshot(result);
+        let mut tasks = Vec::new();
+        if self.settings.allowance_notifications_enabled
+            && let Some(snap) = &self.snapshot
+        {
+            for warning in self.allowance_warnings.evaluate(&snap.blocks) {
+                let (title, body, urgency, icon) = allowance_notification(&warning);
+                let block_id = warning.block_id;
+                tasks.push(
+                    Task::future(async move {
+                        notification::send_desktop_notification(block_id, &title, &body, urgency, icon).await;
+                    })
+                    .discard(),
+                );
+            }
+        }
+        if let Some(snap) = &self.snapshot {
+            let reminders = self.reminder_tracker.evaluate(
+                snap.status.now,
+                &self.reminder_timezone,
+                &snap.blocks,
+                self.settings.block_start_reminders_enabled,
+                self.settings.block_start_reminder_lead_minutes,
+            );
+            for reminder in reminders {
+                let BlockStartReminder { block_id, title, body, .. } = reminder;
+                tasks.push(
+                    Task::future(async move {
+                        notification::send_desktop_notification(
+                            block_id,
+                            &title,
+                            &body,
+                            Urgency::Normal,
+                            REMINDER_ICON,
+                        )
+                        .await;
+                    })
+                    .discard(),
+                );
+            }
+        }
+        tasks.push(self.sync_tray_task());
+        Task::batch(tasks)
     }
 
     fn update_subsystems(&mut self, message: Message) -> Task<Message> {
@@ -1636,7 +1660,38 @@ impl BastionApp {
                 self.settings.live_tray_eye_status = *enabled;
                 Some(*enabled)
             }
+            Message::ToggleBlockStartReminders(enabled) => {
+                self.settings.block_start_reminders_enabled = *enabled;
+                None
+            }
+            Message::SelectBlockReminderLead(minutes) => {
+                if is_valid_block_start_reminder_lead(*minutes) {
+                    self.set_block_reminder_lead(*minutes);
+                }
+                None
+            }
             _ => None,
+        }
+    }
+
+    fn set_block_reminder_lead(&mut self, minutes: u32) {
+        self.settings.block_start_reminder_lead_minutes = minutes;
+        self.block_reminder_lead_input = minutes.to_string();
+        self.block_reminder_lead_error = None;
+    }
+
+    /// Validates the custom reminder lead input, updating settings on success or the inline
+    /// error on failure while keeping the previous saved value.
+    pub fn submit_block_reminder_lead(&mut self) -> Result<u32, String> {
+        match parse_block_start_reminder_lead(&self.block_reminder_lead_input) {
+            Ok(minutes) => {
+                self.set_block_reminder_lead(minutes);
+                Ok(minutes)
+            }
+            Err(err) => {
+                self.block_reminder_lead_error = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
@@ -2698,7 +2753,9 @@ fn main_window_settings(scale_factor: f32) -> window::Settings {
 
 #[cfg(test)]
 mod tests {
-    use bastion_core::schedule::{TimeSlot, Weekday};
+    use std::fs;
+
+    use bastion_core::schedule::{TimeSlot, Weekday, parse_slots};
     use bastion_ipc::{
         AppEnforcerStatus, BrowserEnforcerStatus, ClockGuardStatus, DaemonStatus, PROTOCOL_VERSION,
         SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
@@ -2706,6 +2763,7 @@ mod tests {
     use bastion_platform::{NoopWindowTracker, PlatformError};
 
     use super::*;
+    use crate::settings::BLOCK_START_REMINDER_LEAD_ERROR;
 
     #[derive(Debug)]
     struct ActiveMockWindowTracker;
@@ -2754,6 +2812,10 @@ mod tests {
             banner_seq: 0,
             allowance_warnings: AllowanceWarningTracker::new(DEFAULT_ALLOWANCE_WARNING_THRESHOLDS_SECS.to_vec()),
             settings: GuiSettings::default(),
+            reminder_tracker: ReminderTracker::ephemeral(),
+            reminder_timezone: TimeZone::fixed(jiff::tz::offset(0)),
+            block_reminder_lead_input: "5".to_owned(),
+            block_reminder_lead_error: None,
         }
     }
 
@@ -4126,5 +4188,139 @@ mod tests {
 
         let err_min = parse_optional_duration_secs("Allowance", "120s", 60).unwrap_err();
         assert_eq!(err_min, "Allowance must be between 1s and 1m (60s)");
+    }
+
+    #[test]
+    fn settings_block_reminder_controls_update_state_and_validate() {
+        let mut app = test_app();
+        assert!(app.settings.block_start_reminders_enabled);
+        assert_eq!(app.settings.block_start_reminder_lead_minutes, 5);
+        assert_eq!(app.block_reminder_lead_input, "5");
+
+        assert_eq!(app.apply_settings_state(&Message::ToggleBlockStartReminders(false)), None);
+        assert!(!app.settings.block_start_reminders_enabled);
+
+        assert_eq!(app.apply_settings_state(&Message::SelectBlockReminderLead(15)), None);
+        assert_eq!(app.settings.block_start_reminder_lead_minutes, 15);
+        assert_eq!(app.block_reminder_lead_input, "15");
+        app.block_reminder_lead_error = Some("stale".to_owned());
+        assert_eq!(app.apply_settings_state(&Message::SelectBlockReminderLead(30)), None);
+        assert_eq!(app.settings.block_start_reminder_lead_minutes, 30);
+        assert_eq!(app.block_reminder_lead_input, "30");
+        assert_eq!(app.block_reminder_lead_error, None);
+
+        app.block_reminder_lead_input = " 7 ".to_owned();
+        assert_eq!(app.submit_block_reminder_lead(), Ok(7));
+        assert_eq!(app.settings.block_start_reminder_lead_minutes, 7);
+        assert_eq!(app.block_reminder_lead_input, "7");
+        assert_eq!(app.block_reminder_lead_error, None);
+
+        for input in ["0", "1441", "", "   ", "abc", "-5", "7.5"] {
+            app.block_reminder_lead_input = input.to_owned();
+            assert_eq!(
+                app.submit_block_reminder_lead(),
+                Err(BLOCK_START_REMINDER_LEAD_ERROR.to_owned()),
+                "input {input:?}"
+            );
+            assert_eq!(app.settings.block_start_reminder_lead_minutes, 7);
+            assert_eq!(app.block_reminder_lead_error.as_deref(), Some(BLOCK_START_REMINDER_LEAD_ERROR));
+            assert_eq!(app.block_reminder_lead_input, input);
+        }
+
+        let _ = app.update(Message::BlockReminderLeadInputChanged("9".to_owned()));
+        assert_eq!(app.block_reminder_lead_error, None);
+        assert_eq!(app.block_reminder_lead_input, "9");
+        assert_eq!(app.settings.block_start_reminder_lead_minutes, 7);
+    }
+
+    #[test]
+    fn allowance_notification_preserves_urgency_icon_and_text() {
+        let id = Uuid::from_u128(106);
+        let warning = |threshold_secs, remaining_secs| AllowanceWarning {
+            block_id: id,
+            block_name: "Social".to_owned(),
+            date: "2026-12-20".to_owned(),
+            threshold_secs,
+            remaining_secs,
+        };
+
+        let (title, body, urgency, icon) = allowance_notification(&warning(300, 300));
+        assert_eq!(title, "Bastion: Social (5 min left)");
+        assert_eq!(body, "Social has 5 min of allowance remaining before blocking starts.");
+        assert_eq!(urgency, Urgency::Normal);
+        assert_eq!(icon, ALLOWANCE_ICON);
+        assert_eq!(
+            notification::linux_notify_args(&title, &body, urgency, icon),
+            vec![
+                "--app-name=Bastion",
+                "--urgency=normal",
+                "--icon=dialog-warning",
+                "--",
+                "Bastion: Social (5 min left)",
+                "Social has 5 min of allowance remaining before blocking starts.",
+            ]
+        );
+
+        let (title, body, urgency, icon) = allowance_notification(&warning(60, 60));
+        assert_eq!(title, "Bastion: Social (1 min left)");
+        assert_eq!(body, "Social has 1 min of allowance remaining before blocking starts.");
+        assert_eq!(urgency, Urgency::Critical);
+        assert_eq!(icon, ALLOWANCE_ICON);
+        assert_eq!(
+            notification::linux_notify_args(&title, &body, urgency, icon),
+            vec![
+                "--app-name=Bastion",
+                "--urgency=critical",
+                "--icon=dialog-warning",
+                "--",
+                "Bastion: Social (1 min left)",
+                "Social has 1 min of allowance remaining before blocking starts.",
+            ]
+        );
+    }
+
+    #[test]
+    fn snapshot_evaluates_block_reminders_once_and_respects_settings() {
+        let tz = TimeZone::fixed(jiff::tz::offset(0));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bastion").join("reminder-state.json");
+        let mut app = test_app();
+        app.reminder_timezone = tz.clone();
+        app.reminder_tracker = ReminderTracker::load_from(path.clone());
+
+        let mut status = sample_status(1, 0, 0);
+        status.now = jiff::civil::date(2026, 12, 14).at(8, 55, 0, 0).to_zoned_datetime(tz.clone()).unwrap().timestamp();
+        let mut focus = sample_block(Uuid::from_u128(501), "Focus", LockInfo::None, false, false);
+        focus.settings.schedule = Schedule::Weekly(parse_slots("mon 09:00-10:00").unwrap());
+        let snapshot = DaemonSnapshot { status, blocks: vec![focus] };
+
+        let _ = app.update(Message::SnapshotLoaded(Ok(snapshot.clone())));
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("state written")).expect("valid state json");
+        assert_eq!(state["fired"].as_array().map(Vec::len), Some(1));
+
+        let _ = app.update(Message::SnapshotLoaded(Ok(snapshot.clone())));
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("state written")).expect("valid state json");
+        assert_eq!(state["fired"].as_array().map(Vec::len), Some(1));
+
+        let path_off = dir.path().join("bastion").join("reminder-state-off.json");
+        app.reminder_tracker = ReminderTracker::load_from(path_off.clone());
+        app.settings.block_start_reminders_enabled = false;
+        let mut disabled_snapshot = snapshot.clone();
+        disabled_snapshot.status.now =
+            jiff::civil::date(2026, 12, 14).at(8, 56, 0, 0).to_zoned_datetime(tz.clone()).unwrap().timestamp();
+        disabled_snapshot.blocks[0].settings.schedule = Schedule::Weekly(parse_slots("mon 09:01-10:00").unwrap());
+        let _ = app.update(Message::SnapshotLoaded(Ok(disabled_snapshot.clone())));
+        assert!(!path_off.exists(), "reminders off must not persist a key");
+
+        app.settings.block_start_reminders_enabled = true;
+        let _ = app.update(Message::SnapshotLoaded(Ok(disabled_snapshot)));
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path_off).expect("state written")).expect("valid state json");
+        assert_eq!(
+            state["fired"][0]["start"],
+            jiff::civil::date(2026, 12, 14).at(9, 1, 0, 0).to_zoned_datetime(tz).unwrap().timestamp().as_second()
+        );
     }
 }

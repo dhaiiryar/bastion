@@ -3,6 +3,8 @@
 pub mod app;
 pub mod icon;
 pub mod ipc_client;
+pub mod notification;
+pub mod reminder;
 pub mod schedule_grid;
 pub mod settings;
 pub mod single_instance;

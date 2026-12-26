@@ -1,6 +1,6 @@
-//! Appearance, tray icon behavior, and daemon connection settings view.
+//! Appearance, tray icon behavior, block reminders, and daemon connection settings view.
 
-use iced::widget::{button, checkbox, column, container, row, rule, space, text};
+use iced::widget::{button, checkbox, column, container, row, rule, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use super::{page_header, pill_badge};
@@ -12,7 +12,11 @@ use crate::theme::{self, Palette};
 pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let p = app.palette();
     let header = row![
-        page_header(p, "Settings", Some("Appearance, tray icon behavior, and daemon connection details.".to_owned()),),
+        page_header(
+            p,
+            "Settings",
+            Some("Appearance, tray icon behavior, block reminders, and daemon connection details.".to_owned()),
+        ),
         pill_badge("Saved locally", p.ok),
     ]
     .spacing(16)
@@ -23,6 +27,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         view_theme_section(app, p),
         view_display_scale_section(app, p),
         view_icon_tray_section(app, p),
+        view_block_reminders_section(app, p),
         view_daemon_section(app, p),
     ]
     .spacing(22)
@@ -164,6 +169,84 @@ fn view_icon_tray_section(app: &BastionApp, p: Palette) -> Element<'_, Message> 
         .width(Length::Fill)
         .padding([16, 18])
         .style(theme::list_container_style(p));
+
+    column![section_head, group].spacing(10).width(Length::Fill).into()
+}
+
+fn view_block_reminders_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = text("BLOCK REMINDERS").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted);
+
+    let enabled_row =
+        column![
+        checkbox(app.settings.block_start_reminders_enabled)
+            .label("Remind me before a scheduled block starts")
+            .on_toggle(Message::ToggleBlockStartReminders)
+            .style(theme::checkbox_style(p)),
+        text("Sends one desktop notification before each enabled weekly block starts. The desktop app must be running.")
+            .size(12)
+            .color(p.text_muted),
+    ]
+        .spacing(4);
+
+    let mut preset_buttons = row![].spacing(2).align_y(Alignment::Center);
+    for minutes in [5_u32, 15, 30, 60] {
+        let active = app.settings.block_start_reminder_lead_minutes == minutes;
+        preset_buttons = preset_buttons.push(
+            button(text(format!("{minutes} min")).size(12).font(theme::FONT_MEDIUM))
+                .padding([6, 12])
+                .style(theme::segmented_button_style(p, active))
+                .on_press(Message::SelectBlockReminderLead(minutes)),
+        );
+    }
+    let presets = container(preset_buttons).padding(3).style(theme::card_style(p));
+
+    let lead_row = row![
+        column![
+            text("Lead time").size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            text("Any whole number from 1 to 1440 minutes; preset buttons fill the same value.")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        presets,
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    let custom_input = text_input("5", &app.block_reminder_lead_input)
+        .on_input(Message::BlockReminderLeadInputChanged)
+        .on_submit(Message::BlockReminderLeadSubmitted)
+        .padding([7, 10])
+        .style(theme::input_style(p))
+        .width(96);
+
+    let apply_button = button(text("Apply").size(12).font(theme::FONT_MEDIUM))
+        .padding([7, 13])
+        .style(theme::secondary_button_style(p))
+        .on_press(Message::BlockReminderLeadSubmitted);
+
+    let mut custom_col = column![
+        row![
+            text("Custom").size(12).font(theme::FONT_MEDIUM).color(p.text_secondary),
+            custom_input,
+            text("min").size(12).color(p.text_secondary),
+            apply_button,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    ]
+    .spacing(4);
+    if let Some(err) = &app.block_reminder_lead_error {
+        custom_col = custom_col.push(text(err).size(12).color(p.danger));
+    }
+
+    let group = container(
+        column![enabled_row, rule::horizontal(1).style(theme::rule_style(p)), lead_row, custom_col].spacing(14),
+    )
+    .width(Length::Fill)
+    .padding([16, 18])
+    .style(theme::list_container_style(p));
 
     column![section_head, group].spacing(10).width(Length::Fill).into()
 }
