@@ -9,8 +9,11 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
+use jiff::Timestamp;
 use jiff::civil::DateTime;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 pub const MINUTES_PER_DAY: u16 = 24 * 60;
@@ -186,6 +189,35 @@ impl Schedule {
         }
     }
 
+    /// Returns the first instant in `(now, now + lead]` where this schedule becomes active.
+    ///
+    /// Only actual whole-minute boundaries are evaluated, using the local civil datetime in
+    /// `tz` for [`Self::is_active`]. Scanning instants rather than civil minutes handles DST:
+    /// a skipped local start fires at the first observed active boundary, while a start in a
+    /// repeated hour becomes active again on the repeated occurrence. Adjacent and overlapping
+    /// slots form one active interval, and `Always` never transitions.
+    pub fn next_start_within(&self, now: Timestamp, tz: &TimeZone, lead: Duration) -> Option<Timestamp> {
+        if matches!(self, Self::Always) {
+            return None;
+        }
+        let end = now.checked_add(lead).ok()?;
+        // Modern UTC offsets are whole minutes, so Unix minute boundaries are exactly the
+        // civil minute boundaries a weekly schedule can change on.
+        let floor_secs = now.as_second() - now.as_second().rem_euclid(60);
+        let floor = Timestamp::from_second(floor_secs).ok()?;
+        let mut boundary = floor.checked_add(Duration::from_secs(60)).ok()?;
+        let mut prev_active = self.is_active(floor.to_zoned_datetime(tz.clone()).datetime());
+        while boundary <= end {
+            let active = self.is_active(boundary.to_zoned_datetime(tz.clone()).datetime());
+            if !prev_active && active {
+                return Some(boundary);
+            }
+            prev_active = active;
+            boundary = boundary.checked_add(Duration::from_secs(60)).ok()?;
+        }
+        None
+    }
+
     /// Whether every minute active under `other` is also active under `self`.
     pub fn covers(&self, other: &Self) -> bool {
         match (self, other) {
@@ -310,6 +342,10 @@ mod tests {
         Schedule::Weekly(parse_slots(spec).unwrap())
     }
 
+    fn weekly_slots(specs: &[&str]) -> Schedule {
+        Schedule::Weekly(specs.iter().flat_map(|spec| parse_slots(spec).unwrap()).collect())
+    }
+
     #[test]
     fn weekday_conversion_and_parsing() {
         assert_eq!(Weekday::from(at(0, 0, 0).weekday()), Weekday::Mon);
@@ -420,5 +456,149 @@ mod tests {
     fn display() {
         assert_eq!(weekly("sat 22:00-02:30").to_string(), "sat 22:00-02:30");
         assert_eq!(Schedule::Always.to_string(), "always");
+    }
+
+    fn utc() -> TimeZone {
+        TimeZone::fixed(jiff::tz::offset(0))
+    }
+
+    fn ts(date: jiff::civil::Date, hour: i8, minute: i8, second: i8) -> Timestamp {
+        date.at(hour, minute, second, 0).to_zoned_datetime(utc()).unwrap().timestamp()
+    }
+
+    #[test]
+    fn next_start_within_matches_exact_lead_boundary_and_rejects_one_second_outside() {
+        let s = weekly("mon 09:00-10:00");
+        let start = ts(date(2026, 12, 14), 9, 0, 0);
+
+        // At exactly five minutes of lead the window endpoint includes the start.
+        let now = ts(date(2026, 12, 14), 8, 55, 0);
+        assert_eq!(s.next_start_within(now, &utc(), Duration::from_secs(300)), Some(start));
+
+        // One second later, the same start lies one second past now + lead.
+        let now = ts(date(2026, 12, 14), 8, 54, 59);
+        assert_eq!(s.next_start_within(now, &utc(), Duration::from_secs(300)), None);
+
+        // Zero lead never scans a boundary.
+        assert_eq!(s.next_start_within(start, &utc(), Duration::ZERO), None);
+        assert_eq!(Schedule::Always.next_start_within(now, &utc(), Duration::from_secs(3600)), None);
+    }
+
+    #[test]
+    fn next_start_within_ignores_starts_at_or_before_now() {
+        let s = weekly("mon 09:00-10:00");
+        let start = ts(date(2026, 12, 14), 9, 0, 0);
+        assert_eq!(s.next_start_within(start, &utc(), Duration::from_secs(300)), None);
+        let inside = ts(date(2026, 12, 14), 9, 30, 0);
+        assert_eq!(s.next_start_within(inside, &utc(), Duration::from_secs(300)), None);
+        let next_week_start = ts(date(2026, 12, 21), 9, 0, 0);
+        assert_eq!(s.next_start_within(inside, &utc(), Duration::from_secs(7 * 86_400)), Some(next_week_start));
+    }
+
+    #[test]
+    fn next_start_within_merges_adjacent_and_overlapping_slots() {
+        let adjacent = weekly_slots(&["mon 09:00-10:00", "mon 10:00-11:00"]);
+        let nine = ts(date(2026, 12, 14), 9, 0, 0);
+        let now = ts(date(2026, 12, 14), 8, 55, 0);
+        assert_eq!(adjacent.next_start_within(now, &utc(), Duration::from_secs(300)), Some(nine));
+        // Still active through the join, so no second transition at 10:00.
+        let inside = ts(date(2026, 12, 14), 9, 55, 0);
+        assert_eq!(adjacent.next_start_within(inside, &utc(), Duration::from_secs(3600)), None);
+
+        let overlapping = weekly_slots(&["mon 09:00-10:00", "mon 09:30-11:00"]);
+        assert_eq!(overlapping.next_start_within(now, &utc(), Duration::from_secs(300)), Some(nine));
+        assert_eq!(overlapping.next_start_within(inside, &utc(), Duration::from_secs(3600)), None);
+
+        // Adjacent slots meeting across midnight also form one interval.
+        let midnight_join = weekly_slots(&["mon 22:00-24:00", "tue 00:00-02:00"]);
+        let late = ts(date(2026, 12, 14), 23, 55, 0);
+        assert_eq!(midnight_join.next_start_within(late, &utc(), Duration::from_secs(3600)), None);
+        let evening = ts(date(2026, 12, 14), 21, 55, 0);
+        assert_eq!(
+            midnight_join.next_start_within(evening, &utc(), Duration::from_secs(300)),
+            Some(ts(date(2026, 12, 14), 22, 0, 0))
+        );
+    }
+
+    #[test]
+    fn next_start_within_handles_overnight_multiple_slots_and_week_rollover() {
+        let overnight = weekly("fri 22:00-06:00");
+        let fri_evening = ts(date(2026, 12, 18), 21, 55, 0);
+        assert_eq!(
+            overnight.next_start_within(fri_evening, &utc(), Duration::from_secs(300)),
+            Some(ts(date(2026, 12, 18), 22, 0, 0))
+        );
+        let sat_early = ts(date(2026, 12, 19), 5, 55, 0);
+        assert_eq!(overnight.next_start_within(sat_early, &utc(), Duration::from_secs(600)), None);
+        let sat_evening = ts(date(2026, 12, 19), 21, 55, 0);
+        assert_eq!(overnight.next_start_within(sat_evening, &utc(), Duration::from_secs(300)), None);
+
+        let multi = weekly_slots(&["mon 09:00-10:00", "mon 14:00-15:00"]);
+        let morning = ts(date(2026, 12, 14), 8, 55, 0);
+        assert_eq!(
+            multi.next_start_within(morning, &utc(), Duration::from_secs(300)),
+            Some(ts(date(2026, 12, 14), 9, 0, 0))
+        );
+        let after_morning = ts(date(2026, 12, 14), 9, 30, 0);
+        assert_eq!(
+            multi.next_start_within(after_morning, &utc(), Duration::from_secs(5 * 3600)),
+            Some(ts(date(2026, 12, 14), 14, 0, 0))
+        );
+
+        // Sunday night rolls into Monday, and the next week's Monday start is reachable.
+        let sunday_night = weekly("sun 23:00-01:00");
+        let sun_evening = ts(date(2026, 12, 20), 22, 55, 0);
+        assert_eq!(
+            sunday_night.next_start_within(sun_evening, &utc(), Duration::from_secs(300)),
+            Some(ts(date(2026, 12, 20), 23, 0, 0))
+        );
+        let monday_work = weekly("mon 09:00-17:00");
+        let sunday_late = ts(date(2026, 12, 20), 23, 55, 0);
+        assert_eq!(
+            monday_work.next_start_within(sunday_late, &utc(), Duration::from_secs(9 * 3600 + 300)),
+            Some(ts(date(2026, 12, 21), 9, 0, 0))
+        );
+        assert_eq!(monday_work.next_start_within(sunday_late, &utc(), Duration::from_secs(9 * 3600 + 299)), None);
+    }
+
+    #[test]
+    fn next_start_within_handles_dst_skipped_hour() {
+        // America/New_York spring-forward: 2026-03-08 02:00-02:59 local does not exist.
+        let tz = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let s = weekly("sun 02:30-03:30");
+        let before = date(2026, 3, 8).at(1, 55, 0, 0).to_zoned_datetime(tz.clone()).unwrap().timestamp();
+        let got = s.next_start_within(before, &tz, Duration::from_secs(35 * 60)).expect("transition");
+        let got_local = got.to_zoned_datetime(tz.clone());
+        assert_eq!(got_local.datetime(), date(2026, 3, 8).at(3, 0, 0, 0));
+        assert_eq!(got, date(2026, 3, 8).at(3, 0, 0, 0).to_zoned_datetime(tz).unwrap().timestamp());
+    }
+
+    #[test]
+    fn next_start_within_handles_dst_repeated_hour() {
+        // America/New_York fall-back: 2026-11-01 01:00-01:59 local occurs twice.
+        // 05:30 UTC is the first 01:30 (EDT); 06:30 UTC is the repeated 01:30 (EST).
+        let tz = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let s = weekly("sun 01:30-02:30");
+        let first_start = Timestamp::from_second(1_793_511_000).unwrap(); // 2026-11-01T05:30:00Z
+        let second_start = Timestamp::from_second(1_793_514_600).unwrap(); // 2026-11-01T06:30:00Z
+        assert_eq!(first_start.to_zoned_datetime(tz.clone()).datetime(), date(2026, 11, 1).at(1, 30, 0, 0));
+        assert_eq!(second_start.to_zoned_datetime(tz.clone()).datetime(), date(2026, 11, 1).at(1, 30, 0, 0));
+
+        let before_first = Timestamp::from_second(1_793_510_400).unwrap(); // 05:20 UTC, 01:20 EDT
+        assert_eq!(s.next_start_within(before_first, &tz, Duration::from_secs(20 * 60)), Some(first_start));
+
+        let between = Timestamp::from_second(1_793_511_800).unwrap(); // 05:40 UTC, 01:40 EDT
+        // At 06:00 UTC the repeated hour starts at 01:00 and the schedule is inactive, so
+        // the next inactive-to-active transition is the repeated 01:30.
+        assert_eq!(s.next_start_within(between, &tz, Duration::from_secs(20 * 60)), None);
+        assert_eq!(s.next_start_within(between, &tz, Duration::from_secs(60 * 60)), Some(second_start));
+
+        // A schedule that is only active in the first half of the repeated hour re-arms at 01:00 EST.
+        let narrow = weekly("sun 01:00-01:30");
+        let after_first_half = Timestamp::from_second(1_793_511_600).unwrap(); // 05:30 UTC, 01:30 EDT
+        assert_eq!(
+            narrow.next_start_within(after_first_half, &tz, Duration::from_secs(45 * 60)),
+            Some(Timestamp::from_second(1_793_512_800).unwrap())
+        );
     }
 }
