@@ -283,6 +283,16 @@ pub fn badge_style(color: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Warning tile/panel style tinted with `color` (10% fill, 30% border).
+pub fn warning_tile_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        text_color: Some(color),
+        background: Some(Background::Color(with_alpha(color, 0.10))),
+        border: Border { color: with_alpha(color, 0.30), width: 1.0, radius: Radius::from(8.0) },
+        ..container::Style::default()
+    }
+}
+
 /// Sidebar navigation button style reflecting active selection.
 pub fn nav_button_style(p: Palette, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {

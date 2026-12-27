@@ -12,9 +12,9 @@ use bastion_core::{
 };
 use bastion_ipc::{
     AppAllowanceTrackingMode, AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus,
-    BrowserHeartbeatInfo, Client, ClientProof, ClockGuardStatus, DaemonStatus, FrozenStatus, LockInfo, LockSpec,
-    Request, Response, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus,
-    WindowTrackerStatus,
+    BrowserExtensionPrompt, BrowserHeartbeatInfo, Client, ClientProof, ClockGuardStatus, DaemonStatus, FrozenStatus,
+    LockInfo, LockSpec, Request, Response, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind,
+    WebEnforcerStatus, WindowTrackerStatus,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::Timestamp;
@@ -887,6 +887,9 @@ fn format_status(status: &DaemonStatus) -> String {
     for hb in &status.browser_enforcer.active_heartbeats {
         lines.push(format!("  heartbeat: {}", format_browser_heartbeat(hb)));
     }
+    for prompt in &status.browser_enforcer.extension_prompts {
+        lines.push(format!("  prompt:    {}", format_extension_prompt(prompt)));
+    }
     lines.push(format!("app:     {}", format_app_enforcer(&status.app_enforcer)));
     lines.push(format!("clock:   {}", format_clock_guard(&status.clock_guard)));
     lines.push(format!("tamper:  {}", format_tamper_guard(&status.tamper_guard)));
@@ -1068,7 +1071,30 @@ fn format_browser_enforcer(browser: &BrowserEnforcerStatus) -> String {
 
 fn format_browser_heartbeat(hb: &BrowserHeartbeatInfo) -> String {
     let health = if hb.healthy { "healthy" } else { "stale" };
-    format!("{} v{} (age {}s, {health})", hb.browser, hb.extension_version, hb.age_secs)
+    match &hb.profile_id {
+        Some(profile) => {
+            format!("{} v{} [profile {}] (age {}s, {health})", hb.browser, hb.extension_version, profile, hb.age_secs)
+        }
+        None => format!("{} v{} (age {}s, {health})", hb.browser, hb.extension_version, hb.age_secs),
+    }
+}
+
+fn format_extension_prompt(prompt: &BrowserExtensionPrompt) -> String {
+    let mut parts = vec![
+        format!("{} extension {}", prompt.browser, prompt.state),
+        format!("remaining={}s", prompt.grace_remaining_secs),
+        format!("total={}s", prompt.grace_total_secs),
+    ];
+    if prompt.locked_block_active {
+        parts.push("locked".to_owned());
+    }
+    if !prompt.profiles.is_empty() {
+        parts.push(format!("profiles=[{}]", prompt.profiles.join(", ")));
+    }
+    if let Some(age) = prompt.heartbeat_age_secs {
+        parts.push(format!("heartbeat_age={age}s"));
+    }
+    parts.join(", ")
 }
 
 fn format_web_enforcer(web: &WebEnforcerStatus) -> String {
@@ -1402,9 +1428,11 @@ mod tests {
             active_heartbeats: vec![BrowserHeartbeatInfo {
                 browser: BrowserKind::Chrome,
                 extension_version: "0.1.0".to_owned(),
+                profile_id: None,
                 age_secs: 3,
                 healthy: true,
             }],
+            extension_prompts: Vec::new(),
             detail: Some("policies installed".to_owned()),
         };
         assert_eq!(
@@ -1415,10 +1443,39 @@ mod tests {
         let stale = BrowserHeartbeatInfo {
             browser: BrowserKind::Firefox,
             extension_version: "0.2.0".to_owned(),
+            profile_id: Some("Profile 1".to_owned()),
             age_secs: 20,
             healthy: false,
         };
-        assert_eq!(format_browser_heartbeat(&stale), "firefox v0.2.0 (age 20s, stale)");
+        assert_eq!(format_browser_heartbeat(&stale), "firefox v0.2.0 [profile Profile 1] (age 20s, stale)");
+
+        let prompt = BrowserExtensionPrompt {
+            browser: BrowserKind::Chrome,
+            state: bastion_ipc::ExtensionPromptState::Missing,
+            ever_connected: false,
+            grace_total_secs: 300,
+            grace_remaining_secs: 298,
+            deadline_at_secs: Some(1_800_000_000),
+            locked_block_active: true,
+            heartbeat_age_secs: None,
+            profiles: Vec::new(),
+        };
+        assert_eq!(format_extension_prompt(&prompt), "chrome extension missing, remaining=298s, total=300s, locked");
+        let disabled = BrowserExtensionPrompt {
+            browser: BrowserKind::Firefox,
+            state: bastion_ipc::ExtensionPromptState::Disabled,
+            ever_connected: true,
+            grace_total_secs: 60,
+            grace_remaining_secs: 59,
+            deadline_at_secs: Some(1_800_000_060),
+            locked_block_active: false,
+            heartbeat_age_secs: Some(16),
+            profiles: vec!["Default".to_owned(), "Profile 1".to_owned()],
+        };
+        assert_eq!(
+            format_extension_prompt(&disabled),
+            "firefox extension disabled, remaining=59s, total=60s, profiles=[Default, Profile 1], heartbeat_age=16s"
+        );
     }
 
     #[test]

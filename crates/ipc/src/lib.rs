@@ -5,9 +5,9 @@ pub mod codec;
 pub mod protocol;
 
 pub use bastion_platform::{
-    ActiveWindow, AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserHeartbeatInfo, BrowserKind,
-    BrowserPolicyStatus, ClockGuardStatus, SessionLockerKind, SessionLockerStatus, TamperGuardStatus, WebEnforcerKind,
-    WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
+    ActiveWindow, AppEnforcerKind, AppEnforcerStatus, BrowserEnforcerStatus, BrowserExtensionPrompt,
+    BrowserHeartbeatInfo, BrowserKind, BrowserPolicyStatus, ClockGuardStatus, ExtensionPromptState, SessionLockerKind,
+    SessionLockerStatus, TamperGuardStatus, WebEnforcerKind, WebEnforcerStatus, WindowTrackerKind, WindowTrackerStatus,
 };
 pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
@@ -121,6 +121,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "comprehensive daemon status serde round-trip and legacy payload test")]
     fn daemon_status_serde_round_trip_and_legacy_defaults() {
         let status = DaemonStatus {
             daemon_version: "0.1.0".to_owned(),
@@ -143,8 +144,20 @@ mod tests {
                 active_heartbeats: vec![BrowserHeartbeatInfo {
                     browser: BrowserKind::Chrome,
                     extension_version: "0.1.0".to_owned(),
+                    profile_id: Some("Default".to_owned()),
                     age_secs: 2,
                     healthy: true,
+                }],
+                extension_prompts: vec![BrowserExtensionPrompt {
+                    browser: BrowserKind::Chrome,
+                    state: ExtensionPromptState::Missing,
+                    ever_connected: false,
+                    grace_total_secs: 300,
+                    grace_remaining_secs: 298,
+                    deadline_at_secs: Some(1_800_000_000),
+                    locked_block_active: true,
+                    heartbeat_age_secs: None,
+                    profiles: Vec::new(),
                 }],
                 detail: Some("browser enforcement active".to_owned()),
             },
@@ -211,6 +224,7 @@ mod tests {
         let legacy_status: DaemonStatus = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_status.web_enforcer, WebEnforcerStatus::default());
         assert_eq!(legacy_status.browser_enforcer, BrowserEnforcerStatus::default());
+        assert_eq!(legacy_status.browser_enforcer.extension_prompts, Vec::new());
         assert_eq!(legacy_status.app_enforcer, AppEnforcerStatus::default());
         assert_eq!(legacy_status.clock_guard, ClockGuardStatus::default());
         assert_eq!(legacy_status.tamper_guard, TamperGuardStatus::default());

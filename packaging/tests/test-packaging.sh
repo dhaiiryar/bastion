@@ -220,6 +220,24 @@ for bin in bastiond bastionctl bastion-nmh bastion-gui libpam_bastion.so; do
     chmod 0755 "$DUMMY_BIN_DIR/$bin"
 done
 
+MACOS_DRY_OUT="$WORK_DIR/macos-install-dry-run.out"
+"$REPO_ROOT/packaging/macos/install-macos.sh" \
+    --dry-run \
+    --bin-dir "$DUMMY_BIN_DIR" \
+    --extension-dir "$REPO_ROOT/extension/dist" > "$MACOS_DRY_OUT"
+for browser in chrome firefox; do
+    [ -f "$REPO_ROOT/extension/dist/${browser}/manifest.json" ] \
+        || fail "missing built ${browser} extension manifest"
+    assert_file_contains "$MACOS_DRY_OUT" "/Library/Application Support/Bastion/extension/${browser}"
+done
+if "$REPO_ROOT/packaging/macos/install-macos.sh" \
+    --dry-run \
+    --bin-dir "$DUMMY_BIN_DIR" \
+    --extension-dir "$WORK_DIR/no-extension" >/dev/null 2>&1; then
+    fail "install-macos.sh accepted a missing extension distribution"
+fi
+pass "macOS installer dry-run copies Chrome and Firefox extension assets to the support directory"
+
 DEB_OUT_DIR="$WORK_DIR/deb-out"
 "$REPO_ROOT/packaging/deb/build-deb.sh" \
     --version "$CARGO_VER" \

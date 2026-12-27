@@ -137,6 +137,43 @@ impl BrowserKind {
             Self::Firefox => "firefox",
         }
     }
+
+    /// Capitalized browser family name shown in prompts and status output.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Chrome => "Chrome",
+            Self::Chromium => "Chromium",
+            Self::Brave => "Brave",
+            Self::Edge => "Edge",
+            Self::Vivaldi => "Vivaldi",
+            Self::Firefox => "Firefox",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+const EXTENSION_INSTALL_ROOT: &str = "/usr/share/bastion/extension";
+#[cfg(target_os = "macos")]
+const EXTENSION_INSTALL_ROOT: &str = "/Library/Application Support/Bastion/extension";
+#[cfg(target_os = "windows")]
+const EXTENSION_INSTALL_ROOT: &str = r"C:\ProgramData\Bastion\extension";
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+const EXTENSION_INSTALL_ROOT: &str = "/usr/share/bastion/extension";
+
+/// Root directory where installers place the unpacked Chrome and Firefox extensions.
+pub fn browser_extension_root() -> PathBuf {
+    PathBuf::from(EXTENSION_INSTALL_ROOT)
+}
+
+/// Installed directory for `browser`'s unpacked extension assets.
+pub fn browser_extension_dir(browser: BrowserKind) -> PathBuf {
+    let folder = match browser {
+        BrowserKind::Firefox => "firefox",
+        BrowserKind::Chrome | BrowserKind::Chromium | BrowserKind::Brave | BrowserKind::Edge | BrowserKind::Vivaldi => {
+            "chrome"
+        }
+    };
+    browser_extension_root().join(folder)
 }
 
 impl fmt::Display for BrowserKind {
@@ -166,8 +203,51 @@ impl FromStr for BrowserKind {
 pub struct BrowserHeartbeatInfo {
     pub browser: BrowserKind,
     pub extension_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     pub age_secs: u64,
     pub healthy: bool,
+}
+
+/// Lifecycle state of a browser extension episode shown to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionPromptState {
+    /// The browser has never connected the extension and the install window is running.
+    Missing,
+    /// A previously connected extension stopped sending heartbeats and the re-enable window is running.
+    Disabled,
+    /// The window elapsed and the browser is closed until the extension connects.
+    Expired,
+}
+
+impl fmt::Display for ExtensionPromptState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("missing"),
+            Self::Disabled => f.write_str("disabled"),
+            Self::Expired => f.write_str("expired"),
+        }
+    }
+}
+
+/// Additive extension prompt reported for one browser family during active website blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserExtensionPrompt {
+    pub browser: BrowserKind,
+    pub state: ExtensionPromptState,
+    pub ever_connected: bool,
+    pub grace_total_secs: u64,
+    pub grace_remaining_secs: u64,
+    /// Wall-clock deadline epoch second for the current episode; stable across polls so clients can
+    /// dedupe notifications and dismissals per episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_secs: Option<i64>,
+    pub locked_block_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
 }
 
 /// Runtime status reported by a [`BrowserPolicyEnforcer`].
@@ -189,6 +269,8 @@ pub struct BrowserEnforcerStatus {
     pub managed_browsers: Vec<BrowserKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_heartbeats: Vec<BrowserHeartbeatInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_prompts: Vec<BrowserExtensionPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -798,6 +880,38 @@ mod tests {
     }
 
     #[test]
+    fn browser_display_names_and_extension_paths_match_platform_layout() {
+        for (kind, name) in [
+            (BrowserKind::Chrome, "Chrome"),
+            (BrowserKind::Chromium, "Chromium"),
+            (BrowserKind::Brave, "Brave"),
+            (BrowserKind::Edge, "Edge"),
+            (BrowserKind::Vivaldi, "Vivaldi"),
+            (BrowserKind::Firefox, "Firefox"),
+        ] {
+            assert_eq!(kind.display_name(), name);
+        }
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(browser_extension_root(), PathBuf::from("/usr/share/bastion/extension"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(browser_extension_root(), PathBuf::from("/Library/Application Support/Bastion/extension"));
+        #[cfg(target_os = "windows")]
+        assert_eq!(browser_extension_root(), PathBuf::from(r"C:\ProgramData\Bastion\extension"));
+
+        for chromium in
+            [BrowserKind::Chrome, BrowserKind::Chromium, BrowserKind::Brave, BrowserKind::Edge, BrowserKind::Vivaldi]
+        {
+            assert_eq!(browser_extension_dir(chromium), browser_extension_root().join("chrome"));
+        }
+        assert_eq!(browser_extension_dir(BrowserKind::Firefox), browser_extension_root().join("firefox"));
+        assert_eq!(
+            browser_extension_dir(BrowserKind::Firefox).join("manifest.json"),
+            browser_extension_root().join("firefox").join("manifest.json")
+        );
+    }
+
+    #[test]
     fn browser_status_and_process_types_serde_round_trip() {
         let policy_default = BrowserPolicyStatus::default();
         let policy_default_json = serde_json::to_value(&policy_default).expect("serialize default BrowserPolicyStatus");
@@ -833,6 +947,7 @@ mod tests {
         let heartbeat = BrowserHeartbeatInfo {
             browser: BrowserKind::Brave,
             extension_version: "0.1.0".to_owned(),
+            profile_id: Some("Default".to_owned()),
             age_secs: 4,
             healthy: true,
         };
@@ -841,17 +956,43 @@ mod tests {
             serde_json::from_str(&hb_json).expect("deserialize BrowserHeartbeatInfo");
         assert_eq!(hb_decoded, heartbeat);
 
+        let prompt = BrowserExtensionPrompt {
+            browser: BrowserKind::Chrome,
+            state: ExtensionPromptState::Missing,
+            ever_connected: false,
+            grace_total_secs: 300,
+            grace_remaining_secs: 298,
+            deadline_at_secs: Some(1_800_000_000),
+            locked_block_active: true,
+            heartbeat_age_secs: None,
+            profiles: Vec::new(),
+        };
         let enforcer_full = BrowserEnforcerStatus {
             policy_active: true,
             heartbeat_enforcement_active: true,
             managed_browsers: vec![BrowserKind::Brave, BrowserKind::Edge],
             active_heartbeats: vec![heartbeat],
+            extension_prompts: vec![prompt],
             detail: Some("enforcing browser extensions".to_owned()),
         };
         let enforcer_full_json = serde_json::to_string(&enforcer_full).expect("serialize full BrowserEnforcerStatus");
         let enforcer_full_decoded: BrowserEnforcerStatus =
             serde_json::from_str(&enforcer_full_json).expect("deserialize full BrowserEnforcerStatus");
         assert_eq!(enforcer_full_decoded, enforcer_full);
+
+        let legacy_enforcer: BrowserEnforcerStatus = serde_json::from_value(serde_json::json!({
+            "policy_active": true,
+            "heartbeat_enforcement_active": true,
+            "active_heartbeats": [{
+                "browser": "chrome",
+                "extension_version": "0.1.0",
+                "age_secs": 2,
+                "healthy": true
+            }]
+        }))
+        .expect("deserialize legacy BrowserEnforcerStatus");
+        assert_eq!(legacy_enforcer.extension_prompts, Vec::new());
+        assert_eq!(legacy_enforcer.active_heartbeats[0].profile_id, None);
 
         let running =
             RunningBrowser { pid: 4242, uid: 1000, browser: BrowserKind::Vivaldi, comm: "vivaldi-bin".to_owned() };

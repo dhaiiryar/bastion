@@ -10,11 +10,12 @@ mod stats;
 mod tester;
 
 use bastion_core::{FrozenMode, RefillPeriod};
-use bastion_ipc::{BlockInfo, LockInfo, SessionLockerKind};
+use bastion_ipc::{BlockInfo, BrowserExtensionPrompt, ExtensionPromptState, LockInfo, SessionLockerKind};
 use iced::widget::{button, column, container, opaque, row, rule, scrollable, space, stack, text};
 use iced::{Alignment, Color, Element, Length};
 
-use crate::app::{Banner, BannerKind, BastionApp, Message, Page};
+use crate::app::{Banner, BannerKind, BastionApp, ExtensionEpisodeKey, Message, Page};
+use crate::extension_prompt;
 use crate::theme::{self, Palette};
 
 /// Renders the full application shell, active page, status banner, and optional modal overlay.
@@ -23,6 +24,9 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
     let sidebar = view_sidebar(app, p);
 
     let mut body = column![].spacing(20).width(Length::Fill);
+    for prompt in app.extension_prompts() {
+        body = body.push(view_extension_warning(prompt, p));
+    }
     if let Some(banner) = &app.banner {
         body = body.push(view_banner(banner, p));
     }
@@ -54,7 +58,46 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         return stack![shell, wrap_modal_backdrop(overlay)].width(Length::Fill).height(Length::Fill).into();
     }
 
+    if let Some(prompt) = app.active_extension_prompt() {
+        let overlay = modals::view_extension_prompt_dialog(prompt, p);
+        return stack![shell, wrap_modal_backdrop(overlay)].width(Length::Fill).height(Length::Fill).into();
+    }
+
     shell
+}
+
+fn view_extension_warning(prompt: &BrowserExtensionPrompt, p: Palette) -> Element<'_, Message> {
+    let accent = if prompt.state == ExtensionPromptState::Expired { p.danger } else { p.warn };
+    let (badge, action) = match prompt.state {
+        ExtensionPromptState::Missing => ("Extension missing", "Install extension"),
+        ExtensionPromptState::Disabled => ("Extension disabled", "Enable extension"),
+        ExtensionPromptState::Expired => ("Browser closed", "Install extension"),
+    };
+    let key = ExtensionEpisodeKey::of(prompt);
+    container(
+        row![
+            pill_badge(badge, accent),
+            column![
+                text(extension_prompt::prompt_title(prompt)).size(13).font(theme::FONT_SEMIBOLD).color(p.text_primary),
+                text(extension_prompt::prompt_body(prompt)).size(12).color(p.text_secondary),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(text(action).size(12).font(theme::FONT_SEMIBOLD))
+                .padding([6, 12])
+                .style(theme::danger_button_style(p))
+                .on_press(Message::ShowExtensionPrompt {
+                    browser: key.browser,
+                    deadline_at_secs: key.deadline_at_secs,
+                }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([10, 14])
+    .style(theme::warning_tile_style(accent))
+    .into()
 }
 
 fn wrap_modal_backdrop(dialog_card: Element<'_, Message>) -> Element<'_, Message> {

@@ -28,6 +28,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         view_display_scale_section(app, p),
         view_icon_tray_section(app, p),
         view_block_reminders_section(app, p),
+        view_extension_prompt_section(app, p),
         view_daemon_section(app, p),
     ]
     .spacing(22)
@@ -247,6 +248,25 @@ fn view_block_reminders_section(app: &BastionApp, p: Palette) -> Element<'_, Mes
     .width(Length::Fill)
     .padding([16, 18])
     .style(theme::list_container_style(p));
+
+    column![section_head, group].spacing(10).width(Length::Fill).into()
+}
+
+fn view_extension_prompt_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = text("BROWSER EXTENSION").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted);
+
+    let enabled_row = column![
+        checkbox(app.settings.show_extension_install_dialog)
+            .label("Show extension install dialog")
+            .on_toggle(Message::ToggleShowExtensionInstallDialog)
+            .style(theme::checkbox_style(p)),
+        text("When a website block is active and a browser does not have the Bastion extension, show a browser-specific dialog with install steps and a countdown. The warning banner and timer stay active when the dialog is hidden.")
+            .size(12)
+            .color(p.text_muted),
+    ]
+    .spacing(4);
+
+    let group = container(enabled_row).width(Length::Fill).padding([16, 18]).style(theme::list_container_style(p));
 
     column![section_head, group].spacing(10).width(Length::Fill).into()
 }

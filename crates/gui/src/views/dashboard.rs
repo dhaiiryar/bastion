@@ -8,6 +8,7 @@ use super::{
     format_frozen_mode, format_remaining_secs, format_session_locker_kind, page_header, view_disconnected_card,
 };
 use crate::app::{BastionApp, Message, Page};
+use crate::extension_prompt;
 use crate::theme::{self, Palette};
 
 /// Renders the Overview dashboard page.
@@ -189,7 +190,7 @@ fn view_subsystem_matrix(
         WebEnforcerKind::DnsWfp => "DNS forwarder + WFP".to_owned(),
         WebEnforcerKind::HostsFallback => "Hosts file fallback".to_owned(),
     };
-    let (browser_detail, browser_active) = browser_summary(status);
+    let (browser_detail, browser_state) = browser_summary(status, p);
     let app_detail = app_enforcer_detail(status);
     let (tracker_detail, tracker_state) =
         if status.app_allowance_tracking_mode == AppAllowanceTrackingMode::ProcFallback {
@@ -232,12 +233,7 @@ fn view_subsystem_matrix(
     let grid = column![
         row![
             subsystem_cell(p, "Web Enforcer", web_detail, active_state(p, status.web_enforcer.active)),
-            subsystem_cell(
-                p,
-                "Browser Extension",
-                browser_detail,
-                if browser_active { ("Synced", p.ok) } else { ("Standby", p.idle) },
-            ),
+            subsystem_cell(p, "Browser Extension", browser_detail, browser_state),
         ]
         .spacing(1),
         rule::horizontal(1).style(theme::rule_style(p)),
@@ -271,7 +267,37 @@ fn view_subsystem_matrix(
         .into()
 }
 
-fn browser_summary(status: &DaemonStatus) -> (String, bool) {
+fn browser_summary(status: &DaemonStatus, p: Palette) -> (String, (&'static str, Color)) {
+    let prompts = &status.browser_enforcer.extension_prompts;
+    if !prompts.is_empty() {
+        let detail = prompts
+            .iter()
+            .map(|prompt| {
+                let browser = prompt.browser.display_name();
+                match prompt.state {
+                    bastion_ipc::ExtensionPromptState::Missing => format!(
+                        "{browser}: install extension · {} left",
+                        extension_prompt::format_countdown(prompt.grace_remaining_secs)
+                    ),
+                    bastion_ipc::ExtensionPromptState::Disabled => format!(
+                        "{browser}: enable extension · {} left",
+                        extension_prompt::format_countdown(prompt.grace_remaining_secs)
+                    ),
+                    bastion_ipc::ExtensionPromptState::Expired => {
+                        format!("{browser}: closed without extension")
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let state = if prompts.iter().any(|prompt| prompt.state == bastion_ipc::ExtensionPromptState::Expired) {
+            ("Closed", p.danger)
+        } else {
+            ("Warning", p.warn)
+        };
+        return (detail, state);
+    }
+
     let hb_count = status.browser_enforcer.active_heartbeats.len();
     let healthy_count = status.browser_enforcer.active_heartbeats.iter().filter(|h| h.healthy).count();
     let detail = if hb_count == 0 {
@@ -279,7 +305,9 @@ fn browser_summary(status: &DaemonStatus) -> (String, bool) {
     } else {
         format!("{healthy_count}/{hb_count} extension heartbeat(s) healthy")
     };
-    (detail, status.browser_enforcer.policy_active || healthy_count > 0)
+    let state =
+        if status.browser_enforcer.policy_active || healthy_count > 0 { ("Synced", p.ok) } else { ("Standby", p.idle) };
+    (detail, state)
 }
 
 fn app_enforcer_detail(status: &DaemonStatus) -> String {
@@ -315,4 +343,77 @@ fn subsystem_cell<'a>(p: Palette, name: &'a str, detail: String, state: (&'stati
     .width(Length::Fill)
     .padding([13, 16])
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use bastion_ipc::{
+        AppAllowanceTrackingMode, AppEnforcerStatus, BrowserEnforcerStatus, BrowserExtensionPrompt, ClockGuardStatus,
+        DaemonStatus, ExtensionPromptState, FrozenStatus, PROTOCOL_VERSION, SessionLockerStatus, TamperGuardStatus,
+        WebEnforcerStatus, WindowTrackerStatus,
+    };
+
+    use super::browser_summary;
+    use crate::settings::ThemePreset;
+    use crate::theme;
+
+    fn status_with_prompt(prompt: BrowserExtensionPrompt) -> DaemonStatus {
+        DaemonStatus {
+            daemon_version: "0.1.0".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            boot_id: "boot-test".to_owned(),
+            now: jiff::Timestamp::UNIX_EPOCH,
+            block_count: 1,
+            active_block_count: 1,
+            locked_block_count: 0,
+            web_enforcer: WebEnforcerStatus::default(),
+            browser_enforcer: BrowserEnforcerStatus {
+                policy_active: true,
+                extension_prompts: vec![prompt],
+                ..BrowserEnforcerStatus::default()
+            },
+            app_enforcer: AppEnforcerStatus::default(),
+            clock_guard: ClockGuardStatus::default(),
+            tamper_guard: TamperGuardStatus::default(),
+            frozen: FrozenStatus::default(),
+            session_locker: SessionLockerStatus::default(),
+            window_tracker: WindowTrackerStatus::default(),
+            app_allowance_tracking_mode: AppAllowanceTrackingMode::ForegroundOnly,
+            active_allowance_count: 0,
+            active_break_count: 0,
+        }
+    }
+
+    fn prompt(state: ExtensionPromptState, remaining: u64) -> BrowserExtensionPrompt {
+        BrowserExtensionPrompt {
+            browser: bastion_platform::BrowserKind::Chrome,
+            state,
+            ever_connected: state != ExtensionPromptState::Missing,
+            grace_total_secs: 300,
+            grace_remaining_secs: remaining,
+            deadline_at_secs: Some(1_800_000_000),
+            locked_block_active: false,
+            heartbeat_age_secs: None,
+            profiles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dashboard_browser_cell_warns_with_browser_name_and_countdown() {
+        let p = theme::palette(ThemePreset::ObsidianEmber);
+        let (missing_detail, missing_state) =
+            browser_summary(&status_with_prompt(prompt(ExtensionPromptState::Missing, 298)), p);
+        assert_eq!(missing_state, ("Warning", p.warn));
+        assert_eq!(missing_detail, "Chrome: install extension · 4:58 left");
+
+        let (disabled_detail, disabled_state) =
+            browser_summary(&status_with_prompt(prompt(ExtensionPromptState::Disabled, 59)), p);
+        assert_eq!(disabled_state, ("Warning", p.warn));
+        assert_eq!(disabled_detail, "Chrome: enable extension · 0:59 left");
+
+        let (expired_detail, expired_state) =
+            browser_summary(&status_with_prompt(prompt(ExtensionPromptState::Expired, 0)), p);
+        assert_eq!(expired_state, ("Closed", p.danger));
+        assert_eq!(expired_detail, "Chrome: closed without extension");
+    }
 }

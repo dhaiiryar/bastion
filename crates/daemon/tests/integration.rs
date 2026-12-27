@@ -28,6 +28,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use uuid::Uuid;
 
 #[allow(dead_code)]
+#[path = "../src/heartbeat.rs"]
+mod heartbeat;
+#[allow(dead_code)]
 #[path = "../src/store.rs"]
 mod store;
 
@@ -744,6 +747,103 @@ async fn browser_enforcer_installs_nmh_manifests_without_managed_policies() {
     assert!(firefox_nmh.exists());
     assert!(!chrome_policy.exists());
     assert!(!firefox_policy.exists());
+}
+
+#[tokio::test]
+async fn browser_without_extension_gets_prompt_then_sigterm_via_synthetic_proc_root() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use bastion_ipc::ExtensionPromptState;
+
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let policy_root = tmp.path().join("policy-root");
+    let proc_root = tmp.path().join("proc");
+    std::fs::create_dir_all(&proc_root).unwrap();
+
+    let mut fake_browser = tokio::process::Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake browser process");
+    let fake_pid = fake_browser.id().expect("fake pid");
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let proc_entry = proc_root.join(fake_pid.to_string());
+    std::fs::create_dir_all(&proc_entry).unwrap();
+    std::fs::write(proc_entry.join("comm"), "chrome\n").unwrap();
+    std::fs::write(proc_entry.join("status"), format!("PPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")).unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-extension-prompt"),
+        [
+            "--browser-enforcer",
+            "enforce",
+            "--browser-policy-root",
+            policy_root.to_str().unwrap(),
+            "--browser-proc-root",
+            proc_root.to_str().unwrap(),
+            "--heartbeat-timeout-secs",
+            "1",
+            "--extension-install-grace-secs",
+            "3",
+            "--heartbeat-check-secs",
+            "1",
+        ],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("extension-window");
+    settings.web_rules = vec!["reddit.com".parse().unwrap()];
+    expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let mut saw_missing = None;
+    for _ in 0..100 {
+        if let Response::Status(status) = client.call(&Request::Status).await.unwrap()
+            && let Some(prompt) =
+                status.browser_enforcer.extension_prompts.iter().find(|p| p.browser == BrowserKind::Chrome)
+            && prompt.state == ExtensionPromptState::Missing
+        {
+            saw_missing = Some(prompt.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let prompt = saw_missing.expect("missing prompt emitted for Chrome");
+    assert_eq!(prompt.grace_total_secs, 3);
+    assert!(prompt.grace_remaining_secs <= 3);
+    assert!(fake_browser.try_wait().unwrap().is_none(), "browser must stay open during the install window");
+
+    let exit = tokio::time::timeout(Duration::from_secs(15), fake_browser.wait())
+        .await
+        .expect("daemon must terminate the browser when the window expires")
+        .expect("wait fake browser");
+    assert_eq!(exit.signal(), Some(15), "expiry sends SIGTERM");
+
+    let mut saw_expired = false;
+    for _ in 0..50 {
+        if let Response::Status(status) = client.call(&Request::Status).await.unwrap()
+            && status.browser_enforcer.extension_prompts.iter().any(|p| {
+                p.browser == BrowserKind::Chrome
+                    && p.state == ExtensionPromptState::Expired
+                    && p.grace_remaining_secs == 0
+            })
+        {
+            saw_expired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw_expired, "expired prompt remains visible after the browser closes");
+
+    drop(client);
+    daemon.stop_gracefully().await;
 }
 
 fn check_app_req(

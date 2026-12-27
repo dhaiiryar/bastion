@@ -121,6 +121,7 @@ pub struct GuiSettings {
     pub allowance_warning_thresholds_secs: Vec<u32>,
     pub block_start_reminders_enabled: bool,
     pub block_start_reminder_lead_minutes: u32,
+    pub show_extension_install_dialog: bool,
 }
 
 impl Default for GuiSettings {
@@ -134,6 +135,7 @@ impl Default for GuiSettings {
             allowance_warning_thresholds_secs: vec![300, 60],
             block_start_reminders_enabled: true,
             block_start_reminder_lead_minutes: DEFAULT_BLOCK_START_REMINDER_LEAD_MINUTES,
+            show_extension_install_dialog: true,
         }
     }
 }
@@ -206,6 +208,7 @@ mod tests {
             allowance_warning_thresholds_secs: vec![600, 120, 30],
             block_start_reminders_enabled: false,
             block_start_reminder_lead_minutes: 7,
+            show_extension_install_dialog: false,
         };
         save_settings_to(&path, &custom).expect("save settings");
         assert_eq!(load_settings_from(&path), custom);
@@ -226,6 +229,7 @@ mod tests {
         assert_eq!(parsed.allowance_warning_thresholds_secs, vec![300, 60]);
         assert!(parsed.block_start_reminders_enabled);
         assert_eq!(parsed.block_start_reminder_lead_minutes, 5);
+        assert!(parsed.show_extension_install_dialog);
 
         let custom = GuiSettings {
             allowance_notifications_enabled: false,

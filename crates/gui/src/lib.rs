@@ -1,6 +1,7 @@
 //! Desktop GUI and system tray client for `bastiond`.
 
 pub mod app;
+pub mod extension_prompt;
 pub mod icon;
 pub mod ipc_client;
 pub mod notification;

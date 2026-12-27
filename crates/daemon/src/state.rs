@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bastion_core::{
     AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, FrozenError, FrozenMode,
-    FrozenSession, Lock, LockError, PolicySnapshot, Proof, RefillPeriod, RuntimeBlockState, UsageKind, check_change,
-    evaluate_break, format_local_date, format_local_week_key, format_session_key, normalize_app_target,
+    FrozenSession, Lock, LockError, Mode, PolicySnapshot, Proof, RefillPeriod, RuntimeBlockState, UsageKind,
+    check_change, evaluate_break, format_local_date, format_local_week_key, format_session_key, normalize_app_target,
     normalize_site_target, rules::normalize_host, validate_date, validate_usage_duration,
 };
 use bastion_ipc::{
@@ -17,15 +17,15 @@ use bastion_ipc::{
     Request, Response, WebUsageTarget,
 };
 use bastion_platform::{
-    ActiveWindow, AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, NoopClockGuard, SessionLockerStatus,
-    TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
+    ActiveWindow, AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, BrowserProcessController, NoopClockGuard,
+    PlatformError, SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
 };
 use jiff::{SignedDuration, Timestamp};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::clock::ClockTracker;
-use crate::heartbeat::{HeartbeatConfig, HeartbeatTracker};
+use crate::heartbeat::{BrowserExtensionState, HeartbeatConfig, HeartbeatTracker};
 use crate::store::Store;
 
 /// Unambiguous ASCII alphabet (excludes `0`, `O`, `1`, `l`, `I`).
@@ -84,6 +84,7 @@ impl DaemonState {
         for block in store.load_all()? {
             blocks.insert(block.id, block);
         }
+        let persisted_extension_states: Vec<BrowserExtensionState> = store.load_browser_extension_states()?;
         let frozen = store.load_frozen_session()?;
         if store.load_clock_anchor()?.is_none() {
             store.save_clock_anchor(&clock.persisted_anchor())?;
@@ -134,7 +135,10 @@ impl DaemonState {
             store,
             boot_id,
             clock,
-            heartbeat: Arc::new(Mutex::new(HeartbeatTracker::new(heartbeat_config))),
+            heartbeat: Arc::new(Mutex::new(HeartbeatTracker::with_persisted(
+                heartbeat_config,
+                persisted_extension_states,
+            ))),
             heartbeat_enforcement_enabled,
             last_external_window_report: None,
             last_proc_fallback_at: None,
@@ -489,8 +493,24 @@ impl DaemonState {
         self.store.save_clock_anchor(&self.clock.persisted_anchor())
     }
 
-    pub fn heartbeat_tracker(&self) -> Arc<Mutex<HeartbeatTracker>> {
-        Arc::clone(&self.heartbeat)
+    /// Evaluates browser extension heartbeats and persisted install/re-enable windows, persists
+    /// any updated episode state, and returns `(uid, browser)` keys signaled on this poll.
+    pub fn evaluate_browser_extensions(
+        &mut self,
+        controller: &dyn BrowserProcessController,
+    ) -> Result<Vec<(u32, BrowserKind)>, PlatformError> {
+        let now_secs = self.effective_now().as_second();
+        let active_web_blocks = self.has_active_web_blocks();
+        let (result, states) = {
+            let mut tracker = self.heartbeat.lock().expect("heartbeat tracker mutex poisoned");
+            let result = tracker.evaluate_and_enforce(now_secs, active_web_blocks, controller);
+            let states = tracker.persisted_states();
+            (result, states)
+        };
+        if let Err(err) = self.store.save_browser_extension_states(&states) {
+            warn!(error = %err, "failed to persist browser extension state");
+        }
+        result
     }
 
     pub fn has_active_web_blocks(&self) -> bool {
@@ -741,10 +761,17 @@ impl DaemonState {
             }
         }
         let heartbeat_enforcement_active = self.heartbeat_enforcement_enabled && self.has_active_web_blocks();
+        let locked_web_block_active = heartbeat_enforcement_active
+            && self.blocks.values().any(|block| {
+                block.is_active(ctx.local)
+                    && (block.settings.mode == Mode::Allowlist || !block.settings.web_rules.is_empty())
+                    && is_block_locked(block, &ctx)
+            });
         let browser_enforcer = self.heartbeat.lock().expect("heartbeat tracker mutex poisoned").status_snapshot(
-            Instant::now(),
+            ctx.now.as_second(),
             browser_policy,
             heartbeat_enforcement_active,
+            locked_web_block_active,
         );
         Response::Status(DaemonStatus {
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -926,18 +953,21 @@ impl DaemonState {
     }
 
     fn handle_browser_heartbeat(
-        &self,
+        &mut self,
         peer_uid: u32,
         browser: BrowserKind,
         extension_version: String,
         profile_id: Option<String>,
     ) -> Response {
         let ctx = self.now_context();
-        let next_heartbeat_secs = {
+        let (next_heartbeat_secs, states) = {
             let mut tracker = self.heartbeat.lock().expect("heartbeat tracker mutex poisoned");
-            tracker.record_heartbeat(Instant::now(), peer_uid, browser, extension_version, profile_id);
-            tracker.recommended_interval_secs()
+            tracker.record_heartbeat(ctx.now.as_second(), peer_uid, browser, extension_version, profile_id);
+            (tracker.recommended_interval_secs(), tracker.persisted_states())
         };
+        if let Err(err) = self.store.save_browser_extension_states(&states) {
+            warn!(error = %err, "failed to persist browser extension heartbeat state");
+        }
         let active_web_blocks = self.has_active_web_blocks();
         let background_allowance_tracking = self.has_background_web_allowance();
         Response::HeartbeatAck {
@@ -1678,10 +1708,10 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use bastion_core::{BlockSettings, BreakConfig, DailyAllowance};
-    use bastion_ipc::{AppEnforcerKind, BrowserKind, Request, Response};
+    use bastion_ipc::{AppEnforcerKind, BrowserKind, ExtensionPromptState, Request, Response};
     use bastion_platform::{
-        AppEnforcerStatus, BrowserPolicyStatus, ClockGuard, SessionLockerKind, SessionLockerStatus, WebEnforcerStatus,
-        WindowTrackerKind,
+        AppEnforcerStatus, BrowserPolicyStatus, BrowserProcessController, ClockGuard, RunningBrowser,
+        SessionLockerKind, SessionLockerStatus, WebEnforcerStatus, WindowTrackerKind,
     };
 
     use super::*;
@@ -2557,6 +2587,171 @@ mod tests {
         assert_eq!(report.total_site_secs, 25);
         assert_eq!(report.sites.len(), 1);
         assert_eq!(report.sites[0].target, "youtube.com");
+    }
+
+    #[derive(Debug, Default)]
+    struct StateBrowserController {
+        running: Vec<(u32, u32, BrowserKind)>,
+        terminated: Mutex<Vec<(u32, bool)>>,
+    }
+
+    impl BrowserProcessController for StateBrowserController {
+        fn list_running_browsers(&self) -> Result<Vec<RunningBrowser>, PlatformError> {
+            Ok(self
+                .running
+                .iter()
+                .map(|&(pid, uid, browser)| RunningBrowser { pid, uid, browser, comm: browser.to_string() })
+                .collect())
+        }
+
+        fn terminate_process(&self, pid: u32, force: bool) -> Result<(), PlatformError> {
+            self.terminated.lock().expect("terminated lock").push((pid, force));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn status_exposes_locked_extension_prompt_and_persists_deadline_across_reload() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("state.db");
+        let base_wall = 1_800_000_000i64;
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-extension".to_owned(), None));
+        let store = Store::open(&db_path).expect("open store");
+        let mut state = DaemonState::load_with_config(
+            store,
+            "boot-extension".to_owned(),
+            Arc::clone(&clock),
+            HeartbeatConfig::default(),
+            true,
+        )
+        .expect("load state");
+        let controller = StateBrowserController {
+            running: vec![(201, 1000, BrowserKind::Chrome)],
+            terminated: Mutex::new(Vec::new()),
+        };
+
+        let mut settings = BlockSettings::new("focus");
+        settings.web_rules = vec!["reddit.com".parse().expect("rule")];
+        let (resp, _) = handle_req(
+            &mut state,
+            Request::CreateBlock { settings: settings.clone(), lock: Some(LockSpec::Timer { duration_secs: 3600 }) },
+        );
+        let Response::Block(locked_block) = resp else {
+            panic!("expected block");
+        };
+
+        // First active poll starts the 15-second startup wait without emitting a prompt.
+        assert_eq!(state.evaluate_browser_extensions(&controller).expect("evaluate t0"), Vec::new());
+        let (resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        assert!(status.browser_enforcer.heartbeat_enforcement_active);
+        assert_eq!(status.browser_enforcer.extension_prompts, Vec::new());
+
+        guard.wall_secs.store(base_wall + 15, Ordering::Release);
+        guard.boottime_secs.store(115, Ordering::Release);
+        assert_eq!(state.evaluate_browser_extensions(&controller).expect("evaluate t+15"), Vec::new());
+        let (resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        assert_eq!(status.browser_enforcer.extension_prompts.len(), 1);
+        let prompt = &status.browser_enforcer.extension_prompts[0];
+        assert_eq!(prompt.browser, BrowserKind::Chrome);
+        assert_eq!(prompt.state, ExtensionPromptState::Missing);
+        assert!(prompt.locked_block_active);
+        assert_eq!(prompt.grace_total_secs, 300);
+        assert_eq!(prompt.grace_remaining_secs, 300);
+        assert!(controller.terminated.lock().expect("terminated lock").is_empty());
+
+        // Locked blocks cannot be disabled while the countdown runs.
+        let mut weakened = settings.clone();
+        weakened.enabled = false;
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: locked_block.id, settings: weakened, lock: None, proof: ClientProof::None },
+        );
+        assert!(!mutated);
+        assert!(matches!(resp, Response::Error { .. }));
+
+        // Reloading the daemon resumes the persisted deadline without extending it.
+        guard.wall_secs.store(base_wall + 45, Ordering::Release);
+        guard.boottime_secs.store(145, Ordering::Release);
+        let reloaded_store = Store::open(&db_path).expect("reopen store");
+        let mut reloaded = DaemonState::load_with_config(
+            reloaded_store,
+            "boot-extension".to_owned(),
+            Arc::clone(&clock),
+            HeartbeatConfig::default(),
+            true,
+        )
+        .expect("reload state");
+        assert_eq!(reloaded.evaluate_browser_extensions(&controller).expect("reloaded evaluate"), Vec::new());
+        let (resp, _) = handle_req(&mut reloaded, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        let prompt = &status.browser_enforcer.extension_prompts[0];
+        assert_eq!(prompt.grace_remaining_secs, 270);
+        assert_eq!(prompt.deadline_at_secs, Some(base_wall + 315));
+        assert!(controller.terminated.lock().expect("terminated lock").is_empty());
+    }
+
+    #[test]
+    fn disabling_unlocked_web_block_hides_extension_prompt_and_stops_enforcement() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let base_wall = 1_800_000_000i64;
+        let guard = Arc::new(MockClockGuard::new(base_wall, 100));
+        let clock =
+            Arc::new(ClockTracker::new(Arc::clone(&guard) as Arc<dyn ClockGuard>, "boot-unlocked".to_owned(), None));
+        let store = Store::open(&dir.path().join("state.db")).expect("open store");
+        let mut state =
+            DaemonState::load_with_config(store, "boot-unlocked".to_owned(), clock, HeartbeatConfig::default(), true)
+                .expect("load state");
+        let controller = StateBrowserController {
+            running: vec![(301, 1000, BrowserKind::Firefox)],
+            terminated: Mutex::new(Vec::new()),
+        };
+        let mut settings = BlockSettings::new("focus");
+        settings.web_rules = vec!["reddit.com".parse().expect("rule")];
+        let (resp, _) = handle_req(&mut state, Request::CreateBlock { settings: settings.clone(), lock: None });
+        let Response::Block(block) = resp else {
+            panic!("expected block");
+        };
+
+        assert_eq!(state.evaluate_browser_extensions(&controller).expect("t0"), Vec::new());
+        guard.wall_secs.store(base_wall + 15, Ordering::Release);
+        guard.boottime_secs.store(115, Ordering::Release);
+        assert_eq!(state.evaluate_browser_extensions(&controller).expect("t+15"), Vec::new());
+        let (resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        assert_eq!(status.browser_enforcer.extension_prompts.len(), 1);
+        assert!(!status.browser_enforcer.extension_prompts[0].locked_block_active);
+
+        let mut disabled = settings;
+        disabled.enabled = false;
+        let (resp, mutated) = handle_req(
+            &mut state,
+            Request::UpdateBlock { id: block.id, settings: disabled, lock: None, proof: ClientProof::None },
+        );
+        assert!(mutated);
+        assert!(matches!(resp, Response::Block(_)));
+        let (resp, _) = handle_req(&mut state, Request::Status);
+        let Response::Status(status) = resp else {
+            panic!("expected status");
+        };
+        assert!(!status.browser_enforcer.heartbeat_enforcement_active);
+        assert_eq!(status.browser_enforcer.extension_prompts, Vec::new());
+
+        guard.wall_secs.store(base_wall + 400, Ordering::Release);
+        guard.boottime_secs.store(500, Ordering::Release);
+        assert_eq!(state.evaluate_browser_extensions(&controller).expect("after disable"), Vec::new());
+        assert!(controller.terminated.lock().expect("terminated lock").is_empty());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use bastion_core::stats::MAX_USAGE_CHUNK_SECS;
@@ -154,13 +154,21 @@ pub(crate) struct Args {
     #[arg(long, env = "BASTIOND_BROWSER_POLICY_ROOT", hide = true)]
     pub(crate) browser_policy_root: Option<PathBuf>,
 
+    /// Override procfs root used for browser process discovery (for testing).
+    #[arg(long, env = "BASTIOND_BROWSER_PROC_ROOT", hide = true)]
+    pub(crate) browser_proc_root: Option<PathBuf>,
+
     /// Heartbeat staleness timeout in seconds.
     #[arg(long, default_value_t = 15, env = "BASTIOND_HEARTBEAT_TIMEOUT_SECS")]
     pub(crate) heartbeat_timeout_secs: u64,
 
-    /// Grace period in seconds before terminating a browser missing a healthy heartbeat.
-    #[arg(long, default_value_t = 10, env = "BASTIOND_HEARTBEAT_GRACE_SECS")]
+    /// Grace period in seconds before terminating a previously connected browser whose heartbeat stopped.
+    #[arg(long, default_value_t = 60, env = "BASTIOND_HEARTBEAT_GRACE_SECS")]
     pub(crate) heartbeat_grace_secs: u64,
+
+    /// First-install window in seconds before terminating a browser that has never connected the extension.
+    #[arg(long, default_value_t = 300, env = "BASTIOND_EXTENSION_INSTALL_GRACE_SECS")]
+    pub(crate) extension_install_grace_secs: u64,
 
     /// Interval in seconds between heartbeat enforcement checks.
     #[arg(long, default_value_t = 2, env = "BASTIOND_HEARTBEAT_CHECK_SECS", hide = true)]
@@ -245,7 +253,6 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         warn!(error = %err, "failed to set initial tamper guard targets");
     }
 
-    let tracker = state.heartbeat_tracker();
     let state = Arc::new(Mutex::new(state));
     let apply_lock = Arc::new(AsyncMutex::new(()));
     let schedule_notify = Arc::new(Notify::new());
@@ -264,7 +271,6 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         &enforcers,
         &apply_lock,
         &schedule_notify,
-        tracker,
         browser_controller,
         tamper_notify,
         clock_jump_notify,
@@ -313,7 +319,6 @@ fn spawn_background_tasks(
     enforcers: &Enforcers,
     apply_lock: &Arc<AsyncMutex<()>>,
     schedule_notify: &Arc<Notify>,
-    tracker: Arc<Mutex<crate::heartbeat::HeartbeatTracker>>,
     browser_controller: Arc<dyn BrowserProcessController>,
     tamper_notify: Arc<Notify>,
     clock_jump_notify: Arc<Notify>,
@@ -335,7 +340,6 @@ fn spawn_background_tasks(
             "heartbeat-enforcer",
             spawn_heartbeat_loop(
                 Arc::clone(state),
-                tracker,
                 browser_controller,
                 shutdown_rx.clone(),
                 Duration::from_secs(args.heartbeat_check_secs.max(1)),
@@ -382,6 +386,7 @@ fn load_daemon_state(
     let heartbeat_config = HeartbeatConfig {
         timeout: Duration::from_secs(args.heartbeat_timeout_secs),
         grace: Duration::from_secs(args.heartbeat_grace_secs),
+        install_grace: Duration::from_secs(args.extension_install_grace_secs),
         recommended_interval_secs: (args.heartbeat_timeout_secs / 3).clamp(1, 30),
         sigkill_delay: Duration::from_secs(2),
     };
@@ -873,7 +878,6 @@ async fn run_proc_allowance_scan(
 
 fn spawn_heartbeat_loop(
     state: Arc<Mutex<DaemonState>>,
-    tracker: Arc<Mutex<crate::heartbeat::HeartbeatTracker>>,
     controller: Arc<dyn BrowserProcessController>,
     mut shutdown_rx: watch::Receiver<bool>,
     check_interval: Duration,
@@ -890,12 +894,11 @@ fn spawn_heartbeat_loop(
                     }
                 }
                 () = tokio::time::sleep(check_interval) => {
-                    let active_web_blocks = state.lock().expect("daemon state mutex poisoned").has_active_web_blocks();
-                    let tracker = Arc::clone(&tracker);
+                    let state = Arc::clone(&state);
                     let controller = Arc::clone(&controller);
                     let res = tokio::task::spawn_blocking(move || {
-                        let mut guard = tracker.lock().expect("heartbeat tracker mutex poisoned");
-                        guard.evaluate_and_enforce(Instant::now(), active_web_blocks, controller.as_ref())
+                        let mut guard = state.lock().expect("daemon state mutex poisoned");
+                        guard.evaluate_browser_extensions(controller.as_ref())
                     })
                     .await;
                     match res {
@@ -985,6 +988,32 @@ mod tests {
         let args = Args::try_parse_from(["bastiond", "--schedule-tick-secs", "5"]).expect("positive tick accepted");
         assert_eq!(args.schedule_tick_secs, NonZeroU64::new(5));
         assert_eq!(next_tick_duration(args.schedule_tick_secs), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn heartbeat_flag_defaults_and_overrides_match_spec() {
+        let defaults = Args::try_parse_from(["bastiond"]).expect("default args");
+        assert_eq!(defaults.heartbeat_timeout_secs, 15);
+        assert_eq!(defaults.heartbeat_grace_secs, 60);
+        assert_eq!(defaults.extension_install_grace_secs, 300);
+        assert_eq!(defaults.heartbeat_check_secs, 2);
+
+        let overridden = Args::try_parse_from([
+            "bastiond",
+            "--heartbeat-timeout-secs",
+            "20",
+            "--heartbeat-grace-secs",
+            "90",
+            "--extension-install-grace-secs",
+            "120",
+            "--heartbeat-check-secs",
+            "3",
+        ])
+        .expect("override args");
+        assert_eq!(overridden.heartbeat_timeout_secs, 20);
+        assert_eq!(overridden.heartbeat_grace_secs, 90);
+        assert_eq!(overridden.extension_install_grace_secs, 120);
+        assert_eq!(overridden.heartbeat_check_secs, 3);
     }
 
     #[test]

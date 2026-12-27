@@ -121,8 +121,11 @@ mod imp {
         Arc::new(LinuxBrowserPolicyEnforcer::new(config))
     }
 
-    pub(super) fn browser_process_controller() -> Arc<dyn BrowserProcessController> {
-        Arc::new(ProcfsBrowserController::new())
+    pub(super) fn browser_process_controller(args: &Args) -> Arc<dyn BrowserProcessController> {
+        match &args.browser_proc_root {
+            Some(root) => Arc::new(ProcfsBrowserController::with_proc_root(root)),
+            None => Arc::new(ProcfsBrowserController::new()),
+        }
     }
 
     pub(super) async fn init_app_enforcer(
@@ -423,7 +426,7 @@ mod imp {
         Arc::new(MacosBrowserPolicyEnforcer::new(config))
     }
 
-    pub(super) fn browser_process_controller() -> Arc<dyn BrowserProcessController> {
+    pub(super) fn browser_process_controller(_args: &Args) -> Arc<dyn BrowserProcessController> {
         Arc::new(MacosBrowserController::new())
     }
 
@@ -697,7 +700,7 @@ mod imp {
         Arc::new(WindowsBrowserPolicyEnforcer::new(config))
     }
 
-    pub(super) fn browser_process_controller() -> Arc<dyn BrowserProcessController> {
+    pub(super) fn browser_process_controller(_args: &Args) -> Arc<dyn BrowserProcessController> {
         Arc::new(WindowsBrowserController::new())
     }
 
@@ -1004,10 +1007,10 @@ pub(crate) async fn init_browser_enforcers(
                 Arc::new(NoopBrowserPolicyEnforcer::with_detail("disabled via --browser-enforcer none")),
                 Arc::new(NoopBrowserProcessController::new()),
             ),
-            BrowserEnforcerMode::Enforce => (imp::browser_policy_enforcer(args), imp::browser_process_controller()),
+            BrowserEnforcerMode::Enforce => (imp::browser_policy_enforcer(args), imp::browser_process_controller(args)),
             BrowserEnforcerMode::Auto => {
                 if is_privileged() {
-                    (imp::browser_policy_enforcer(args), imp::browser_process_controller())
+                    (imp::browser_policy_enforcer(args), imp::browser_process_controller(args))
                 } else if args.browser_policy_root.is_some() {
                     (imp::browser_policy_enforcer(args), Arc::new(NoopBrowserProcessController::new()))
                 } else {
