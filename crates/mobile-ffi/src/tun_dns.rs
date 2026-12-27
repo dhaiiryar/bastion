@@ -976,7 +976,8 @@ pub(crate) mod tests {
         assert_eq!(res_offset.action, TunPacketAction::Drop);
         assert_eq!(res_offset.reason, "malformed_or_unsupported_ip");
 
-        let dot_frag = fragment(wrap_ipv4_tcp(client_v4, Ipv4Addr::new(1, 1, 1, 1), 52000, DOT_PORT, TCP_FLAG_SYN), 0x2000);
+        let dot_frag =
+            fragment(wrap_ipv4_tcp(client_v4, Ipv4Addr::new(1, 1, 1, 1), 52000, DOT_PORT, TCP_FLAG_SYN), 0x2000);
         let res_dot = process_tun_packet(dot_frag, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(res_dot.action, TunPacketAction::Drop);
         assert_eq!(res_dot.reason, "malformed_or_unsupported_ip");
