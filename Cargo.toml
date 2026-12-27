@@ -13,6 +13,7 @@ members = [
     "crates/nmh",
     "crates/gui",
     "crates/pam",
+    "crates/mobile-ffi",
 ]
 
 [workspace.package]
@@ -58,6 +59,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["io-util", "net", "rt-multi-thread", "macros", "signal", "time", "sync", "process"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 uuid = { version = "1.29.3", features = ["serde"] }
 
 [workspace.lints.rust]

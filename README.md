@@ -23,6 +23,8 @@ A relentless website and app blocker for Linux, macOS, and Windows written in Ru
 - `crates/nmh`: `bastion-nmh`, the native messaging host bridge for `bastiond`.
 - `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
 - `crates/pam`: `pam_bastion.so`, Linux PAM account-management module enforcing Bastion Lockdown login restrictions.
+- `crates/mobile-ffi`: UniFFI bridge exposing `bastion-core` logic and raw IPv4/IPv6 DNS TUN packet helpers for Android.
+- `android/`: Phase 0 Android spike app (Kotlin, Jetpack Compose, API 36, local `VpnService` DNS TUN loop).
 - `extension/`: Browser extension for Chrome and Firefox (TypeScript, esbuild, Vitest).
 - `packaging/systemd/bastiond.service`: Systemd unit template with `Restart=always` and `RefuseManualStop=yes`.
 - `packaging/macos/`: macOS LaunchDaemon plist, entitlements template, and `install-macos.sh` installer.

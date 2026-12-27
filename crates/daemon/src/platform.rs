@@ -1174,6 +1174,7 @@ impl ScannedAppIdentity {
             snap_name: self.snap_name.as_deref(),
             appimage_path: self.appimage_path.as_deref(),
             desktop_id: self.desktop_id.as_deref(),
+            android_package: None,
         }
     }
 }

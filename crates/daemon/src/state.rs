@@ -862,7 +862,16 @@ impl DaemonState {
             })
         });
 
-        let identity = AppIdentity { exe: exe_path, comm, sha256, flatpak_id, snap_name, appimage_path, desktop_id };
+        let identity = AppIdentity {
+            exe: exe_path,
+            comm,
+            sha256,
+            flatpak_id,
+            snap_name,
+            appimage_path,
+            desktop_id,
+            android_package: None,
+        };
         let snapshot = self.policy_snapshot();
         let blocks = snapshot.blocking_blocks_for_app(&identity);
         let blocked_by_frozen = snapshot.is_blocked_by_frozen_allowlist(&identity);
@@ -1023,6 +1032,7 @@ impl DaemonState {
             snap_name: app_id,
             appimage_path,
             desktop_id: app_id,
+            android_package: None,
         };
         self.record_usage_internal_with_matches(
             UsageKind::App,
@@ -1169,6 +1179,7 @@ impl DaemonState {
                 snap_name: Some(normalized_target.as_str()),
                 appimage_path,
                 desktop_id: Some(normalized_target.as_str()),
+                android_package: None,
             };
             self.record_usage_internal(
                 kind,
