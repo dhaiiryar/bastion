@@ -955,6 +955,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn drops_fragmented_ipv4_dns_dot_and_doh_packets() {
+        let client_v4 = Ipv4Addr::new(10, 111, 222, 2);
+        let dns_v4 = VPN_DNS_V4.parse().unwrap();
+        let query = dns_query_bytes(11, "blocked.test.", RecordType::A);
+        let fragment = |mut packet: Vec<u8>, frag_field: u16| {
+            packet[6..8].copy_from_slice(&frag_field.to_be_bytes());
+            packet
+        };
+
+        let dns_mf = fragment(wrap_ipv4_udp(client_v4, dns_v4, 51000, DNS_PORT, &query), 0x2000);
+        assert_eq!(parse_ip_transport(&dns_mf), None);
+        let res_mf = process_tun_packet(dns_mf, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res_mf.action, TunPacketAction::Drop);
+        assert_eq!(res_mf.reason, "malformed_or_unsupported_ip");
+
+        let dns_offset = fragment(wrap_ipv4_udp(client_v4, dns_v4, 51001, DNS_PORT, &query), 0x0001);
+        let res_offset =
+            process_tun_packet(dns_offset, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res_offset.action, TunPacketAction::Drop);
+        assert_eq!(res_offset.reason, "malformed_or_unsupported_ip");
+
+        let dot_frag = fragment(wrap_ipv4_tcp(client_v4, Ipv4Addr::new(1, 1, 1, 1), 52000, DOT_PORT, TCP_FLAG_SYN), 0x2000);
+        let res_dot = process_tun_packet(dot_frag, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res_dot.action, TunPacketAction::Drop);
+        assert_eq!(res_dot.reason, "malformed_or_unsupported_ip");
+
+        let doh_tcp_frag =
+            fragment(wrap_ipv4_tcp(client_v4, Ipv4Addr::new(1, 1, 1, 1), 52001, DOH_PORT, TCP_FLAG_SYN), 0x2000);
+        let res_doh_tcp = process_tun_packet(doh_tcp_frag, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res_doh_tcp.action, TunPacketAction::Drop);
+        assert_eq!(res_doh_tcp.reason, "malformed_or_unsupported_ip");
+
+        let doh_udp_frag =
+            fragment(wrap_ipv4_udp(client_v4, Ipv4Addr::new(1, 1, 1, 1), 52002, DOH_PORT, b"quic"), 0x2000);
+        let res_doh_udp = process_tun_packet(doh_udp_frag, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res_doh_udp.action, TunPacketAction::Drop);
+        assert_eq!(res_doh_udp.reason, "malformed_or_unsupported_ip");
+    }
+
+    #[test]
     fn multi_question_query_answers_the_blocked_question() {
         let client_v4 = Ipv4Addr::new(10, 111, 222, 2);
         let dns_v4 = VPN_DNS_V4.parse().unwrap();

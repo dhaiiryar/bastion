@@ -97,6 +97,39 @@ class ReminderAndHealthTest {
     }
 
     @Test
+    fun reminderSchedulerChoosesExactWhenAllowedAndFallsBackToInexactWhenDeniedOrRevoked() {
+        val calls = mutableListOf<String>()
+        val exact = scheduleReminderAlarm(
+            canScheduleExact = true,
+            scheduleExact = { calls += "exact" },
+            scheduleInexact = { calls += "inexact" },
+        )
+        assertTrue(exact)
+        assertEquals(listOf("exact"), calls)
+
+        calls.clear()
+        val denied = scheduleReminderAlarm(
+            canScheduleExact = false,
+            scheduleExact = { calls += "exact" },
+            scheduleInexact = { calls += "inexact" },
+        )
+        assertEquals(false, denied)
+        assertEquals(listOf("inexact"), calls)
+
+        calls.clear()
+        val revoked = scheduleReminderAlarm(
+            canScheduleExact = true,
+            scheduleExact = {
+                calls += "exact"
+                throw SecurityException("SCHEDULE_EXACT_ALARM revoked")
+            },
+            scheduleInexact = { calls += "inexact" },
+        )
+        assertEquals(false, revoked)
+        assertEquals(listOf("exact", "inexact"), calls)
+    }
+
+    @Test
     fun privateDnsDetectorFlagsStrictAndAutomaticModesAndSafeRecoveryProtectsCoreApps() {
         val strict = PrivateDnsDetector.evaluate("hostname", "dns.example.com")
         assertEquals(HealthSeverity.CRITICAL, strict?.severity)

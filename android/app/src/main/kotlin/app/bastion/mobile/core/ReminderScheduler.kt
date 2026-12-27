@@ -124,18 +124,11 @@ object ReminderScheduler {
         } else {
             true
         }
-        return if (canExact) {
-            try {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-                true
-            } catch (_: SecurityException) {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-                false
-            }
-        } else {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-            false
-        }
+        return scheduleReminderAlarm(
+            canScheduleExact = canExact,
+            scheduleExact = { alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi) },
+            scheduleInexact = { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi) },
+        )
     }
 
     fun cancel(context: Context) {
@@ -152,4 +145,22 @@ object ReminderScheduler {
     }
 
     fun defaultTimezoneId(): String = TimeZone.getDefault().id
+}
+
+/** Chooses exact scheduling when allowed, falling back to inexact if denied or revoked mid-call. */
+internal fun scheduleReminderAlarm(
+    canScheduleExact: Boolean,
+    scheduleExact: () -> Unit,
+    scheduleInexact: () -> Unit,
+): Boolean {
+    if (canScheduleExact) {
+        try {
+            scheduleExact()
+            return true
+        } catch (_: SecurityException) {
+            // Permission can be revoked between canScheduleExactAlarms() and setExactAndAllowWhileIdle().
+        }
+    }
+    scheduleInexact()
+    return false
 }
