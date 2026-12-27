@@ -20,8 +20,8 @@
 //! - App rules: a value starting with `/` or a Windows absolute path (`C:\...`, `C:/...`,
 //!   `\\server\share\...`) is an executable path; prefixed rules target
 //!   binaries by SHA-256 (`sha256:`), Flatpak (`flatpak:`), Snap (`snap:`),
-//!   `AppImage` (`appimage:`), or `.desktop` ID (`desktop:`); anything else is a
-//!   process name (see [`AppRule::matches_identity`]).
+//!   `AppImage` (`appimage:`), `.desktop` ID (`desktop:`), or Android package name
+//!   (`android:`); anything else is a process name (see [`AppRule::matches_identity`]).
 
 use std::fmt;
 use std::path::Path;
@@ -35,7 +35,9 @@ const FLATPAK_PREFIX: &str = "flatpak:";
 const SNAP_PREFIX: &str = "snap:";
 const APPIMAGE_PREFIX: &str = "appimage:";
 const DESKTOP_PREFIX: &str = "desktop:";
+const ANDROID_PREFIX: &str = "android:";
 const MAX_HOST_LEN: usize = 253;
+const MAX_ANDROID_PACKAGE_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
 /// Linux stores at most this many bytes of a process name (`TASK_COMM_LEN - 1`).
 const COMM_LEN: usize = 15;
@@ -63,6 +65,8 @@ pub enum RuleError {
     InvalidAppImage(String),
     #[error("invalid desktop id `{0}`: expected non-empty `.desktop` id without path separators")]
     InvalidDesktopId(String),
+    #[error("invalid android package name `{0}`: expected reverse-DNS identifier")]
+    InvalidAndroidPackage(String),
 }
 
 /// Host part of a website rule.
@@ -228,6 +232,7 @@ pub struct AppIdentity<'a> {
     pub snap_name: Option<&'a str>,
     pub appimage_path: Option<&'a Path>,
     pub desktop_id: Option<&'a str>,
+    pub android_package: Option<&'a str>,
 }
 
 /// An application rule. Serialised as its pattern string, like [`WebRule`].
@@ -248,6 +253,8 @@ pub enum AppRule {
     AppImage(String),
     /// Freedesktop `.desktop` entry ID (`desktop:<id.desktop>`).
     Desktop(String),
+    /// Android application package name (`android:<package-name>`).
+    AndroidPackage(String),
 }
 
 impl AppRule {
@@ -274,6 +281,7 @@ impl AppRule {
             Self::Desktop(rule) => {
                 id.desktop_id.is_some_and(|d| strip_desktop_suffix(d).eq_ignore_ascii_case(strip_desktop_suffix(rule)))
             }
+            Self::AndroidPackage(pkg) => id.android_package.is_some_and(|p| p == pkg),
         }
     }
 
@@ -318,6 +326,9 @@ impl FromStr for AppRule {
         if let Some(rest) = input.strip_prefix(DESKTOP_PREFIX) {
             return parse_desktop_rule(rest);
         }
+        if let Some(rest) = input.strip_prefix(ANDROID_PREFIX) {
+            return parse_android_package_rule(rest);
+        }
         Ok(Self::ProcessName(input.to_owned()))
     }
 }
@@ -346,6 +357,7 @@ impl fmt::Display for AppRule {
             Self::Snap(name) => write!(f, "{SNAP_PREFIX}{name}"),
             Self::AppImage(value) => write!(f, "{APPIMAGE_PREFIX}{value}"),
             Self::Desktop(id) => write!(f, "{DESKTOP_PREFIX}{id}"),
+            Self::AndroidPackage(pkg) => write!(f, "{ANDROID_PREFIX}{pkg}"),
         }
     }
 }
@@ -441,6 +453,28 @@ fn parse_desktop_rule(rest: &str) -> Result<AppRule, RuleError> {
 
 fn is_valid_desktop_id_part(part: &str) -> bool {
     !part.is_empty() && !part.starts_with(['-', '.']) && !part.contains(['/', '\\', '\0']) && !part.contains("..")
+}
+
+fn parse_android_package_rule(rest: &str) -> Result<AppRule, RuleError> {
+    let pkg = rest.trim();
+    if pkg.len() > MAX_ANDROID_PACKAGE_LEN {
+        return Err(RuleError::InvalidAndroidPackage(pkg.to_owned()));
+    }
+    let mut segments = 0usize;
+    for seg in pkg.split('.') {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return Err(RuleError::InvalidAndroidPackage(pkg.to_owned()));
+        };
+        if !first.is_ascii_alphabetic() || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(RuleError::InvalidAndroidPackage(pkg.to_owned()));
+        }
+        segments += 1;
+    }
+    if segments < 2 {
+        return Err(RuleError::InvalidAndroidPackage(pkg.to_owned()));
+    }
+    Ok(AppRule::AndroidPackage(pkg.to_owned()))
 }
 
 fn matches_appimage(rule: &str, appimage_path: Option<&Path>) -> bool {
@@ -789,6 +823,10 @@ mod tests {
         let desktop_upper_ext: AppRule = "desktop:org.mozilla.firefox.DESKTOP".parse().unwrap();
         assert_eq!(desktop_upper_ext, AppRule::Desktop("org.mozilla.firefox.desktop".into()));
 
+        // `android:<pkg>` preserves case to match Android PackageManager semantics.
+        let android_pkg: AppRule = "android: com.Example.App_1 ".parse().unwrap();
+        assert_eq!(android_pkg, AppRule::AndroidPackage("com.Example.App_1".into()));
+
         let unknown_prefix: AppRule = "foo:bar".parse().unwrap();
         assert_eq!(unknown_prefix, AppRule::ProcessName("foo:bar".into()));
     }
@@ -844,6 +882,29 @@ mod tests {
         ] {
             assert!(matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidDesktopId(_))), "expected error for {bad}");
         }
+
+        // Android package names require >=2 dot-separated [A-Za-z][A-Za-z0-9_]* segments (<=255 chars).
+        let overlong_android = format!("android:com.{}", "a".repeat(252));
+        for bad in [
+            "android:",
+            "android:   ",
+            "android:chrome",
+            "android:.com.example",
+            "android:com.example.",
+            "android:com..example",
+            "android:1com.example",
+            "android:com.1example",
+            "android:com._example",
+            "android:com.bad-app",
+            "android:com.bad/app",
+            "android:com.bad app",
+            overlong_android.as_str(),
+        ] {
+            assert!(
+                matches!(bad.parse::<AppRule>(), Err(RuleError::InvalidAndroidPackage(_))),
+                "expected error for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -859,6 +920,8 @@ mod tests {
             "appimage:Obsidian-1.5.3.AppImage",
             "appimage:/opt/apps/Obsidian.AppImage",
             "desktop:org.mozilla.firefox.desktop",
+            "android:com.android.chrome",
+            "android:org.mozilla.firefox_beta",
         ];
         for raw in cases {
             let rule: AppRule = raw.parse().unwrap();
@@ -874,6 +937,7 @@ mod tests {
         assert!(serde_json::from_str::<AppRule>("\"snap:-bad\"").is_err());
         assert!(serde_json::from_str::<AppRule>("\"appimage:\"").is_err());
         assert!(serde_json::from_str::<AppRule>("\"desktop:foo/bar.desktop\"").is_err());
+        assert!(serde_json::from_str::<AppRule>("\"android:bad-pkg\"").is_err());
     }
 
     #[test]
@@ -952,6 +1016,19 @@ mod tests {
         assert!(
             utf8_desktop.matches_identity(&AppIdentity { desktop_id: Some("🦀a🦀.desktop"), ..Default::default() })
         );
+
+        // Android package matching is exact and case-sensitive.
+        let android_rule: AppRule = "android:com.android.Chrome".parse().unwrap();
+        assert!(
+            android_rule
+                .matches_identity(&AppIdentity { android_package: Some("com.android.Chrome"), ..Default::default() })
+        );
+        assert!(
+            !android_rule
+                .matches_identity(&AppIdentity { android_package: Some("com.android.chrome"), ..Default::default() })
+        );
+        assert!(!android_rule.matches_identity(&AppIdentity { comm: "com.android.Chrome", ..Default::default() }));
+        assert!(!android_rule.matches_identity(&AppIdentity::default()));
     }
 
     #[test]
