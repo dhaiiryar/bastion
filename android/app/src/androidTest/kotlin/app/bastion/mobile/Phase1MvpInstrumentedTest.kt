@@ -56,7 +56,8 @@ class Phase1MvpInstrumentedTest {
         override fun bootCount(): Int = boot
     }
 
-    // JUnit requires @Test methods to be void; returning runBlocking's Unit value makes the method boxed and fails discovery.
+    // The trailing Log.i call returns Int, so the inferred return type would be int;
+    // JUnit requires @Test methods to return void, so keep the explicit : Unit.
     @Test
     fun roomPersistenceSurvivesReopenAndEnforcesAllLockTypes(): Unit = runBlocking<Unit> {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
