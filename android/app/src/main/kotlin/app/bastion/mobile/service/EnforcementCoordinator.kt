@@ -1,6 +1,7 @@
 package app.bastion.mobile.service
 
 import android.app.KeyguardManager
+import android.app.PendingIntent
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
@@ -37,6 +38,8 @@ object EnforcementCoordinator {
     private val lastTickElapsedMs = AtomicLong(0L)
     private val lastTickWallMs = AtomicLong(0L)
     private val lastBlockLaunchElapsedMs = AtomicLong(0L)
+    private val lastNotifiedBlockedPkg = AtomicReference<String?>(null)
+    private val lastNotifiedBlockedElapsedMs = AtomicLong(0L)
     private val lastBreakPhases = mutableMapOf<String, String>()
     private var lastAnchorPersistElapsedMs = 0L
 
@@ -46,6 +49,7 @@ object EnforcementCoordinator {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive.set(false)
                     currentForegroundPkg.set(null)
+                    lastNotifiedBlockedPkg.set(null)
                     lastTickElapsedMs.set(0L)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
@@ -169,7 +173,9 @@ object EnforcementCoordinator {
         // Only write SQLite usage rows for packages referenced by enabled blocks.
         if (fgPkg in trackedPackages && deltaSecs > 0L) {
             app.repository.recordForegroundUsage(fgPkg, deltaSecs)
-        } else if (fgPkg !in trackedPackages) {
+        }
+        if (fgPkg !in trackedPackages) {
+            lastNotifiedBlockedPkg.set(null)
             return
         }
 
@@ -220,7 +226,34 @@ object EnforcementCoordinator {
                         ArrayList(match.matchedBlockNames),
                     )
                 }
-                app.startActivity(blockIntent)
+                val tapPendingIntent = PendingIntent.getActivity(
+                    app,
+                    fgPkg.hashCode(),
+                    blockIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                // Always post a high-priority fallback notification (no overlay permission) so Android 14-16
+                // Background Activity Launch restrictions never suppress a blocked-app notice silently.
+                val prevNotified = lastNotifiedBlockedPkg.get()
+                val lastNotifMs = lastNotifiedBlockedElapsedMs.get()
+                if (prevNotified != fgPkg || lastNotifMs == 0L || nowElapsedMs - lastNotifMs >= 15_000L) {
+                    lastNotifiedBlockedPkg.set(fgPkg)
+                    lastNotifiedBlockedElapsedMs.set(nowElapsedMs)
+                    val blocksLabel = match.matchedBlockNames.joinToString(", ")
+                    NotificationHelper.postBlockedAppAlert(
+                        context = app,
+                        notifId = 2000 + (fgPkg.hashCode() and 0x0FFF),
+                        title = "$appLabel is blocked",
+                        body = "Blocked by $blocksLabel. Tap to view details.",
+                        tapIntent = tapPendingIntent,
+                    )
+                }
+                try {
+                    app.startActivity(blockIntent)
+                } catch (_: Throwable) {
+                }
+            } else if (!match.blocked) {
+                lastNotifiedBlockedPkg.set(null)
             }
         }
     }

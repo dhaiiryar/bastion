@@ -80,6 +80,27 @@ object NotificationHelper {
         postSimple(context, CHANNEL_ALERTS, notifId, title, body)
     }
 
+    fun postBlockedAppAlert(
+        context: Context,
+        notifId: Int,
+        title: String,
+        body: String,
+        tapIntent: PendingIntent,
+    ) {
+        if (!PermissionHealthInspector.hasNotificationsPermission(context)) return
+        ensureChannels(context)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val notif = Notification.Builder(context, CHANNEL_ALERTS)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setSmallIcon(R.drawable.ic_stat_bastion)
+            .setContentIntent(tapIntent)
+            .setAutoCancel(true)
+            .build()
+        manager.notify(notifId, notif)
+    }
+
     private fun postSimple(context: Context, channelId: String, notifId: Int, title: String, body: String) {
         if (!PermissionHealthInspector.hasNotificationsPermission(context)) return
         ensureChannels(context)
