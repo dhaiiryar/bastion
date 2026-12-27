@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
@@ -101,6 +100,20 @@ object PermissionHealthInspector {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
+    // VpnService.prepare() is not a read-only check: it revokes another active VPN and disconnects
+    // it before the user confirms consent. Read the ACTIVATE_VPN app-op instead so passive health
+    // inspection never replaces another VPN.
+    fun hasVpnConsent(context: Context): Boolean {
+        val appOps = context.getSystemService(AppOpsManager::class.java) ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow("android:activate_vpn", Process.myUid(), context.packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow("android:activate_vpn", Process.myUid(), context.packageName)
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
     fun isOtherVpnActive(context: Context, bastionVpnRunning: Boolean): Boolean {
         if (bastionVpnRunning) return false
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
@@ -119,7 +132,7 @@ object PermissionHealthInspector {
         hasAppRules: Boolean,
     ): PermissionHealthSnapshot {
         val vpnConsent = try {
-            VpnService.prepare(context) == null
+            hasVpnConsent(context)
         } catch (_: Throwable) {
             false
         }

@@ -5,9 +5,9 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.net.VpnService
 import android.os.Build
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.PermissionHealthInspector
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -36,7 +36,11 @@ class BootReceiver : BroadcastReceiver() {
                     app.repository.rescheduleReminders()
                     val prefs = app.repository.getPreferences()
                     if (intentAction == Intent.ACTION_BOOT_COMPLETED || intentAction == Intent.ACTION_MY_PACKAGE_REPLACED) {
-                        if (prefs.vpnDesiredEnabled && VpnService.prepare(app) == null) {
+                        if (
+                            prefs.vpnDesiredEnabled &&
+                            PermissionHealthInspector.hasVpnConsent(app) &&
+                            !PermissionHealthInspector.isOtherVpnActive(app, false)
+                        ) {
                             safeStartForeground(
                                 app,
                                 Intent(app, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_START },

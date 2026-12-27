@@ -82,7 +82,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (intent?.getBooleanExtra(EXTRA_PROMPT_VPN, false) == true) {
-            requestAndStartVpn()
+            intent.removeExtra(EXTRA_PROMPT_VPN)
+            requestAndStartVpn(fromExplicitAction = false)
         }
 
         setContent {
@@ -158,7 +159,7 @@ class MainActivity : ComponentActivity() {
                                 vpnSnapshot = vpnSnapshot,
                                 health = health,
                                 clockStatus = clockStatus,
-                                onStartVpn = { requestAndStartVpn() },
+                                onStartVpn = { requestAndStartVpn(fromExplicitAction = true) },
                                 onStopVpn = {
                                     scope.launch { stopVpnService(app) }
                                 },
@@ -222,11 +223,15 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_PROMPT_VPN, false)) {
-            requestAndStartVpn()
+            intent.removeExtra(EXTRA_PROMPT_VPN)
+            requestAndStartVpn(fromExplicitAction = false)
         }
     }
 
-    private fun requestAndStartVpn() {
+    private fun requestAndStartVpn(fromExplicitAction: Boolean) {
+        if (!fromExplicitAction && PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get())) {
+            return
+        }
         val prepare = VpnService.prepare(this)
         if (prepare != null) {
             vpnConsentLauncher.launch(prepare)
@@ -266,7 +271,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleHealthAction(issue: HealthIssue) {
         when (issue.id) {
-            "vpn_consent", "vpn_revoked" -> requestAndStartVpn()
+            "vpn_consent", "vpn_revoked" -> requestAndStartVpn(fromExplicitAction = true)
             "vpn_conflict" -> openSettingsSafe(Settings.ACTION_VPN_SETTINGS)
             "usage_access" -> openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS)
             "private_dns_strict", "private_dns_auto" -> openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS)
