@@ -174,12 +174,13 @@ You can also delete them individually with `netsh advfirewall firewall delete ru
 
 5. Browser NMH registry keys live under `HKLM\SOFTWARE\<browser>\NativeMessagingHosts` and point to manifests in `C:\ProgramData\Bastion`.
 
-6. Note that `install-windows.ps1 -Uninstall` removes binaries and the scheduled task, while leaving `%ProgramData%\Bastion` (which also contains `logs` and `state.db`).
+6. Note that `install-windows.ps1 -Uninstall` removes binaries, the installed extension assets and the scheduled task, while leaving `%ProgramData%\Bastion` (which also contains `logs` and `state.db`).
 
 ## Common troubleshooting notes
 
-- **Browser keeps closing unexpectedly:** `bastiond` terminates browsers whose extension heartbeat times out after `heartbeat_timeout_secs` (default `15` seconds) plus `heartbeat_grace_secs` (default `10` seconds).
-Make sure the Bastion browser extension and `bastion-nmh` are installed and enabled.
+- **Browser keeps closing unexpectedly:** `bastiond` waits up to `heartbeat_timeout_secs` (default `15` seconds) for a browser to connect after launch. A browser that has never connected the Bastion extension then gets `extension_install_grace_secs` (default `300` seconds) to install it, while a previously connected browser whose heartbeat stops gets `heartbeat_grace_secs` (default `60` seconds) to reconnect. When the window ends, `bastiond` closes the browser and relaunching it grants only the 15-second startup wait.
+Follow the install prompt in `bastion-gui` or `bastionctl status` to enable or install the Bastion browser extension, and make sure `bastion-nmh` is installed.
+These windows are configurable with `--extension-install-grace-secs` / `BASTIOND_EXTENSION_INSTALL_GRACE_SECS` and `--heartbeat-grace-secs` / `BASTIOND_HEARTBEAT_GRACE_SECS`.
 - **Cannot edit `/etc/hosts` or remove browser manifests:** The tamper guard sets immutable or read-only flags (`chattr +i` on Linux, `chflags schg` on macOS, `attrib +R +S` on Windows).
 Stop `bastiond` first and clear the flag before editing or removing the file.
 - **DNS looks broken after a crash:** Remove the `inet bastion` `nftables` table on Linux, flush the `com.bastion` `pf` anchor on macOS, or remove the `Bastion_*` firewall rules on Windows.
@@ -192,6 +193,7 @@ Stop `bastiond` first and clear the flag before editing or removing the file.
 | Binaries | `bastiond`, `bastionctl`, `bastion-gui`, `bastion-nmh` | `bastiond`, `bastionctl`, `bastion-gui`, `bastion-nmh` | `bastiond.exe`, `bastionctl.exe`, `bastion-gui.exe`, `bastion-nmh.exe` |
 | Database | `/var/lib/bastiond` | `/Library/Application Support/Bastion` | `%ProgramData%\Bastion\state.db` |
 | Logs | `journalctl -u bastiond.service` | `/var/log/bastiond/bastiond.stdout.log`, `/var/log/bastiond/bastiond.stderr.log` | `%ProgramData%\Bastion\logs` |
+| Extension assets | `/usr/share/bastion/extension` | `/Library/Application Support/Bastion/extension` | `%ProgramData%\Bastion\extension` |
 | Hosts file | `/etc/hosts` | `/etc/hosts` | `C:\Windows\System32\drivers\etc\hosts` |
 | Firewall identifier | `inet bastion` (`nftables`) | `com.bastion` (`pf` anchor) | `Bastion_*` (`Bastion_Block_DoT_UDP`, `Bastion_Block_DoT_TCP`, `Bastion_Block_DoH_IPv4_TCP`, `Bastion_Block_DoH_IPv4_UDP`, `Bastion_Block_DoH_IPv6_TCP`, `Bastion_Block_DoH_IPv6_UDP`) |
 | Hosts block markers | `# BEGIN bastion managed block (do not edit)` / `# END bastion managed block` | `# BEGIN bastion managed block (do not edit)` / `# END bastion managed block` | `# BEGIN bastion managed block (do not edit)` / `# END bastion managed block` |

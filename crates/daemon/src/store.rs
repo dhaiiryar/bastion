@@ -8,7 +8,9 @@ use bastion_core::{Block, BlockId, DailyReport, FrozenSession, MAX_WEEKLY_SECS, 
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
-const SCHEMA_VERSION: i32 = 5;
+use crate::heartbeat::BrowserExtensionState;
+
+const SCHEMA_VERSION: i32 = 6;
 const SCHEMA_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS blocks (
         id TEXT PRIMARY KEY,
@@ -56,6 +58,19 @@ const SCHEMA_TABLES_SQL: &str = "
         block_id TEXT PRIMARY KEY,
         session_start_secs INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS browser_extension_state (
+        uid INTEGER NOT NULL,
+        browser TEXT NOT NULL,
+        ever_connected INTEGER NOT NULL,
+        install_deadline_at INTEGER,
+        re_enable_deadline_at INTEGER,
+        re_enable_exhausted INTEGER NOT NULL,
+        last_active_web_block_at INTEGER,
+        inactive_observed INTEGER NOT NULL,
+        last_heartbeat_at INTEGER,
+        profiles TEXT NOT NULL,
+        PRIMARY KEY (uid, browser)
+    );
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +106,7 @@ impl Store {
 
         let version = read_schema_version(&conn)?;
         match version {
-            0..=4 => {
+            0..=5 => {
                 conn.execute_batch(&format!(
                     "{SCHEMA_TABLES_SQL}
                     PRAGMA user_version = {SCHEMA_VERSION};"
@@ -116,15 +131,115 @@ impl Store {
             .with_context(|| format!("failed to open SQLite database `{}` read-only", path.display()))?;
         let version = read_schema_version(&conn)?;
         match version {
-            1 | 2 | 3 | 4 | SCHEMA_VERSION => Ok(Some(Self { conn })),
+            1..=5 | SCHEMA_VERSION => Ok(Some(Self { conn })),
             other => {
-                bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, 4, {SCHEMA_VERSION})")
+                bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, 4, 5, {SCHEMA_VERSION})")
             }
         }
     }
 
     fn schema_version(&self) -> Result<i32> {
         read_schema_version(&self.conn)
+    }
+
+    /// Loads all persisted browser extension episodes ordered by `(uid, browser)`.
+    pub fn load_browser_extension_states(&self) -> Result<Vec<BrowserExtensionState>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT uid, browser, ever_connected, install_deadline_at, re_enable_deadline_at,
+                        re_enable_exhausted, last_active_web_block_at, inactive_observed, last_heartbeat_at, profiles
+                 FROM browser_extension_state ORDER BY uid, browser",
+            )
+            .context("failed to prepare browser extension state query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            })
+            .context("failed to query browser extension state")?;
+        let mut states = Vec::new();
+        for row in rows {
+            let (
+                uid,
+                browser,
+                ever_connected,
+                install_deadline_at,
+                re_enable_deadline_at,
+                re_enable_exhausted,
+                last_active_web_block_at,
+                inactive_observed,
+                last_heartbeat_at,
+                profiles_json,
+            ) = row.context("failed to read browser extension state row")?;
+            let browser = browser
+                .parse::<bastion_platform::BrowserKind>()
+                .with_context(|| format!("invalid persisted browser kind `{browser}`"))?;
+            let profiles = serde_json::from_str(&profiles_json)
+                .with_context(|| format!("invalid persisted browser profiles JSON for uid {uid}"))?;
+            states.push(BrowserExtensionState {
+                uid: u32::try_from(uid).context("persisted browser extension uid out of range")?,
+                browser,
+                ever_connected: ever_connected != 0,
+                install_deadline_at,
+                re_enable_deadline_at,
+                re_enable_exhausted: re_enable_exhausted != 0,
+                last_active_web_block_at,
+                inactive_observed: inactive_observed != 0,
+                last_heartbeat_at,
+                profiles,
+            });
+        }
+        Ok(states)
+    }
+
+    /// Upserts persisted browser extension episodes keyed by `(uid, browser)`.
+    pub fn save_browser_extension_states(&self, states: &[BrowserExtensionState]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "INSERT INTO browser_extension_state (
+                     uid, browser, ever_connected, install_deadline_at, re_enable_deadline_at,
+                     re_enable_exhausted, last_active_web_block_at, inactive_observed, last_heartbeat_at, profiles
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(uid, browser) DO UPDATE SET
+                     ever_connected = excluded.ever_connected,
+                     install_deadline_at = excluded.install_deadline_at,
+                     re_enable_deadline_at = excluded.re_enable_deadline_at,
+                     re_enable_exhausted = excluded.re_enable_exhausted,
+                     last_active_web_block_at = excluded.last_active_web_block_at,
+                     inactive_observed = excluded.inactive_observed,
+                     last_heartbeat_at = excluded.last_heartbeat_at,
+                     profiles = excluded.profiles",
+            )
+            .context("failed to prepare browser extension state upsert")?;
+        for state in states {
+            let profiles = serde_json::to_string(&state.profiles).context("failed to serialize browser profiles")?;
+            stmt.execute(params![
+                i64::from(state.uid),
+                state.browser.to_string(),
+                i64::from(state.ever_connected),
+                state.install_deadline_at,
+                state.re_enable_deadline_at,
+                i64::from(state.re_enable_exhausted),
+                state.last_active_web_block_at,
+                i64::from(state.inactive_observed),
+                state.last_heartbeat_at,
+                profiles,
+            ])
+            .with_context(|| format!("failed to persist browser extension state for uid {}", state.uid))?;
+        }
+        Ok(())
     }
 
     pub fn load_clock_anchor(&self) -> Result<Option<PersistedClockAnchor>> {
@@ -618,6 +733,79 @@ mod tests {
     }
 
     #[test]
+    fn browser_extension_state_round_trip_preserves_profiles_and_deadlines() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(&tmp.path().join("state.db")).unwrap();
+        assert_eq!(store.load_browser_extension_states().unwrap(), Vec::new());
+
+        let mut profiles = BTreeMap::new();
+        profiles.insert("Default".to_owned(), 1_800_000_010);
+        profiles.insert("Profile 1".to_owned(), 1_800_000_005);
+        let first = BrowserExtensionState {
+            uid: 1000,
+            browser: bastion_platform::BrowserKind::Chrome,
+            ever_connected: true,
+            install_deadline_at: None,
+            re_enable_deadline_at: Some(1_800_000_076),
+            re_enable_exhausted: false,
+            last_active_web_block_at: Some(1_800_000_020),
+            inactive_observed: false,
+            last_heartbeat_at: Some(1_800_000_010),
+            profiles,
+        };
+        let second = BrowserExtensionState {
+            uid: 2000,
+            browser: bastion_platform::BrowserKind::Firefox,
+            ever_connected: false,
+            install_deadline_at: Some(1_800_000_315),
+            re_enable_deadline_at: None,
+            re_enable_exhausted: true,
+            last_active_web_block_at: Some(1_800_000_015),
+            inactive_observed: true,
+            last_heartbeat_at: None,
+            profiles: BTreeMap::new(),
+        };
+        store.save_browser_extension_states(&[first.clone(), second.clone()]).unwrap();
+
+        // Upserts replace an existing row for the same (uid, browser).
+        let mut updated = first.clone();
+        updated.re_enable_exhausted = true;
+        store.save_browser_extension_states(&[updated.clone()]).unwrap();
+        assert_eq!(store.load_browser_extension_states().unwrap(), vec![updated, second]);
+    }
+
+    #[test]
+    fn migrates_v5_to_v6_adding_browser_extension_state_table() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("v5.db");
+        let block = sample_block(55, "focus");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE blocks (
+                id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            PRAGMA user_version = 5;
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+            params![block.id.to_string(), serde_json::to_string(&block).unwrap(), 1_700_000_000i64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&db).unwrap();
+        let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.load_all().unwrap(), vec![block]);
+        assert_eq!(store.load_browser_extension_states().unwrap(), Vec::new());
+    }
+
+    #[test]
     fn migrates_v1_to_v2_preserving_blocks() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("v1.db");
@@ -1013,8 +1201,8 @@ mod tests {
         assert_eq!(ro_v5.load_all().unwrap(), vec![block]);
         assert_eq!(ro_v5.load_clock_anchor().unwrap(), Some(anchor));
         assert_eq!(ro_v5.load_frozen_session().unwrap(), Some(frozen));
-        let v5_version: i32 = ro_v5.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(v5_version, 5);
+        let current_version: i32 = ro_v5.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(current_version, SCHEMA_VERSION);
     }
 
     #[test]
@@ -1185,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v4_to_v5_preserving_legacy_daily_allowance_blocks_and_usage() {
+    fn migrates_v4_to_v6_preserving_legacy_daily_allowance_blocks_and_usage() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("v4_migrate.db");
         let block = sample_block(456, "legacy-v4-allowance");
@@ -1249,7 +1437,7 @@ mod tests {
 
         let store = Store::open(&db).unwrap();
         let version: i32 = store.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
         let loaded = store.load_all().unwrap();
         assert_eq!(loaded.len(), 1);
         let allowance = loaded[0].settings.allowance.expect("allowance present");
@@ -1263,7 +1451,7 @@ mod tests {
         // Re-opening is idempotent.
         let store2 = Store::open(&db).unwrap();
         let version2: i32 = store2.conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-        assert_eq!(version2, 5);
+        assert_eq!(version2, SCHEMA_VERSION);
         assert_eq!(store2.load_allowance_usage_for_block(block_id, "2026-12-20").unwrap(), 420);
     }
 

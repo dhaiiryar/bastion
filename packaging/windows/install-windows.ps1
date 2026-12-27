@@ -4,6 +4,8 @@
     Installs or uninstalls Bastion and the bastiond SYSTEM Scheduled Task.
 .PARAMETER BinDir
     Directory containing compiled Bastion binaries (defaults to target\release).
+.PARAMETER ExtensionDir
+    Directory containing built extension chrome/firefox dirs (defaults to extension\dist).
 .PARAMETER Uninstall
     Verifies no Bastion locks are active, then stops and removes the scheduled task and binaries.
 .PARAMETER DryRun
@@ -12,6 +14,7 @@
 [CmdletBinding()]
 param(
     [string]$BinDir,
+    [string]$ExtensionDir,
     [switch]$Uninstall,
     [switch]$DryRun
 )
@@ -25,9 +28,13 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 if (-not $BinDir) {
     $BinDir = Join-Path $RepoRoot 'target\release'
 }
+if (-not $ExtensionDir) {
+    $ExtensionDir = Join-Path $RepoRoot 'extension\dist'
+}
 
 $InstallDir = Join-Path $env:ProgramFiles 'Bastion'
 $DataDir = Join-Path $env:ProgramData 'Bastion'
+$InstalledExtensionDir = Join-Path $DataDir 'extension'
 $LogDir = Join-Path $DataDir 'logs'
 $TaskName = 'bastiond'
 
@@ -74,9 +81,17 @@ function Install-Bastion {
         }
     }
 
+    foreach ($browser in @('chrome', 'firefox')) {
+        $manifest = Join-Path (Join-Path $ExtensionDir $browser) 'manifest.json'
+        if (-not (Test-Path -Path $manifest -PathType Leaf)) {
+            throw "Missing built $browser extension manifest: $manifest"
+        }
+    }
+
     if ($DryRun) {
-        Write-Host "[dry-run] Would create directories: $InstallDir, $DataDir, $LogDir"
+        Write-Host "[dry-run] Would create directories: $InstallDir, $DataDir, $LogDir, $InstalledExtensionDir"
         Write-Host "[dry-run] Would install $($requiredBins -join ', ') (and bastion-gui.exe if built) to $InstallDir"
+        Write-Host "[dry-run] Would copy extension assets from $ExtensionDir to $InstalledExtensionDir"
         Write-Host "[dry-run] Would register and start SYSTEM Scheduled Task '$TaskName'"
         return
     }
@@ -84,6 +99,7 @@ function Install-Bastion {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $InstalledExtensionDir -Force | Out-Null
 
     $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existingTask -and $existingTask.State -eq 'Running') {
@@ -100,6 +116,14 @@ function Install-Bastion {
         Copy-Item -Path $guiSrc -Destination (Join-Path $InstallDir 'bastion-gui.exe') -Force
     } else {
         Write-Host "Optional binary bastion-gui.exe not found in $BinDir; skipping."
+    }
+
+    foreach ($browser in @('chrome', 'firefox')) {
+        $browserDest = Join-Path $InstalledExtensionDir $browser
+        if (Test-Path -Path $browserDest) {
+            Remove-Item -Path $browserDest -Recurse -Force
+        }
+        Copy-Item -Path (Join-Path $ExtensionDir $browser) -Destination $browserDest -Recurse -Force
     }
 
     $bastiondExe = Join-Path $InstallDir 'bastiond.exe'
@@ -135,6 +159,7 @@ function Uninstall-Bastion {
         Write-Host "[dry-run] Lock check passed."
         Write-Host "[dry-run] Would stop and unregister Scheduled Task '$TaskName' and stop any running bastiond process"
         Write-Host "[dry-run] Would remove Bastion binaries from $InstallDir"
+        Write-Host "[dry-run] Would remove extension assets from $InstalledExtensionDir"
         return
     }
 
@@ -153,6 +178,10 @@ function Uninstall-Bastion {
         if (Test-Path -Path $target) {
             Remove-Item -Path $target -Force
         }
+    }
+
+    if (Test-Path -Path $InstalledExtensionDir) {
+        Remove-Item -Path $InstalledExtensionDir -Recurse -Force
     }
 
     if ((Test-Path -Path $InstallDir) -and -not (Get-ChildItem -Path $InstallDir -Force | Select-Object -First 1)) {

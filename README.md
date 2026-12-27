@@ -75,6 +75,28 @@ cargo run --bin bastion-gui -- --socket /tmp/bastiond-dev.sock
 
 Pass `--start-minimized` to start in the system tray without opening the main window until toggled from the tray menu.
 
+## Browser extension
+
+Regular host and DNS website blocking works without the browser extension.
+Path and keyword web rules, and the browser heartbeat, require the Bastion browser extension (`extension/`, built with `cd extension && pnpm install --frozen-lockfile && pnpm run build`).
+
+When a website block is active and a browser has not connected the extension, `bastion-gui` shows a browser-specific install prompt with a countdown, steps and the installed path, and `bastionctl status` lists the prompt state and remaining time.
+A browser that has never connected gets a 5-minute first-install window (`--extension-install-grace-secs` / `BASTIOND_EXTENSION_INSTALL_GRACE_SECS`, default `300` seconds).
+A previously connected browser whose heartbeat stops gets a 60-second re-enable window (`--heartbeat-grace-secs` / `BASTIOND_HEARTBEAT_GRACE_SECS`, default `60` seconds).
+A browser launched during an active block waits up to `--heartbeat-timeout-secs` (default `15` seconds) for a heartbeat before its window starts.
+Deadlines are persisted across daemon and browser restarts and are not reset by polls or dismissing the dialog; once a window ends, `bastiond` closes the browser and relaunching grants only the 15-second startup wait.
+Dismissing the dialog hides it for that episode only, and Settings -> Browser extension can turn the dialog off while keeping the warning banner and timer active.
+Each browser profile's heartbeat is tracked separately, but enforcement stays per browser process: a profile that does not run the extension cannot be detected while another profile of the same browser is still heartbeating.
+
+Installed extension paths are:
+
+- Linux packages: `/usr/share/bastion/extension/chrome` (unpacked) and `/usr/share/bastion/extension/firefox/manifest.json`
+- macOS installer: `/Library/Application Support/Bastion/extension/chrome` and `/Library/Application Support/Bastion/extension/firefox/manifest.json`
+- Windows installer: `%ProgramData%\Bastion\extension\chrome` and `%ProgramData%\Bastion\extension\firefox\manifest.json`
+
+Chrome, Chromium, Brave, Edge, and Vivaldi load the `chrome` folder unpacked from their extensions page with Developer mode on.
+Firefox loads `firefox/manifest.json` as a temporary add-on from `about:debugging#/runtime/this-firefox`; local builds are unsigned and cleared when Firefox restarts.
+
 ## Installation
 
 ### Quick install (Ubuntu, Debian, Fedora, openSUSE, and other Linux distributions)

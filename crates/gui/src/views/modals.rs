@@ -1,12 +1,13 @@
 //! Lock configuration and unlock/proof modal dialogs (`bastionctl lock ...` parity).
 
 use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
-use bastion_ipc::LockInfo;
+use bastion_ipc::{BrowserExtensionPrompt, ExtensionPromptState, LockInfo};
 use iced::widget::{button, checkbox, column, container, radio, row, rule, scrollable, space, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use super::pill_badge;
-use crate::app::{LockDialogState, LockKind, Message, ProofAction, ProofDialogState};
+use crate::app::{ExtensionEpisodeKey, LockDialogState, LockKind, Message, ProofAction, ProofDialogState};
+use crate::extension_prompt;
 use crate::theme::{self, Palette};
 
 /// Renders the modal dialog for locking a block.
@@ -349,4 +350,142 @@ fn view_unlocked_proof_prompt(dialog: &ProofDialogState, p: Palette) -> Element<
         .padding(12)
         .style(theme::elevated_card_style(p))
         .into()
+}
+
+/// Renders the browser-specific missing/disabled/expired extension prompt dialog.
+pub fn view_extension_prompt_dialog(prompt: &BrowserExtensionPrompt, p: Palette) -> Element<'_, Message> {
+    let instructions = extension_prompt::prompt_instructions(prompt);
+    let key = ExtensionEpisodeKey::of(prompt);
+    let accent = if prompt.state == ExtensionPromptState::Expired { p.danger } else { p.warn };
+    let badge_label = match prompt.state {
+        ExtensionPromptState::Missing => "Extension missing",
+        ExtensionPromptState::Disabled => "Extension disabled",
+        ExtensionPromptState::Expired => "Browser closed",
+    };
+    let browser = extension_prompt::browser_label(prompt.browser);
+
+    let mut card = column![
+        row![
+            text("BROWSER EXTENSION").size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+            space::horizontal(),
+            pill_badge(badge_label, accent),
+        ]
+        .align_y(Alignment::Center),
+        text(instructions.title.clone()).size(20).font(theme::FONT_BOLD).color(p.text_primary),
+        text(instructions.body.clone()).size(13).color(p.text_secondary),
+    ]
+    .spacing(10);
+
+    card = card.push(view_extension_prompt_tile(prompt, &instructions, browser, accent, p));
+
+    if !instructions.enable_steps.is_empty() {
+        card = card.push(text("ENABLE THE EXTENSION").size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted));
+        card = card.push(view_numbered_steps(&instructions.enable_steps, p));
+    }
+    if !instructions.install_steps.is_empty() {
+        let label = if instructions.enable_steps.is_empty() {
+            "INSTALL THE EXTENSION"
+        } else {
+            "IF IT IS STILL MISSING, REINSTALL"
+        };
+        card = card.push(text(label).size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted));
+        card = card.push(view_numbered_steps(&instructions.install_steps, p));
+        card = card.push(
+            container(
+                column![
+                    text("SELECT THIS INSTALLED PATH").size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+                    text(instructions.install_path.clone()).size(12).font(theme::FONT_MONO).color(p.text_primary),
+                ]
+                .spacing(4),
+            )
+            .width(Length::Fill)
+            .padding([9, 11])
+            .style(theme::list_container_style(p)),
+        );
+    }
+    if let Some(note) = &instructions.note {
+        card = card.push(text(note.clone()).size(12).color(p.warn));
+    }
+    if prompt.locked_block_active {
+        let locked = format!(
+            "This block is locked until its lock expires. The countdown keeps running and {browser} closes when it ends."
+        );
+        card = card.push(
+            container(text(locked).size(12).color(accent))
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(theme::warning_tile_style(accent)),
+        );
+    }
+
+    let dismiss = Message::DismissExtensionPrompt { browser: key.browser, deadline_at_secs: key.deadline_at_secs };
+    let copy = Message::CopyExtensionSteps(extension_prompt::prompt_copy_text(prompt));
+    card = card.push(
+        row![
+            text("Timer keeps running if dismissed.").size(12).color(p.text_muted).width(Length::Fill),
+            button(text("Dismiss").size(13).font(theme::FONT_MEDIUM))
+                .padding([8, 14])
+                .style(theme::secondary_button_style(p))
+                .on_press(dismiss),
+            button(text("Copy steps").size(13).font(theme::FONT_SEMIBOLD))
+                .padding([8, 16])
+                .style(theme::primary_button_style(p))
+                .on_press(copy),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    );
+
+    container(scrollable(card).height(Length::Shrink))
+        .width(Length::Fill)
+        .max_width(580)
+        .padding(22)
+        .style(theme::modal_card_style(p))
+        .into()
+}
+
+fn view_extension_prompt_tile(
+    prompt: &BrowserExtensionPrompt,
+    instructions: &extension_prompt::PromptInstructions,
+    browser: &str,
+    accent: Color,
+    p: Palette,
+) -> Element<'static, Message> {
+    if prompt.state == ExtensionPromptState::Expired {
+        return container(
+            text(format!(
+                "Install the extension, then reopen {browser}. {browser} reconnects only after the extension loads."
+            ))
+            .size(13)
+            .color(p.text_primary),
+        )
+        .width(Length::Fill)
+        .padding([14, 16])
+        .style(theme::warning_tile_style(accent))
+        .into();
+    }
+    container(
+        row![
+            text(instructions.countdown.clone()).size(32).font(theme::FONT_BOLD).color(accent),
+            column![
+                text("TIME REMAINING").size(10).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+                text(format!("{browser} closes when this reaches 0:00.")).size(12).color(p.text_secondary),
+            ]
+            .spacing(3),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([14, 16])
+    .style(theme::warning_tile_style(accent))
+    .into()
+}
+
+fn view_numbered_steps(steps: &[String], p: Palette) -> Element<'static, Message> {
+    let mut col = column![].spacing(4);
+    for (index, step) in steps.iter().enumerate() {
+        col = col.push(text(format!("{}. {step}", index + 1)).size(13).color(p.text_primary));
+    }
+    col.into()
 }

@@ -6,6 +6,8 @@ use bastion_core::BlockId;
 pub const ALLOWANCE_ICON: &str = "dialog-warning";
 /// Icon used by block-start reminders.
 pub const REMINDER_ICON: &str = "dialog-information";
+/// Icon used by missing/disabled browser extension prompts.
+pub const EXTENSION_ICON: &str = "dialog-warning";
 
 /// Notification urgency passed to `notify-send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

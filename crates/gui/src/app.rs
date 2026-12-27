@@ -12,17 +12,20 @@ use bastion_core::{
     AllowanceStatus, AppRule, BlockId, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport,
     FrozenMode, MAX_WEEKLY_SECS, Mode, RefillPeriod, Schedule, WebRule, format_local_date, validate_date,
 };
-use bastion_ipc::{BlockInfo, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response};
+use bastion_ipc::{
+    BlockInfo, BrowserExtensionPrompt, BrowserKind, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response,
+};
 use bastion_platform::{ActiveWindow, ActiveWindowTracker};
 use iced::{Color, Size, Subscription, Task, Theme, window};
 use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, ZonedDateTime};
 use uuid::Uuid;
 
+use crate::extension_prompt;
 use crate::ipc_client::{self, DaemonSnapshot, StatsSnapshot, UpdateBlockError, parse_duration_secs};
 #[cfg(test)]
 use crate::notification::escape_applescript_string;
-use crate::notification::{self, ALLOWANCE_ICON, REMINDER_ICON, Urgency};
+use crate::notification::{self, ALLOWANCE_ICON, EXTENSION_ICON, REMINDER_ICON, Urgency};
 use crate::reminder::{BlockStartReminder, ReminderTracker};
 use crate::schedule_grid::{ScheduleGrid, SchedulePreset};
 use crate::settings::{
@@ -65,6 +68,21 @@ pub enum Page {
 pub enum BannerKind {
     Success,
     Error,
+}
+
+/// Stable key for one browser extension prompt episode (deadline plus browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExtensionEpisodeKey {
+    pub browser: BrowserKind,
+    pub deadline_at_secs: i64,
+}
+
+impl ExtensionEpisodeKey {
+    /// Builds the episode key from a daemon prompt; prompts without a deadline use a state fallback.
+    pub fn of(prompt: &BrowserExtensionPrompt) -> Self {
+        let deadline_at_secs = prompt.deadline_at_secs.unwrap_or(if prompt.ever_connected { -2 } else { -1 });
+        Self { browser: prompt.browser, deadline_at_secs }
+    }
 }
 
 /// Top status or error notification banner.
@@ -951,6 +969,10 @@ pub enum Message {
     Navigate(Page),
     DismissBanner,
     BannerExpired(u64),
+    DismissExtensionPrompt { browser: BrowserKind, deadline_at_secs: i64 },
+    ShowExtensionPrompt { browser: BrowserKind, deadline_at_secs: i64 },
+    CopyExtensionSteps(String),
+    ToggleShowExtensionInstallDialog(bool),
 
     ToggleBlockDetails(BlockId),
     ToggleBlockEnabled(BlockId),
@@ -1095,6 +1117,8 @@ pub struct BastionApp {
     pub reminder_timezone: TimeZone,
     pub block_reminder_lead_input: String,
     pub block_reminder_lead_error: Option<String>,
+    extension_dismissed: BTreeSet<ExtensionEpisodeKey>,
+    extension_notified: BTreeSet<ExtensionEpisodeKey>,
 }
 
 fn detect_window_tracker() -> Arc<dyn ActiveWindowTracker> {
@@ -1169,6 +1193,8 @@ impl BastionApp {
             reminder_timezone: TimeZone::system(),
             block_reminder_lead_input,
             block_reminder_lead_error: None,
+            extension_dismissed: BTreeSet::new(),
+            extension_notified: BTreeSet::new(),
         };
 
         let mut tasks = vec![app.fetch_snapshot_task()];
@@ -1257,6 +1283,7 @@ impl BastionApp {
     }
 
     /// Top-level message dispatcher.
+    #[expect(clippy::too_many_lines, reason = "flat dispatch over top-level app messages")]
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(_) => self.sync_tray_task(),
@@ -1291,6 +1318,18 @@ impl BastionApp {
                     self.banner = None;
                 }
                 Task::none()
+            }
+            Message::DismissExtensionPrompt { browser, deadline_at_secs } => {
+                self.extension_dismissed.insert(ExtensionEpisodeKey { browser, deadline_at_secs });
+                Task::none()
+            }
+            Message::ShowExtensionPrompt { browser, deadline_at_secs } => {
+                self.extension_dismissed.remove(&ExtensionEpisodeKey { browser, deadline_at_secs });
+                Task::none()
+            }
+            Message::CopyExtensionSteps(text) => iced::clipboard::write(text),
+            Message::ToggleShowExtensionInstallDialog(enabled) => {
+                self.apply_settings_change(&Message::ToggleShowExtensionInstallDialog(enabled))
             }
             Message::ToggleBlockDetails(id) => {
                 if !self.expanded_blocks.remove(&id) {
@@ -1362,6 +1401,15 @@ impl BastionApp {
     fn handle_snapshot_loaded(&mut self, result: Result<DaemonSnapshot, String>) -> Task<Message> {
         self.apply_snapshot(result);
         let mut tasks = Vec::new();
+        for (block_id, title, body) in self.collect_extension_notifications() {
+            tasks.push(
+                Task::future(async move {
+                    notification::send_desktop_notification(block_id, &title, &body, Urgency::Critical, EXTENSION_ICON)
+                        .await;
+                })
+                .discard(),
+            );
+        }
         if self.settings.allowance_notifications_enabled
             && let Some(snap) = &self.snapshot
         {
@@ -1589,6 +1637,33 @@ impl BastionApp {
         self.snapshot.as_ref()?.blocks.iter().find(|b| b.id == id)
     }
 
+    /// Extension prompts reported by the daemon for active website blocks.
+    pub fn extension_prompts(&self) -> &[BrowserExtensionPrompt] {
+        self.snapshot.as_ref().map_or(&[], |snapshot| snapshot.status.browser_enforcer.extension_prompts.as_slice())
+    }
+
+    /// Prompt whose dialog should be shown: the first undismissed episode when the dialog setting is on.
+    pub fn active_extension_prompt(&self) -> Option<&BrowserExtensionPrompt> {
+        if !self.settings.show_extension_install_dialog {
+            return None;
+        }
+        self.extension_prompts()
+            .iter()
+            .find(|prompt| !self.extension_dismissed.contains(&ExtensionEpisodeKey::of(prompt)))
+    }
+
+    fn collect_extension_notifications(&mut self) -> Vec<(BlockId, String, String)> {
+        let prompts: Vec<BrowserExtensionPrompt> = self.extension_prompts().to_vec();
+        let mut notifications = Vec::new();
+        for prompt in prompts {
+            if self.extension_notified.insert(ExtensionEpisodeKey::of(&prompt)) {
+                let (title, body) = extension_prompt::prompt_notification(&prompt);
+                notifications.push((BlockId::nil(), title, body));
+            }
+        }
+        notifications
+    }
+
     fn set_banner(&mut self, kind: BannerKind, text: impl Into<String>) -> Task<Message> {
         self.banner_seq = self.banner_seq.wrapping_add(1);
         let seq = self.banner_seq;
@@ -1668,6 +1743,10 @@ impl BastionApp {
                 if is_valid_block_start_reminder_lead(*minutes) {
                     self.set_block_reminder_lead(*minutes);
                 }
+                None
+            }
+            Message::ToggleShowExtensionInstallDialog(enabled) => {
+                self.settings.show_extension_install_dialog = *enabled;
                 None
             }
             _ => None,
@@ -2816,6 +2895,8 @@ mod tests {
             reminder_timezone: TimeZone::fixed(jiff::tz::offset(0)),
             block_reminder_lead_input: "5".to_owned(),
             block_reminder_lead_error: None,
+            extension_dismissed: BTreeSet::new(),
+            extension_notified: BTreeSet::new(),
         }
     }
 
@@ -4322,5 +4403,136 @@ mod tests {
             state["fired"][0]["start"],
             jiff::civil::date(2026, 12, 14).at(9, 1, 0, 0).to_zoned_datetime(tz).unwrap().timestamp().as_second()
         );
+    }
+
+    fn sample_extension_prompt(
+        browser: BrowserKind,
+        state: bastion_ipc::ExtensionPromptState,
+        remaining: u64,
+        deadline: i64,
+    ) -> BrowserExtensionPrompt {
+        BrowserExtensionPrompt {
+            browser,
+            state,
+            ever_connected: state != bastion_ipc::ExtensionPromptState::Missing,
+            grace_total_secs: if state == bastion_ipc::ExtensionPromptState::Disabled { 60 } else { 300 },
+            grace_remaining_secs: remaining,
+            deadline_at_secs: Some(deadline),
+            locked_block_active: false,
+            heartbeat_age_secs: None,
+            profiles: Vec::new(),
+        }
+    }
+
+    fn snapshot_with_prompts(prompts: Vec<BrowserExtensionPrompt>) -> DaemonSnapshot {
+        let mut status = sample_status(1, 1, 0);
+        status.browser_enforcer.extension_prompts = prompts;
+        DaemonSnapshot { status, blocks: Vec::new() }
+    }
+
+    #[test]
+    fn extension_dialog_is_shown_per_episode_and_dismissal_only_hides_the_dialog() {
+        let mut app = test_app();
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Missing,
+            298,
+            1_800_000_300,
+        )])));
+        assert!(app.active_extension_prompt().is_some());
+        assert_eq!(app.extension_prompts().len(), 1);
+
+        let _ = app
+            .update(Message::DismissExtensionPrompt { browser: BrowserKind::Chrome, deadline_at_secs: 1_800_000_300 });
+        assert!(app.active_extension_prompt().is_none());
+        assert_eq!(app.extension_prompts().len(), 1, "warning banner data remains while blocking is active");
+
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Expired,
+            0,
+            1_800_000_300,
+        )])));
+        assert!(app.active_extension_prompt().is_none(), "same episode stays dismissed across state changes");
+
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Missing,
+            300,
+            1_800_001_000,
+        )])));
+        assert!(app.active_extension_prompt().is_some(), "a new episode shows the dialog again");
+
+        let _ =
+            app.update(Message::ShowExtensionPrompt { browser: BrowserKind::Chrome, deadline_at_secs: 1_800_000_300 });
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Missing,
+            250,
+            1_800_000_300,
+        )])));
+        assert!(app.active_extension_prompt().is_some(), "warning banner action reopens a dismissed dialog");
+    }
+
+    #[test]
+    fn extension_dialog_setting_hides_the_dialog_but_keeps_prompts_active() {
+        let mut app = test_app();
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Firefox,
+            bastion_ipc::ExtensionPromptState::Disabled,
+            59,
+            1_800_000_060,
+        )])));
+        assert!(app.active_extension_prompt().is_some());
+        let _ = app.update(Message::ToggleShowExtensionInstallDialog(false));
+        assert!(!app.settings.show_extension_install_dialog);
+        assert!(app.active_extension_prompt().is_none());
+        assert_eq!(app.extension_prompts().len(), 1);
+        let _ = app.update(Message::ToggleShowExtensionInstallDialog(true));
+        assert!(app.settings.show_extension_install_dialog);
+        assert!(app.active_extension_prompt().is_some());
+    }
+
+    #[test]
+    fn extension_notifications_fire_once_per_episode_and_not_per_poll() {
+        let mut app = test_app();
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Missing,
+            298,
+            1_800_000_300,
+        )])));
+        let first = app.collect_extension_notifications();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, "Bastion: install the extension for Chrome");
+        assert!(first[0].2.contains("4:58"));
+        assert!(app.collect_extension_notifications().is_empty(), "same poll episode must not notify again");
+
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![sample_extension_prompt(
+            BrowserKind::Chrome,
+            bastion_ipc::ExtensionPromptState::Expired,
+            0,
+            1_800_000_300,
+        )])));
+        assert!(app.collect_extension_notifications().is_empty(), "expiry in same episode must not notify again");
+
+        app.apply_snapshot(Ok(snapshot_with_prompts(vec![
+            sample_extension_prompt(
+                BrowserKind::Chrome,
+                bastion_ipc::ExtensionPromptState::Missing,
+                300,
+                1_800_001_000,
+            ),
+            sample_extension_prompt(
+                BrowserKind::Firefox,
+                bastion_ipc::ExtensionPromptState::Disabled,
+                59,
+                1_800_002_000,
+            ),
+        ])));
+        let next = app.collect_extension_notifications();
+        assert_eq!(next.len(), 2, "one notification per browser episode");
+        assert_eq!(next[1].1, "Bastion: re-enable the extension in Firefox");
+        assert_eq!(app.collect_extension_notifications(), Vec::new());
     }
 }

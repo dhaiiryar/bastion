@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 BIN_DIR="${BASTION_BIN_DIR:-${REPO_ROOT}/target/release}"
+EXTENSION_DIR="${BASTION_EXTENSION_DIR:-${REPO_ROOT}/extension/dist}"
 PLIST_SRC="${SCRIPT_DIR}/com.bastion.daemon.plist"
 PREFIX_BIN="/usr/local/bin"
 LAUNCHD_DIR="/Library/LaunchDaemons"
@@ -26,8 +27,9 @@ Usage: install-macos.sh [OPTIONS]
 Install or uninstall Bastion and its LaunchDaemon on macOS.
 
 Options:
-  --bin-dir <dir>   Directory containing compiled binaries (default: target/release)
-  --plist <path>    Path to com.bastion.daemon.plist (default: packaging/macos/com.bastion.daemon.plist)
+  --bin-dir <dir>       Directory containing compiled binaries (default: target/release)
+  --extension-dir <dir> Directory containing built extension chrome/firefox dirs (default: extension/dist)
+  --plist <path>        Path to com.bastion.daemon.plist (default: packaging/macos/com.bastion.daemon.plist)
   --dry-run         Print planned commands without modifying the system
   --uninstall       Verify no locks are active and remove Bastion
   -h, --help        Show this help message
@@ -78,6 +80,16 @@ parse_args() {
             --bin-dir=*)
                 BIN_DIR="${1#*=}"
                 [[ -n "$BIN_DIR" ]] || die "option '--bin-dir' requires a non-empty argument"
+                shift
+                ;;
+            --extension-dir)
+                need_arg "$@"
+                EXTENSION_DIR="$2"
+                shift 2
+                ;;
+            --extension-dir=*)
+                EXTENSION_DIR="${1#*=}"
+                [[ -n "$EXTENSION_DIR" ]] || die "option '--extension-dir' requires a non-empty argument"
                 shift
                 ;;
             --plist)
@@ -153,6 +165,12 @@ do_install() {
         [[ -x "${BIN_DIR}/${bin}" ]] || die "missing executable binary: ${BIN_DIR}/${bin}"
     done
 
+    local browser
+    for browser in chrome firefox; do
+        [[ -f "${EXTENSION_DIR}/${browser}/manifest.json" ]] \
+            || die "missing built ${browser} extension manifest: ${EXTENSION_DIR}/${browser}/manifest.json"
+    done
+
     run_priv install -d -m 0755 -o root -g wheel "$PREFIX_BIN"
     for bin in "${required_bins[@]}"; do
         run_priv install -m 0755 -o root -g wheel "${BIN_DIR}/${bin}" "${PREFIX_BIN}/${bin}"
@@ -166,6 +184,13 @@ do_install() {
 
     run_priv install -d -m 0755 -o root -g wheel "$RUNTIME_DIR"
     run_priv install -d -m 0700 -o root -g wheel "$SUPPORT_DIR"
+    run_priv install -d -m 0755 -o root -g wheel "$SUPPORT_DIR/extension"
+    for browser in chrome firefox; do
+        run_priv rm -rf "$SUPPORT_DIR/extension/${browser}"
+        run_priv cp -a "$EXTENSION_DIR/${browser}" "$SUPPORT_DIR/extension/${browser}"
+    done
+    run_priv chown -R root:wheel "$SUPPORT_DIR/extension"
+    run_priv chmod -R u=rwX,go=rX "$SUPPORT_DIR/extension"
     run_priv install -d -m 0755 -o root -g wheel "$LOG_DIR"
     run_priv install -d -m 0755 -o root -g wheel "$LAUNCHD_DIR"
 
@@ -199,7 +224,7 @@ do_uninstall() {
         "${PREFIX_BIN}/bastion-nmh" \
         "${PREFIX_BIN}/bastion-gui"
 
-    run_priv rm -rf "$RUNTIME_DIR"
+    run_priv rm -rf "$RUNTIME_DIR" "$SUPPORT_DIR/extension"
 
     info "Bastion uninstalled successfully."
 }
