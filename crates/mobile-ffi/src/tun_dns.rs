@@ -1,33 +1,39 @@
-//! Raw IPv4/IPv6 UDP DNS packet parsing, `DoT`/`DoH` leak blocking, and local sinkhole reply synthesis.
+//! Raw IPv4/IPv6 UDP DNS packet parsing, `DoT`/`DoH`/`TCP-DNS` leak blocking, and local sinkhole reply synthesis.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 
-use bastion_core::WebRule;
+use bastion_core::{Block, BlockId, PolicySnapshot, RuntimeBlockState, WebRule};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+use jiff::Timestamp;
 
-use crate::{MobileFfiError, doh};
+use crate::{MobileFfiError, doh, parse_json, resolve_timezone};
 
-const PROTO_TCP: u8 = 6;
-const PROTO_UDP: u8 = 17;
+pub(crate) const PROTO_TCP: u8 = 6;
+pub(crate) const PROTO_UDP: u8 = 17;
 const IPV6_HOP_BY_HOP: u8 = 0;
 const IPV6_ROUTING: u8 = 43;
 #[cfg(test)]
 const IPV6_FRAGMENT: u8 = 44;
 const IPV6_DEST_OPTIONS: u8 = 60;
-const DNS_PORT: u16 = 53;
-const DOT_PORT: u16 = 853;
-const DOH_PORT: u16 = 443;
+pub(crate) const DNS_PORT: u16 = 53;
+pub(crate) const DOT_PORT: u16 = 853;
+pub(crate) const DOH_PORT: u16 = 443;
+pub(crate) const TCP_FLAG_SYN: u8 = 0x02;
+pub(crate) const TCP_FLAG_RST: u8 = 0x04;
+pub(crate) const TCP_FLAG_ACK: u8 = 0x10;
 const BLOCKED_TTL_SECS: u32 = 5;
 const MAX_IPV6_EXT_HEADERS: usize = 8;
 
 /// Action the Android `VpnService` TUN loop should take for a raw packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TunPacketAction {
-    /// Write `packet` directly back to the TUN interface (local sinkhole reply).
+    /// Write `packet` directly back to the TUN interface (local sinkhole reply or TCP RST).
     ReplyLocal,
     /// Forward `dns_query` over a `VpnService.protect()`-ed UDP socket to the upstream resolver,
     /// then wrap the response with [`build_tun_dns_reply`].
@@ -40,7 +46,7 @@ pub enum TunPacketAction {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TunPacketResult {
     pub action: TunPacketAction,
-    /// Synthesized IPv4/IPv6 UDP reply when `action == ReplyLocal`.
+    /// Synthesized IPv4/IPv6 UDP DNS reply (or TCP RST) when `action == ReplyLocal`.
     pub packet: Vec<u8>,
     /// Raw DNS query payload when `action == ForwardDns`.
     pub dns_query: Vec<u8>,
@@ -51,31 +57,143 @@ pub struct TunPacketResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedIpUdp {
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
-    src_port: u16,
-    dst_port: u16,
-    payload_start: usize,
-    payload_end: usize,
+pub(crate) struct ParsedIpUdp {
+    pub(crate) src_ip: IpAddr,
+    pub(crate) dst_ip: IpAddr,
+    pub(crate) src_port: u16,
+    pub(crate) dst_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ParsedIpTransport {
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
-    protocol: u8,
-    src_port: u16,
-    dst_port: u16,
-    payload_start: usize,
-    payload_end: usize,
+pub(crate) struct ParsedIpTransport {
+    pub(crate) src_ip: IpAddr,
+    pub(crate) dst_ip: IpAddr,
+    pub(crate) protocol: u8,
+    pub(crate) src_port: u16,
+    pub(crate) dst_port: u16,
+    pub(crate) tcp_seq: u32,
+    pub(crate) tcp_ack: u32,
+    pub(crate) tcp_flags: u8,
+    pub(crate) payload_start: usize,
+    pub(crate) payload_end: usize,
+}
+
+impl ParsedIpTransport {
+    pub(crate) fn to_udp_meta(self) -> ParsedIpUdp {
+        ParsedIpUdp { src_ip: self.src_ip, dst_ip: self.dst_ip, src_port: self.src_port, dst_port: self.dst_port }
+    }
+
+    pub(crate) fn payload_len(self) -> usize {
+        self.payload_end.saturating_sub(self.payload_start)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CachedMatcher {
+    Snapshot(Arc<PolicySnapshot>),
+    Rules(Arc<[WebRule]>),
+}
+
+impl CachedMatcher {
+    fn is_domain_blocked(&self, host: &str) -> bool {
+        match self {
+            Self::Snapshot(snap) => snap.is_domain_blocked(host),
+            Self::Rules(rules) => rules.iter().any(|rule| rule.matches_domain(host)),
+        }
+    }
+}
+
+/// Stateful DNS policy engine that caches parsed `bastion-core` rules across packets.
+#[derive(Debug, uniffi::Object)]
+pub struct TunDnsEngine {
+    matcher: RwLock<CachedMatcher>,
+}
+
+impl Default for TunDnsEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[uniffi::export]
+impl TunDnsEngine {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self { matcher: RwLock::new(CachedMatcher::Rules(Arc::from([]))) }
+    }
+
+    /// Replaces cached rules with raw blocklist rule strings.
+    pub fn update_blocked_rules(&self, blocked_rules: Vec<String>) {
+        let parsed: Arc<[WebRule]> =
+            blocked_rules.iter().filter_map(|raw| WebRule::from_str(raw).ok()).collect::<Vec<_>>().into();
+        if let Ok(mut guard) = self.matcher.write() {
+            *guard = CachedMatcher::Rules(parsed);
+        }
+    }
+
+    /// Replaces the cached policy with a full `bastion-core` [`PolicySnapshot`] (supporting
+    /// both blocklist and allowlist modes, schedules, allowance exemptions, and Pomodoro breaks).
+    pub fn update_policy(
+        &self,
+        blocks_json: String,
+        allowance_remaining_ids: Vec<String>,
+        on_break_ids: Vec<String>,
+        now_epoch_secs: i64,
+        tz_id: Option<String>,
+    ) -> Result<(), MobileFfiError> {
+        let snapshot = build_policy_snapshot(
+            &blocks_json,
+            &allowance_remaining_ids,
+            &on_break_ids,
+            now_epoch_secs,
+            tz_id.as_deref(),
+        )?;
+        if let Ok(mut guard) = self.matcher.write() {
+            *guard = CachedMatcher::Snapshot(Arc::new(snapshot));
+        }
+        Ok(())
+    }
+
+    /// Evaluates one raw IPv4/IPv6 packet against the cached policy without re-parsing rules.
+    pub fn process_packet(&self, packet: Vec<u8>, vpn_dns_ipv4: String, vpn_dns_ipv6: String) -> TunPacketResult {
+        let matcher = self.matcher.read().map_or_else(|poisoned| poisoned.into_inner().clone(), |guard| guard.clone());
+        evaluate_tun_packet(&packet, &matcher, &vpn_dns_ipv4, &vpn_dns_ipv6, false)
+    }
+}
+
+pub(crate) fn build_policy_snapshot(
+    blocks_json: &str,
+    allowance_remaining_ids: &[String],
+    on_break_ids: &[String],
+    now_epoch_secs: i64,
+    tz_id: Option<&str>,
+) -> Result<PolicySnapshot, MobileFfiError> {
+    let blocks: Vec<Block> = parse_json(blocks_json)?;
+    let now = Timestamp::from_second(now_epoch_secs).map_err(|e| MobileFfiError::TimeZone { detail: e.to_string() })?;
+    let tz = resolve_timezone(tz_id)?;
+    let local = now.to_zoned_datetime(tz).datetime();
+    let runtime = RuntimeBlockState {
+        allowance_remaining: parse_block_ids(allowance_remaining_ids)?,
+        on_break: parse_block_ids(on_break_ids)?,
+    };
+    Ok(PolicySnapshot::from_blocks_with_runtime(&blocks, local, None, now, &runtime))
+}
+
+fn parse_block_ids(raw_ids: &[String]) -> Result<HashSet<BlockId>, MobileFfiError> {
+    let mut set = HashSet::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let id = BlockId::parse_str(raw.trim())
+            .map_err(|e| MobileFfiError::Validation { detail: format!("invalid block id `{raw}`: {e}") })?;
+        set.insert(id);
+    }
+    Ok(set)
 }
 
 /// Evaluates one raw IPv4 or IPv6 packet from the Android TUN interface against `blocked_rules`.
 ///
-/// Direct `DoT` (port 853), known `DoH` resolver traffic (port 443 TCP/UDP), stray direct DNS
-/// queries addressed outside `vpn_dns_ipv4`/`vpn_dns_ipv6`, fragmented IPv6 packets, and
-/// unhandled IPv6/IPv4 packets are dropped so nothing leaks outside the local sinkhole.
+/// Direct `DoT`/`DoQ` (port 853), `TCP/53` DNS, known `DoH` resolver traffic (port 443 TCP/UDP),
+/// stray direct DNS queries addressed outside `vpn_dns_ipv4`/`vpn_dns_ipv6`, fragmented packets,
+/// and unhandled packets are dropped so nothing leaks outside the local sinkhole.
 #[uniffi::export]
 pub fn process_tun_packet(
     packet: Vec<u8>,
@@ -83,15 +201,31 @@ pub fn process_tun_packet(
     vpn_dns_ipv4: String,
     vpn_dns_ipv6: String,
 ) -> TunPacketResult {
-    let Some(parsed) = parse_ip_transport(&packet) else {
+    let parsed_rules: Arc<[WebRule]> =
+        blocked_rules.iter().filter_map(|raw| WebRule::from_str(raw).ok()).collect::<Vec<_>>().into();
+    evaluate_tun_packet(&packet, &CachedMatcher::Rules(parsed_rules), &vpn_dns_ipv4, &vpn_dns_ipv6, false)
+}
+
+/// Shared packet decision routine used by both [`process_tun_packet`] and [`TunDnsEngine`].
+fn evaluate_tun_packet(
+    packet: &[u8],
+    matcher: &CachedMatcher,
+    vpn_dns_ipv4: &str,
+    vpn_dns_ipv6: &str,
+    emit_tcp_rst: bool,
+) -> TunPacketResult {
+    let Some(parsed) = parse_ip_transport(packet) else {
         return drop_result("malformed_or_unsupported_ip");
     };
 
     if parsed.dst_port == DOT_PORT {
-        return drop_result("dot_blocked");
+        return blocked_transport_result(parsed, emit_tcp_rst, "dot_blocked");
     }
     if parsed.dst_port == DOH_PORT && is_known_doh_ip(parsed.dst_ip) {
-        return drop_result("doh_blocked");
+        return blocked_transport_result(parsed, emit_tcp_rst, "doh_blocked");
+    }
+    if parsed.protocol == PROTO_TCP && parsed.dst_port == DNS_PORT {
+        return blocked_transport_result(parsed, emit_tcp_rst, "tcp_dns_blocked");
     }
 
     if parsed.protocol != PROTO_UDP || parsed.dst_port != DNS_PORT {
@@ -103,6 +237,52 @@ pub fn process_tun_packet(
     }
 
     let dns_bytes = &packet[parsed.payload_start..parsed.payload_end];
+    evaluate_dns_udp(parsed, dns_bytes, matcher, vpn_dns_ipv4, vpn_dns_ipv6)
+}
+
+#[allow(dead_code)]
+pub(crate) fn evaluate_dns_for_snapshot(
+    parsed: ParsedIpTransport,
+    dns_bytes: &[u8],
+    snapshot: &PolicySnapshot,
+    vpn_dns_ipv4: &str,
+    vpn_dns_ipv6: &str,
+) -> TunPacketResult {
+    evaluate_dns_udp(
+        parsed,
+        dns_bytes,
+        &CachedMatcher::Snapshot(Arc::new(snapshot.clone())),
+        vpn_dns_ipv4,
+        vpn_dns_ipv6,
+    )
+}
+
+pub(crate) fn evaluate_dns_for_shared_snapshot(
+    parsed: ParsedIpTransport,
+    dns_bytes: &[u8],
+    snapshot: &Arc<PolicySnapshot>,
+    vpn_dns_ipv4: &str,
+    vpn_dns_ipv6: &str,
+) -> TunPacketResult {
+    let Ok(req) = Message::from_vec(dns_bytes) else {
+        return drop_result("malformed_dns");
+    };
+    if req.message_type != MessageType::Query || req.op_code != OpCode::Query || req.queries.is_empty() {
+        return drop_result("invalid_dns_query");
+    }
+    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, |h| snapshot.is_domain_blocked(h)) {
+        return reply_blocked_dns(parsed, &req, matched_query, matched_domain);
+    }
+    check_allowed_dns_target(parsed, dns_bytes, vpn_dns_ipv4, vpn_dns_ipv6)
+}
+
+fn evaluate_dns_udp(
+    parsed: ParsedIpTransport,
+    dns_bytes: &[u8],
+    matcher: &CachedMatcher,
+    vpn_dns_ipv4: &str,
+    vpn_dns_ipv6: &str,
+) -> TunPacketResult {
     let Ok(req) = Message::from_vec(dns_bytes) else {
         return drop_result("malformed_dns");
     };
@@ -110,33 +290,40 @@ pub fn process_tun_packet(
         return drop_result("invalid_dns_query");
     }
 
-    let rules: Vec<WebRule> = blocked_rules.iter().filter_map(|raw| WebRule::from_str(raw).ok()).collect();
-    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, &rules) {
-        let Some(reply_dns) = build_blocked_dns_reply(&req, matched_query) else {
-            return drop_result("dns_encode_failed");
-        };
-        let Ok(reply_pkt) = build_udp_reply_packet(
-            ParsedIpUdp {
-                src_ip: parsed.src_ip,
-                dst_ip: parsed.dst_ip,
-                src_port: parsed.src_port,
-                dst_port: parsed.dst_port,
-                payload_start: parsed.payload_start,
-                payload_end: parsed.payload_end,
-            },
-            &reply_dns,
-        ) else {
-            return drop_result("reply_encode_failed");
-        };
-        return TunPacketResult {
-            action: TunPacketAction::ReplyLocal,
-            packet: reply_pkt,
-            dns_query: Vec::new(),
-            matched_domain: Some(matched_domain),
-            reason: "domain_blocked".to_owned(),
-        };
+    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, |h| matcher.is_domain_blocked(h)) {
+        return reply_blocked_dns(parsed, &req, matched_query, matched_domain);
     }
 
+    check_allowed_dns_target(parsed, dns_bytes, vpn_dns_ipv4, vpn_dns_ipv6)
+}
+
+fn reply_blocked_dns(
+    parsed: ParsedIpTransport,
+    req: &Message,
+    matched_query: &Query,
+    matched_domain: String,
+) -> TunPacketResult {
+    let Some(reply_dns) = build_blocked_dns_reply(req, matched_query) else {
+        return drop_result("dns_encode_failed");
+    };
+    let Ok(reply_pkt) = build_udp_reply_packet(parsed.to_udp_meta(), &reply_dns) else {
+        return drop_result("reply_encode_failed");
+    };
+    TunPacketResult {
+        action: TunPacketAction::ReplyLocal,
+        packet: reply_pkt,
+        dns_query: Vec::new(),
+        matched_domain: Some(matched_domain),
+        reason: "domain_blocked".to_owned(),
+    }
+}
+
+fn check_allowed_dns_target(
+    parsed: ParsedIpTransport,
+    dns_bytes: &[u8],
+    vpn_dns_ipv4: &str,
+    vpn_dns_ipv6: &str,
+) -> TunPacketResult {
     let expected_v4 = vpn_dns_ipv4.parse::<Ipv4Addr>().ok().map(IpAddr::V4);
     let expected_v6 = vpn_dns_ipv6.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
     if Some(parsed.dst_ip) != expected_v4 && Some(parsed.dst_ip) != expected_v6 {
@@ -156,26 +343,94 @@ pub fn process_tun_packet(
     }
 }
 
+fn blocked_transport_result(parsed: ParsedIpTransport, emit_tcp_rst: bool, reason: &str) -> TunPacketResult {
+    if emit_tcp_rst
+        && parsed.protocol == PROTO_TCP
+        && let Some(rst) = build_tcp_rst_for_packet(parsed)
+    {
+        return TunPacketResult {
+            action: TunPacketAction::ReplyLocal,
+            packet: rst,
+            dns_query: Vec::new(),
+            matched_domain: None,
+            reason: reason.to_owned(),
+        };
+    }
+    drop_result(reason)
+}
+
 /// Wraps an upstream DNS response payload back into a swapped IPv4/UDP or IPv6/UDP TUN reply packet.
 #[uniffi::export]
 pub fn build_tun_dns_reply(request_packet: Vec<u8>, dns_response: Vec<u8>) -> Result<Vec<u8>, MobileFfiError> {
     let parsed = parse_ip_transport(&request_packet).filter(|p| p.protocol == PROTO_UDP).ok_or_else(|| {
         MobileFfiError::Packet { detail: "request packet is not a valid IPv4/IPv6 UDP packet".into() }
     })?;
-    build_udp_reply_packet(
-        ParsedIpUdp {
-            src_ip: parsed.src_ip,
-            dst_ip: parsed.dst_ip,
-            src_port: parsed.src_port,
-            dst_port: parsed.dst_port,
-            payload_start: parsed.payload_start,
-            payload_end: parsed.payload_end,
-        },
-        &dns_response,
-    )
+    build_udp_reply_packet(parsed.to_udp_meta(), &dns_response)
 }
 
-fn drop_result(reason: &str) -> TunPacketResult {
+/// Synthesizes a valid RFC-checksummed TCP RST reply for a blocked TCP packet so apps fail fast.
+#[uniffi::export]
+pub fn build_tcp_rst_reply(packet: Vec<u8>) -> Option<Vec<u8>> {
+    let parsed = parse_ip_transport(&packet)?;
+    build_tcp_rst_for_packet(parsed)
+}
+
+pub(crate) fn build_tcp_rst_for_packet(parsed: ParsedIpTransport) -> Option<Vec<u8>> {
+    if parsed.protocol != PROTO_TCP || (parsed.tcp_flags & TCP_FLAG_RST) != 0 {
+        return None;
+    }
+    let payload_len = u32::try_from(parsed.payload_len()).unwrap_or(0);
+    let (seq, ack, flags) = if (parsed.tcp_flags & TCP_FLAG_SYN) != 0 {
+        (0u32, parsed.tcp_seq.wrapping_add(1).wrapping_add(payload_len), TCP_FLAG_RST | TCP_FLAG_ACK)
+    } else if (parsed.tcp_flags & TCP_FLAG_ACK) != 0 {
+        (parsed.tcp_ack, 0u32, TCP_FLAG_RST)
+    } else {
+        (0u32, parsed.tcp_seq.wrapping_add(payload_len), TCP_FLAG_RST | TCP_FLAG_ACK)
+    };
+
+    let mut tcp = [0u8; 20];
+    tcp[0..2].copy_from_slice(&parsed.dst_port.to_be_bytes());
+    tcp[2..4].copy_from_slice(&parsed.src_port.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 0x50; // 20-byte header
+    tcp[13] = flags;
+
+    match (parsed.src_ip, parsed.dst_ip) {
+        (IpAddr::V4(req_src), IpAddr::V4(req_dst)) => {
+            let total_len: u16 = 40;
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = PROTO_TCP;
+            pkt[12..16].copy_from_slice(&req_dst.octets());
+            pkt[16..20].copy_from_slice(&req_src.octets());
+            let ip_cksum = ones_complement_checksum(&pkt[..20]);
+            pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+            pkt[20..40].copy_from_slice(&tcp);
+            let tcp_cksum = ipv4_transport_checksum(req_dst, req_src, PROTO_TCP, &pkt[20..40]);
+            pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
+            Some(pkt)
+        }
+        (IpAddr::V6(req_src), IpAddr::V6(req_dst)) => {
+            let mut pkt = vec![0u8; 60];
+            pkt[0] = 0x60;
+            pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
+            pkt[6] = PROTO_TCP;
+            pkt[7] = 64;
+            pkt[8..24].copy_from_slice(&req_dst.octets());
+            pkt[24..40].copy_from_slice(&req_src.octets());
+            pkt[40..60].copy_from_slice(&tcp);
+            let tcp_cksum = ipv6_transport_checksum(req_dst, req_src, PROTO_TCP, &pkt[40..60]);
+            pkt[56..58].copy_from_slice(&tcp_cksum.to_be_bytes());
+            Some(pkt)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn drop_result(reason: &str) -> TunPacketResult {
     TunPacketResult {
         action: TunPacketAction::Drop,
         packet: Vec::new(),
@@ -185,18 +440,18 @@ fn drop_result(reason: &str) -> TunPacketResult {
     }
 }
 
-fn is_known_doh_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_known_doh_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => doh::DOH_IPV4.iter().any(|entry| entry.parse::<Ipv4Addr>().ok() == Some(v4)),
         IpAddr::V6(v6) => doh::DOH_IPV6.iter().any(|entry| entry.parse::<Ipv6Addr>().ok() == Some(v6)),
     }
 }
 
-fn first_blocked_query<'a>(req: &'a Message, rules: &[WebRule]) -> Option<(&'a Query, String)> {
+fn first_blocked_query(req: &Message, matches: impl Fn(&str) -> bool) -> Option<(&Query, String)> {
     for query in &req.queries {
         let host = query.name().to_utf8();
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-        if rules.iter().any(|rule| rule.matches_domain(&normalized)) {
+        if matches(&normalized) {
             return Some((query, normalized));
         }
     }
@@ -243,7 +498,7 @@ fn build_blocked_dns_reply(req: &Message, query: &Query) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn parse_ip_transport(packet: &[u8]) -> Option<ParsedIpTransport> {
+pub(crate) fn parse_ip_transport(packet: &[u8]) -> Option<ParsedIpTransport> {
     let version = packet.first()? >> 4;
     match version {
         4 => parse_ipv4_transport(packet),
@@ -333,6 +588,9 @@ fn parse_l4(src_ip: IpAddr, dst_ip: IpAddr, protocol: u8, l4: &[u8], l4_offset: 
                 protocol,
                 src_port,
                 dst_port,
+                tcp_seq: 0,
+                tcp_ack: 0,
+                tcp_flags: 0,
                 payload_start: l4_offset + 8,
                 payload_end: l4_offset + udp_len,
             })
@@ -343,7 +601,10 @@ fn parse_l4(src_ip: IpAddr, dst_ip: IpAddr, protocol: u8, l4: &[u8], l4_offset: 
             }
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+            let tcp_seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+            let tcp_ack = u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]);
             let data_offset = usize::from(l4[12] >> 4) * 4;
+            let tcp_flags = l4[13];
             if data_offset < 20 || data_offset > l4.len() {
                 return None;
             }
@@ -353,6 +614,9 @@ fn parse_l4(src_ip: IpAddr, dst_ip: IpAddr, protocol: u8, l4: &[u8], l4_offset: 
                 protocol,
                 src_port,
                 dst_port,
+                tcp_seq,
+                tcp_ack,
+                tcp_flags,
                 payload_start: l4_offset + data_offset,
                 payload_end: l4_offset + l4.len(),
             })
@@ -361,7 +625,7 @@ fn parse_l4(src_ip: IpAddr, dst_ip: IpAddr, protocol: u8, l4: &[u8], l4_offset: 
     }
 }
 
-fn build_udp_reply_packet(req: ParsedIpUdp, payload: &[u8]) -> Result<Vec<u8>, MobileFfiError> {
+pub(crate) fn build_udp_reply_packet(req: ParsedIpUdp, payload: &[u8]) -> Result<Vec<u8>, MobileFfiError> {
     let udp_len = 8usize
         .checked_add(payload.len())
         .and_then(|n| u16::try_from(n).ok())
@@ -386,8 +650,8 @@ fn build_udp_reply_packet(req: ParsedIpUdp, payload: &[u8]) -> Result<Vec<u8>, M
             pkt[22..24].copy_from_slice(&req.src_port.to_be_bytes());
             pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
             pkt[28..].copy_from_slice(payload);
-            let udp_cksum = ipv4_udp_checksum(req_dst, req_src, &pkt[20..]);
-            pkt[26..28].copy_from_slice(&udp_cksum.to_be_bytes());
+            let udp_cksum = ipv4_transport_checksum(req_dst, req_src, PROTO_UDP, &pkt[20..]);
+            pkt[26..28].copy_from_slice(&(if udp_cksum == 0 { 0xffff } else { udp_cksum }).to_be_bytes());
             Ok(pkt)
         }
         (IpAddr::V6(req_src), IpAddr::V6(req_dst)) => {
@@ -403,8 +667,9 @@ fn build_udp_reply_packet(req: ParsedIpUdp, payload: &[u8]) -> Result<Vec<u8>, M
             pkt[42..44].copy_from_slice(&req.src_port.to_be_bytes());
             pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
             pkt[48..].copy_from_slice(payload);
-            let udp_cksum = ipv6_udp_checksum(req_dst, req_src, &pkt[40..]);
-            pkt[46..48].copy_from_slice(&udp_cksum.to_be_bytes());
+            let udp_cksum = ipv6_transport_checksum(req_dst, req_src, PROTO_UDP, &pkt[40..]);
+            // RFC 8200 section 8.1: zero UDP checksum over IPv6 must be transmitted as 0xffff.
+            pkt[46..48].copy_from_slice(&(if udp_cksum == 0 { 0xffff } else { udp_cksum }).to_be_bytes());
             Ok(pkt)
         }
         _ => Err(MobileFfiError::Packet { detail: "mismatched IP address families".into() }),
@@ -433,34 +698,32 @@ fn ones_complement_checksum(header: &[u8]) -> u16 {
     finalize_checksum(sum_words(0, header))
 }
 
-fn ipv4_udp_checksum(src: Ipv4Addr, dst: Ipv4Addr, udp_segment: &[u8]) -> u16 {
-    let udp_len = u16::try_from(udp_segment.len()).expect("caller bounds UDP length to u16");
+fn ipv4_transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]) -> u16 {
+    let seg_len = u16::try_from(segment.len()).expect("caller bounds segment length to u16");
     let mut acc = 0u32;
     acc = sum_words(acc, &src.octets());
     acc = sum_words(acc, &dst.octets());
-    acc += u32::from(PROTO_UDP);
-    acc += u32::from(udp_len);
-    acc = sum_words(acc, udp_segment);
-    let cksum = finalize_checksum(acc);
-    if cksum == 0 { 0xffff } else { cksum }
+    acc += u32::from(protocol);
+    acc += u32::from(seg_len);
+    acc = sum_words(acc, segment);
+    finalize_checksum(acc)
 }
 
-fn ipv6_udp_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_segment: &[u8]) -> u16 {
-    let udp_len = u32::try_from(udp_segment.len()).expect("caller bounds UDP length to u32");
+fn ipv6_transport_checksum(src: Ipv6Addr, dst: Ipv6Addr, protocol: u8, segment: &[u8]) -> u16 {
+    let seg_len = u32::try_from(segment.len()).expect("caller bounds segment length to u32");
     let mut acc = 0u32;
     acc = sum_words(acc, &src.octets());
     acc = sum_words(acc, &dst.octets());
-    acc += udp_len >> 16;
-    acc += udp_len & 0xffff;
-    acc += u32::from(PROTO_UDP);
-    acc = sum_words(acc, udp_segment);
-    let cksum = finalize_checksum(acc);
-    // RFC 8200 section 8.1: zero UDP checksum over IPv6 must be transmitted as 0xffff.
-    if cksum == 0 { 0xffff } else { cksum }
+    acc += seg_len >> 16;
+    acc += seg_len & 0xffff;
+    acc += u32::from(protocol);
+    acc = sum_words(acc, segment);
+    finalize_checksum(acc)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use bastion_core::{BlockSettings, Mode};
     use hickory_proto::rr::Name;
 
     use super::*;
@@ -476,7 +739,7 @@ mod tests {
         msg.to_vec().unwrap()
     }
 
-    fn wrap_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn wrap_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
         let udp_len = u16::try_from(8 + payload.len()).unwrap();
         let total_len = 20 + udp_len;
         let mut pkt = vec![0u8; usize::from(total_len)];
@@ -492,12 +755,12 @@ mod tests {
         pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
         pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
         pkt[28..].copy_from_slice(payload);
-        let udp_cksum = ipv4_udp_checksum(src, dst, &pkt[20..]);
-        pkt[26..28].copy_from_slice(&udp_cksum.to_be_bytes());
+        let udp_cksum = ipv4_transport_checksum(src, dst, PROTO_UDP, &pkt[20..]);
+        pkt[26..28].copy_from_slice(&(if udp_cksum == 0 { 0xffff } else { udp_cksum }).to_be_bytes());
         pkt
     }
 
-    fn wrap_ipv6_udp(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn wrap_ipv6_udp(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
         let udp_len = u16::try_from(8 + payload.len()).unwrap();
         let mut pkt = vec![0u8; 40 + usize::from(udp_len)];
         pkt[0] = 0x60;
@@ -510,12 +773,32 @@ mod tests {
         pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
         pkt[44..46].copy_from_slice(&udp_len.to_be_bytes());
         pkt[48..].copy_from_slice(payload);
-        let udp_cksum = ipv6_udp_checksum(src, dst, &pkt[40..]);
-        pkt[46..48].copy_from_slice(&udp_cksum.to_be_bytes());
+        let udp_cksum = ipv6_transport_checksum(src, dst, PROTO_UDP, &pkt[40..]);
+        pkt[46..48].copy_from_slice(&(if udp_cksum == 0 { 0xffff } else { udp_cksum }).to_be_bytes());
         pkt
     }
 
-    fn wrap_ipv6_tcp(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    pub(crate) fn wrap_ipv4_tcp(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, flags: u8) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = PROTO_TCP;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        let ip_cksum = ones_complement_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..28].copy_from_slice(&100u32.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = flags;
+        let tcp_cksum = ipv4_transport_checksum(src, dst, PROTO_TCP, &pkt[20..40]);
+        pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
+        pkt
+    }
+
+    pub(crate) fn wrap_ipv6_tcp(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
         let mut pkt = vec![0u8; 60];
         pkt[0] = 0x60;
         pkt[4..6].copy_from_slice(&20u16.to_be_bytes());
@@ -526,6 +809,7 @@ mod tests {
         pkt[40..42].copy_from_slice(&src_port.to_be_bytes());
         pkt[42..44].copy_from_slice(&dst_port.to_be_bytes());
         pkt[52] = 0x50;
+        pkt[53] = TCP_FLAG_SYN;
         pkt
     }
 
@@ -557,7 +841,7 @@ mod tests {
         assert_ne!(udp_cksum, 0);
         let mut zeroed_seg = res_v6.packet[40..].to_vec();
         zeroed_seg[6..8].copy_from_slice(&[0, 0]);
-        assert_eq!(ipv6_udp_checksum(dns_v6, client_v6, &zeroed_seg), udp_cksum);
+        assert_eq!(ipv6_transport_checksum(dns_v6, client_v6, PROTO_UDP, &zeroed_seg), udp_cksum);
         let reply_v6 = Message::from_vec(&res_v6.packet[48..]).unwrap();
         assert_eq!(reply_v6.answers[0].data, RData::AAAA(AAAA(Ipv6Addr::UNSPECIFIED)));
     }
@@ -582,30 +866,35 @@ mod tests {
     }
 
     #[test]
-    fn drops_dot_doh_direct_dns_bypass_and_unhandled_ipv6() {
+    fn drops_dot_doh_tcp_dns_direct_dns_and_unhandled_ipv6() {
         let client_v4 = Ipv4Addr::new(10, 111, 222, 2);
         let client_v6: Ipv6Addr = "fd00:b457:10::2".parse().unwrap();
         let query = dns_query_bytes(1, "allowed.example.", RecordType::A);
 
-        // Direct IPv4 UDP/53 bypass to 8.8.8.8 is dropped rather than leaked.
-        let direct_v4 = wrap_ipv4_udp(client_v4, Ipv4Addr::new(8, 8, 8, 8), 40000, DNS_PORT, &query);
+        let direct_v4 = wrap_ipv4_udp(client_v4, Ipv4Addr::new(4, 2, 2, 1), 40000, DNS_PORT, &query);
         let r1 = process_tun_packet(direct_v4, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(r1.action, TunPacketAction::Drop);
         assert_eq!(r1.reason, "ipv4_direct_dns_bypass");
 
-        // Direct IPv6 UDP/53 bypass to Google IPv6 DNS is dropped.
+        let tcp_dns_v4 = wrap_ipv4_tcp(client_v4, Ipv4Addr::new(4, 2, 2, 1), 40010, DNS_PORT, TCP_FLAG_SYN);
+        let r_tcp = process_tun_packet(tcp_dns_v4.clone(), vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(r_tcp.action, TunPacketAction::Drop);
+        assert_eq!(r_tcp.reason, "tcp_dns_blocked");
+        let rst = build_tcp_rst_reply(tcp_dns_v4).unwrap();
+        assert_eq!(ones_complement_checksum(&rst[..20]), 0);
+        assert_eq!(rst[33], TCP_FLAG_RST | TCP_FLAG_ACK);
+        assert_eq!(u32::from_be_bytes([rst[28], rst[29], rst[30], rst[31]]), 101);
+
         let direct_v6 = wrap_ipv6_udp(client_v6, "2001:4860:4860::8888".parse().unwrap(), 40000, DNS_PORT, &query);
         let r2 = process_tun_packet(direct_v6, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(r2.action, TunPacketAction::Drop);
         assert_eq!(r2.reason, "ipv6_direct_dns_bypass");
 
-        // DoT TCP/853 over IPv6 is dropped.
         let dot_v6 = wrap_ipv6_tcp(client_v6, "2001:4860:4860::8888".parse().unwrap(), 40001, DOT_PORT);
         let r3 = process_tun_packet(dot_v6, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(r3.action, TunPacketAction::Drop);
         assert_eq!(r3.reason, "dot_blocked");
 
-        // DoH TCP/443 and UDP/443 (QUIC) to Cloudflare IPv6 resolver are dropped.
         let doh_tcp = wrap_ipv6_tcp(client_v6, "2606:4700:4700::1111".parse().unwrap(), 40002, DOH_PORT);
         let r4 = process_tun_packet(doh_tcp, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(r4.action, TunPacketAction::Drop);
@@ -616,11 +905,53 @@ mod tests {
         assert_eq!(r5.action, TunPacketAction::Drop);
         assert_eq!(r5.reason, "doh_blocked");
 
-        // Unhandled IPv6 UDP traffic (non-DNS, non-DoH) is dropped cleanly.
         let stray_v6 = wrap_ipv6_udp(client_v6, "2001:db8::1".parse().unwrap(), 40004, 12345, b"hi");
         let r6 = process_tun_packet(stray_v6, vec![], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(r6.action, TunPacketAction::Drop);
         assert_eq!(r6.reason, "ipv6_unhandled");
+    }
+
+    #[test]
+    fn cached_engine_supports_allowlist_and_runtime_exemptions() {
+        let engine = TunDnsEngine::new();
+        let client_v4 = Ipv4Addr::new(10, 111, 222, 2);
+        let dns_v4 = VPN_DNS_V4.parse().unwrap();
+
+        let mut allow = BlockSettings::new("Focus allowlist");
+        allow.mode = Mode::Allowlist;
+        allow.web_rules = vec!["docs.rs".parse().unwrap()];
+        let block = Block::new(uuid::Uuid::from_u128(99), allow);
+        let blocks_json = serde_json::to_string(&vec![block]).unwrap();
+
+        engine.update_policy(blocks_json.clone(), vec![], vec![], 1_800_000_000, Some("UTC".into())).unwrap();
+
+        let blocked_pkt =
+            wrap_ipv4_udp(client_v4, dns_v4, 40001, DNS_PORT, &dns_query_bytes(1, "reddit.com.", RecordType::A));
+        let allowed_pkt =
+            wrap_ipv4_udp(client_v4, dns_v4, 40002, DNS_PORT, &dns_query_bytes(2, "docs.rs.", RecordType::A));
+        assert_eq!(
+            engine.process_packet(blocked_pkt.clone(), VPN_DNS_V4.into(), VPN_DNS_V6.into()).action,
+            TunPacketAction::ReplyLocal
+        );
+        assert_eq!(
+            engine.process_packet(allowed_pkt, VPN_DNS_V4.into(), VPN_DNS_V6.into()).action,
+            TunPacketAction::ForwardDns
+        );
+
+        // Exempting the block for a Pomodoro break immediately stops blocking.
+        engine
+            .update_policy(
+                blocks_json,
+                vec![],
+                vec![uuid::Uuid::from_u128(99).to_string()],
+                1_800_000_000,
+                Some("UTC".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.process_packet(blocked_pkt, VPN_DNS_V4.into(), VPN_DNS_V6.into()).action,
+            TunPacketAction::ForwardDns
+        );
     }
 
     #[test]
@@ -630,7 +961,6 @@ mod tests {
         let query = dns_query_bytes(9, "blocked.test.", RecordType::AAAA);
         let base = wrap_ipv6_udp(client_v6, dns_v6, 50000, DNS_PORT, &query);
 
-        // Insert an 8-byte Destination Options header (next=UDP, hdr_ext_len=0 => 8 bytes).
         let mut with_ext = Vec::with_capacity(base.len() + 8);
         with_ext.extend_from_slice(&base[..40]);
         let new_payload_len = u16::from_be_bytes([base[4], base[5]]) + 8;
@@ -641,7 +971,6 @@ mod tests {
         let res = process_tun_packet(with_ext, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(res.action, TunPacketAction::ReplyLocal);
 
-        // Fragment header must be dropped so split DNS cannot evade filtering.
         let mut frag = base.clone();
         frag[6] = IPV6_FRAGMENT;
         let res_frag = process_tun_packet(frag, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());

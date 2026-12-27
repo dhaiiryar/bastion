@@ -1,0 +1,309 @@
+package app.bastion.mobile.ui
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.FactCheck
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.HealthIssue
+import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.data.AppPreferencesEntity
+import app.bastion.mobile.service.BastionEnforcementService
+import app.bastion.mobile.service.BastionVpnService
+import app.bastion.mobile.service.BastionVpnState
+import app.bastion.mobile.ui.screens.BlocksScreen
+import app.bastion.mobile.ui.screens.DashboardScreen
+import app.bastion.mobile.ui.screens.ScheduleScreen
+import app.bastion.mobile.ui.screens.SettingsScreen
+import app.bastion.mobile.ui.screens.TesterScreen
+import app.bastion.mobile.ui.theme.BastionTheme
+import app.bastion.mobile.ui.theme.BastionThemePreset
+import app.bastion.mobile.ui.theme.BastionUiScale
+import app.bastion.mobile.ui.theme.LocalBastionPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private enum class NavTab(val label: String, val icon: ImageVector) {
+    DASHBOARD("Overview", Icons.Outlined.Dashboard),
+    BLOCKS("Blocks", Icons.Outlined.Shield),
+    SCHEDULE("Schedule", Icons.Outlined.CalendarMonth),
+    TESTER("Tester", Icons.AutoMirrored.Outlined.FactCheck),
+    SETTINGS("Settings", Icons.Outlined.Settings),
+}
+
+class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_PROMPT_VPN = "prompt_vpn"
+    }
+
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            startVpnService()
+        }
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_PROMPT_VPN, false) == true) {
+            requestAndStartVpn()
+        }
+
+        setContent {
+            val app = application as BastionApplication
+            val scope = rememberCoroutineScope()
+            val prefs by app.repository.observePreferences().collectAsState(initial = AppPreferencesEntity())
+            var currentTab by remember { mutableStateOf(NavTab.DASHBOARD) }
+            var blocks by remember { mutableStateOf<List<ManagedBlock>>(emptyList()) }
+            var hasWebRules by remember { mutableStateOf(false) }
+            var hasAppRules by remember { mutableStateOf(false) }
+            var nowEpochSecs by remember { mutableStateOf(app.clockGuard.effectiveNowSecs()) }
+            var vpnSnapshot by remember { mutableStateOf(BastionVpnState.snapshot()) }
+            var clockStatus by remember { mutableStateOf(app.clockGuard.status()) }
+            var refreshToken by remember { mutableStateOf(0) }
+
+            val theme = BastionThemePreset.fromId(prefs.themeId)
+            val uiScale = BastionUiScale.fromId(prefs.uiScaleId)
+
+            LaunchedEffect(Unit) {
+                while (true) {
+                    vpnSnapshot = BastionVpnState.snapshot()
+                    clockStatus = app.clockGuard.status()
+                    nowEpochSecs = clockStatus.effectiveNowSecs
+                    delay(1000L)
+                }
+            }
+
+            LaunchedEffect(prefs, refreshToken, nowEpochSecs / 10L) {
+                val bundle = app.repository.loadRuntimeBundle()
+                blocks = bundle.managedBlocks
+                hasWebRules = bundle.hasWebRules
+                hasAppRules = bundle.hasAppRules
+                if (bundle.hasAppRules && !vpnSnapshot.running) {
+                    ensureAppEnforcementRunning()
+                }
+            }
+
+            val health = PermissionHealthInspector.inspect(
+                context = this,
+                bastionVpnRunning = vpnSnapshot.running,
+                vpnDesiredEnabled = prefs.vpnDesiredEnabled,
+                vpnRevokedReason = prefs.lastVpnRevokedReason,
+                hasWebRules = hasWebRules,
+                hasAppRules = hasAppRules,
+            )
+
+            BastionTheme(preset = theme, uiScale = uiScale) {
+                val p = LocalBastionPalette.current
+                Scaffold(
+                    containerColor = p.bgBase,
+                    bottomBar = {
+                        NavigationBar(containerColor = p.bgNav) {
+                            NavTab.entries.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = currentTab == tab,
+                                    onClick = { currentTab = tab },
+                                    icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                    label = { Text(tab.label, maxLines = 1) },
+                                )
+                            }
+                        }
+                    },
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(p.bgBase)
+                            .padding(innerPadding),
+                    ) {
+                        when (currentTab) {
+                            NavTab.DASHBOARD -> DashboardScreen(
+                                blocks = blocks,
+                                vpnSnapshot = vpnSnapshot,
+                                health = health,
+                                clockStatus = clockStatus,
+                                onStartVpn = { requestAndStartVpn() },
+                                onStopVpn = { stopVpnService(app) },
+                                onHealthAction = { issue -> handleHealthAction(issue) },
+                                onManageBlocks = { currentTab = NavTab.BLOCKS },
+                            )
+                            NavTab.BLOCKS -> BlocksScreen(
+                                blocks = blocks,
+                                onCreateBlock = { settings, lock ->
+                                    app.repository.createBlock(settings, lock).also {
+                                        refreshToken += 1
+                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                    }
+                                },
+                                onUpdateBlock = { id, settings, lock, proof ->
+                                    app.repository.updateBlock(id, settings, lock, proof).also {
+                                        refreshToken += 1
+                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                    }
+                                },
+                                onDeleteBlock = { id, proof ->
+                                    app.repository.deleteBlock(id, proof).also {
+                                        refreshToken += 1
+                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                    }
+                                },
+                                onResetBreak = { id ->
+                                    app.repository.resetBreakAnchor(id)
+                                    refreshToken += 1
+                                    BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                },
+                                buildTimerLock = { secs -> app.repository.buildTimerLock(secs) },
+                                buildRandomTextLock = { len -> app.repository.buildRandomTextLock(len) },
+                                buildRestartLock = { app.repository.buildRestartLock() },
+                                buildPasswordLock = { pw -> app.repository.buildPasswordLock(pw) },
+                                generateChallenge = { len -> app.repository.generateChallenge(len) },
+                            )
+                            NavTab.SCHEDULE -> ScheduleScreen(
+                                blocks = blocks,
+                                nowEpochSecs = nowEpochSecs,
+                                onUpdateBlock = { id, settings, lock, proof ->
+                                    app.repository.updateBlock(id, settings, lock, proof).also {
+                                        refreshToken += 1
+                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                    }
+                                },
+                            )
+                            NavTab.TESTER -> TesterScreen(
+                                onTestDomain = { host -> app.repository.testDomain(host) },
+                                onTestUrl = { url -> app.repository.testUrl(url) },
+                                onTestApp = { pkg -> app.repository.testApp(pkg) },
+                            )
+                            NavTab.SETTINGS -> SettingsScreen(
+                                prefs = prefs,
+                                health = health,
+                                onUpdatePrefs = { transform ->
+                                    scope.launch {
+                                        app.repository.updatePreferences(transform)
+                                        refreshToken += 1
+                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
+                                    }
+                                },
+                                onOpenNetworkSettings = { openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS) },
+                                onOpenBatterySettings = { openSettingsSafe(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) },
+                                onOpenVpnSettings = { openSettingsSafe(Settings.ACTION_VPN_SETTINGS) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestAndStartVpn() {
+        val prepare = VpnService.prepare(this)
+        if (prepare != null) {
+            vpnConsentLauncher.launch(prepare)
+        } else {
+            startVpnService()
+        }
+    }
+
+    private fun startVpnService() {
+        startForegroundService(
+            Intent(this, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_START },
+        )
+    }
+
+    private fun stopVpnService(app: BastionApplication) {
+        startService(Intent(this, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP })
+        startService(
+            Intent(this, BastionEnforcementService::class.java).apply {
+                action = BastionEnforcementService.ACTION_STOP
+            },
+        )
+        kotlinx.coroutines.runBlocking {
+            app.repository.updatePreferences {
+                it.copy(vpnDesiredEnabled = false, appBlockingDesiredEnabled = false)
+            }
+        }
+    }
+
+    private fun ensureAppEnforcementRunning() {
+        try {
+            startForegroundService(
+                Intent(this, BastionEnforcementService::class.java).apply {
+                    action = BastionEnforcementService.ACTION_START
+                },
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleHealthAction(issue: HealthIssue) {
+        when (issue.id) {
+            "vpn_consent", "vpn_revoked" -> requestAndStartVpn()
+            "vpn_conflict" -> openSettingsSafe(Settings.ACTION_VPN_SETTINGS)
+            "usage_access" -> openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+            "private_dns_strict", "private_dns_auto" -> openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS)
+            "battery_optimization" -> openSettingsSafe(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            "exact_alarms" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    openSettingsSafe(
+                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                        Uri.parse("package:$packageName"),
+                    )
+                }
+            }
+            "notifications" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    private fun openSettingsSafe(action: String, data: Uri? = null) {
+        try {
+            val intent = Intent(action).apply {
+                if (data != null) setData(data)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}

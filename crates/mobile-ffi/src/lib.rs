@@ -16,8 +16,12 @@ use jiff::{SignedDuration, Timestamp};
 #[path = "../../platform-common/src/doh.rs"]
 mod doh;
 mod tun_dns;
+mod tun_relay;
 
-pub use tun_dns::{TunPacketAction, TunPacketResult, build_tun_dns_reply, process_tun_packet};
+pub use tun_dns::{
+    TunDnsEngine, TunPacketAction, TunPacketResult, build_tcp_rst_reply, build_tun_dns_reply, process_tun_packet,
+};
+pub use tun_relay::{DnsForwardRequest, RelayCounters, RelayOutput, SocketProtector, TunRelayEngine};
 
 uniffi::setup_scaffolding!();
 
@@ -119,6 +123,14 @@ fn resolve_timezone(tz_id: Option<&str>) -> Result<TimeZone, MobileFfiError> {
         });
     }
     Ok(system)
+}
+
+/// Detailed match result returned for the Rule Tester and enforcement engine.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PolicyMatchResult {
+    pub blocked: bool,
+    pub matched_block_ids: Vec<String>,
+    pub matched_block_names: Vec<String>,
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, MobileFfiError> {
@@ -259,6 +271,101 @@ pub fn evaluate_policy_blocks_android_app(
     let local = now.to_zoned_datetime(tz).datetime();
     let policy = evaluate(&blocks, local);
     Ok(policy.is_app_identity_blocked(&AppIdentity { android_package: Some(&package_name), ..AppIdentity::default() }))
+}
+
+/// Returns IDs of blocks currently active after applying schedules, allowance exemptions, and Pomodoro breaks.
+#[uniffi::export]
+pub fn evaluate_policy_active_block_ids(
+    blocks_json: String,
+    allowance_remaining_ids: Vec<String>,
+    on_break_ids: Vec<String>,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+) -> Result<Vec<String>, MobileFfiError> {
+    let snapshot = tun_dns::build_policy_snapshot(
+        &blocks_json,
+        &allowance_remaining_ids,
+        &on_break_ids,
+        now_epoch_secs,
+        tz_id.as_deref(),
+    )?;
+    Ok(snapshot.active_blocks().iter().map(|b| b.id.to_string()).collect())
+}
+
+/// Evaluates a domain against active blocks with runtime allowance/break exemptions.
+#[uniffi::export]
+pub fn inspect_domain_policy(
+    blocks_json: String,
+    host: String,
+    allowance_remaining_ids: Vec<String>,
+    on_break_ids: Vec<String>,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+) -> Result<PolicyMatchResult, MobileFfiError> {
+    let snapshot = tun_dns::build_policy_snapshot(
+        &blocks_json,
+        &allowance_remaining_ids,
+        &on_break_ids,
+        now_epoch_secs,
+        tz_id.as_deref(),
+    )?;
+    let matched: Vec<_> = snapshot.active_blocks().iter().filter(|b| b.settings.blocks_domain(&host)).collect();
+    Ok(PolicyMatchResult {
+        blocked: !matched.is_empty(),
+        matched_block_ids: matched.iter().map(|b| b.id.to_string()).collect(),
+        matched_block_names: matched.iter().map(|b| b.settings.name.clone()).collect(),
+    })
+}
+
+/// Evaluates a URL against active blocks with runtime allowance/break exemptions.
+#[uniffi::export]
+pub fn inspect_url_policy(
+    blocks_json: String,
+    url: String,
+    allowance_remaining_ids: Vec<String>,
+    on_break_ids: Vec<String>,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+) -> Result<PolicyMatchResult, MobileFfiError> {
+    let snapshot = tun_dns::build_policy_snapshot(
+        &blocks_json,
+        &allowance_remaining_ids,
+        &on_break_ids,
+        now_epoch_secs,
+        tz_id.as_deref(),
+    )?;
+    let matched = snapshot.blocking_blocks_for_url(&url);
+    Ok(PolicyMatchResult {
+        blocked: !matched.is_empty(),
+        matched_block_ids: matched.iter().map(|b| b.id.to_string()).collect(),
+        matched_block_names: matched.iter().map(|b| b.settings.name.clone()).collect(),
+    })
+}
+
+/// Evaluates an Android package name against active blocks with runtime allowance/break exemptions.
+#[uniffi::export]
+pub fn inspect_android_app_policy(
+    blocks_json: String,
+    package_name: String,
+    allowance_remaining_ids: Vec<String>,
+    on_break_ids: Vec<String>,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+) -> Result<PolicyMatchResult, MobileFfiError> {
+    let snapshot = tun_dns::build_policy_snapshot(
+        &blocks_json,
+        &allowance_remaining_ids,
+        &on_break_ids,
+        now_epoch_secs,
+        tz_id.as_deref(),
+    )?;
+    let id = AppIdentity { android_package: Some(&package_name), ..AppIdentity::default() };
+    let matched = snapshot.blocking_blocks_for_app(&id);
+    Ok(PolicyMatchResult {
+        blocked: !matched.is_empty(),
+        matched_block_ids: matched.iter().map(|b| b.id.to_string()).collect(),
+        matched_block_names: matched.iter().map(|b| b.settings.name.clone()).collect(),
+    })
 }
 
 /// Parses a human weekly schedule spec (e.g. `mon-fri 09:00-17:00`) into canonical [`Schedule`] JSON.

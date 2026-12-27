@@ -1,0 +1,197 @@
+package app.bastion.mobile.data
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Entity
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import kotlinx.coroutines.flow.Flow
+
+@Entity(tableName = "blocks")
+data class BlockEntity(
+    @PrimaryKey val id: String,
+    val json: String,
+    val createdAtSecs: Long,
+    val updatedAtSecs: Long,
+    val breakAnchorEpochSecs: Long?,
+    val sessionStartEpochSecs: Long?,
+)
+
+@Entity(
+    tableName = "usage_records",
+    primaryKeys = ["target", "bucketEpochSecs"],
+)
+data class UsageRecordEntity(
+    val target: String,
+    val dateKey: String,
+    val weekKey: String,
+    val bucketEpochSecs: Long,
+    val durationSecs: Long,
+)
+
+@Entity(tableName = "clock_anchor")
+data class ClockAnchorEntity(
+    @PrimaryKey val singletonId: Int = 1,
+    val bootCount: Int,
+    val wallAnchorSecs: Long,
+    val elapsedAnchorSecs: Long,
+    val highWaterWallSecs: Long,
+)
+
+@Entity(
+    tableName = "fired_reminders",
+    primaryKeys = ["blockId", "startEpochSecs"],
+)
+data class FiredReminderEntity(
+    val blockId: String,
+    val startEpochSecs: Long,
+    val firedAtEpochSecs: Long,
+)
+
+@Entity(
+    tableName = "fired_allowance_warnings",
+    primaryKeys = ["blockId", "periodKey", "thresholdSecs"],
+)
+data class FiredAllowanceWarningEntity(
+    val blockId: String,
+    val periodKey: String,
+    val thresholdSecs: Long,
+    val firedAtEpochSecs: Long,
+)
+
+@Entity(tableName = "app_preferences")
+data class AppPreferencesEntity(
+    @PrimaryKey val singletonId: Int = 1,
+    val themeId: String = "obsidian_ember",
+    val uiScaleId: String = "default",
+    val remindersEnabled: Boolean = true,
+    val reminderLeadMinutes: Int = 5,
+    val allowanceWarningsEnabled: Boolean = true,
+    val allowanceThresholdsCsv: String = "300,60",
+    val bypassLan: Boolean = true,
+    val upstreamDnsOverride: String = "",
+    val vpnDesiredEnabled: Boolean = false,
+    val appBlockingDesiredEnabled: Boolean = false,
+    val lastVpnRevokedReason: String? = null,
+    val lastVpnRevokedAtSecs: Long? = null,
+)
+
+@Dao
+interface BlockDao {
+    @Query("SELECT * FROM blocks ORDER BY createdAtSecs ASC")
+    fun observeAll(): Flow<List<BlockEntity>>
+
+    @Query("SELECT * FROM blocks ORDER BY createdAtSecs ASC")
+    suspend fun getAll(): List<BlockEntity>
+
+    @Query("SELECT * FROM blocks WHERE id = :id")
+    suspend fun getById(id: String): BlockEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: BlockEntity)
+
+    @Query("DELETE FROM blocks WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface UsageDao {
+    @Query("SELECT * FROM usage_records WHERE target IN (:targets)")
+    suspend fun getForTargets(targets: List<String>): List<UsageRecordEntity>
+
+    @Query("SELECT * FROM usage_records WHERE bucketEpochSecs >= :sinceEpochSecs")
+    suspend fun getSince(sinceEpochSecs: Long): List<UsageRecordEntity>
+
+    @Query("SELECT * FROM usage_records WHERE target = :target AND bucketEpochSecs = :bucketEpochSecs")
+    suspend fun getBucket(target: String, bucketEpochSecs: Long): UsageRecordEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: UsageRecordEntity)
+
+    @Query("DELETE FROM usage_records WHERE bucketEpochSecs < :beforeEpochSecs")
+    suspend fun pruneBefore(beforeEpochSecs: Long)
+}
+
+@Dao
+interface ClockAnchorDao {
+    @Query("SELECT * FROM clock_anchor WHERE singletonId = 1")
+    suspend fun get(): ClockAnchorEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ClockAnchorEntity)
+}
+
+@Dao
+interface ReminderDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM fired_reminders WHERE blockId = :blockId AND startEpochSecs = :startEpochSecs)")
+    suspend fun hasFired(blockId: String, startEpochSecs: Long): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun markFired(entity: FiredReminderEntity)
+
+    @Query("DELETE FROM fired_reminders WHERE startEpochSecs <= :nowEpochSecs")
+    suspend fun pruneExpired(nowEpochSecs: Long)
+
+    @Query(
+        "SELECT thresholdSecs FROM fired_allowance_warnings " +
+            "WHERE blockId = :blockId AND periodKey = :periodKey",
+    )
+    suspend fun getFiredWarningThresholds(blockId: String, periodKey: String): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun markAllowanceWarningFired(entity: FiredAllowanceWarningEntity)
+
+    @Query("DELETE FROM fired_allowance_warnings WHERE firedAtEpochSecs < :beforeEpochSecs")
+    suspend fun pruneOldWarnings(beforeEpochSecs: Long)
+}
+
+@Dao
+interface PreferencesDao {
+    @Query("SELECT * FROM app_preferences WHERE singletonId = 1")
+    fun observe(): Flow<AppPreferencesEntity?>
+
+    @Query("SELECT * FROM app_preferences WHERE singletonId = 1")
+    suspend fun get(): AppPreferencesEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: AppPreferencesEntity)
+}
+
+@Database(
+    entities = [
+        BlockEntity::class,
+        UsageRecordEntity::class,
+        ClockAnchorEntity::class,
+        FiredReminderEntity::class,
+        FiredAllowanceWarningEntity::class,
+        AppPreferencesEntity::class,
+    ],
+    version = 1,
+    exportSchema = false,
+)
+abstract class BastionDatabase : RoomDatabase() {
+    abstract fun blockDao(): BlockDao
+    abstract fun usageDao(): UsageDao
+    abstract fun clockAnchorDao(): ClockAnchorDao
+    abstract fun reminderDao(): ReminderDao
+    abstract fun preferencesDao(): PreferencesDao
+
+    companion object {
+        private const val DB_NAME = "bastion_local.db"
+
+        fun create(context: Context): BastionDatabase =
+            Room.databaseBuilder(context.applicationContext, BastionDatabase::class.java, DB_NAME)
+                .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                .build()
+
+        fun createInMemory(context: Context): BastionDatabase =
+            Room.inMemoryDatabaseBuilder(context.applicationContext, BastionDatabase::class.java)
+                .allowMainThreadQueries()
+                .build()
+    }
+}

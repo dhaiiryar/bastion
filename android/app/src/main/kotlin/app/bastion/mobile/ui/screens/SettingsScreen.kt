@@ -1,0 +1,323 @@
+package app.bastion.mobile.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.bastion.mobile.BuildConfig
+import app.bastion.mobile.core.PermissionHealthSnapshot
+import app.bastion.mobile.core.ReminderBounds
+import app.bastion.mobile.data.AppPreferencesEntity
+import app.bastion.mobile.ui.components.MetricPair
+import app.bastion.mobile.ui.components.PageHeader
+import app.bastion.mobile.ui.components.PillBadge
+import app.bastion.mobile.ui.components.SectionLabel
+import app.bastion.mobile.ui.components.SurfaceCard
+import app.bastion.mobile.ui.theme.BastionThemePreset
+import app.bastion.mobile.ui.theme.BastionUiScale
+import app.bastion.mobile.ui.theme.LocalBastionPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.bastion_mobile_ffi.FfiProof
+import uniffi.bastion_mobile_ffi.createPasswordLockJson
+import uniffi.bastion_mobile_ffi.dohBlockedIpv4
+import uniffi.bastion_mobile_ffi.dohBlockedIpv6
+import uniffi.bastion_mobile_ffi.probeTimezone
+import uniffi.bastion_mobile_ffi.verifyLockProof
+import java.security.SecureRandom
+import java.util.TimeZone
+
+@Composable
+fun SettingsScreen(
+    prefs: AppPreferencesEntity,
+    health: PermissionHealthSnapshot,
+    onUpdatePrefs: ((AppPreferencesEntity) -> AppPreferencesEntity) -> Unit,
+    onOpenNetworkSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onOpenVpnSettings: () -> Unit,
+) {
+    val p = LocalBastionPalette.current
+    val scope = rememberCoroutineScope()
+    var leadInput by remember(prefs.reminderLeadMinutes) { mutableStateOf(prefs.reminderLeadMinutes.toString()) }
+    var leadError by remember { mutableStateOf<String?>(null) }
+    var upstreamInput by remember(prefs.upstreamDnsOverride) { mutableStateOf(prefs.upstreamDnsOverride) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var diagOutput by remember { mutableStateOf<String?>(null) }
+    var diagRunning by remember { mutableStateOf(false) }
+
+    val activeTheme = BastionThemePreset.fromId(prefs.themeId)
+    val activeScale = BastionUiScale.fromId(prefs.uiScaleId)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        PageHeader(
+            title = "Settings",
+            subtitle = "Saved locally on this device",
+            trailing = { PillBadge(text = "Offline", color = p.ok) },
+        )
+
+        // Theme cards matching desktop Obsidian & Ember, Cold Steel, Basalt & Brass
+        SectionLabel("Theme")
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            BastionThemePreset.entries.forEach { preset ->
+                val selected = preset == activeTheme
+                SurfaceCard(
+                    modifier = Modifier.clickable { onUpdatePrefs { it.copy(themeId = preset.id) } },
+                    borderColor = if (selected) p.accent else p.border,
+                    backgroundColor = if (selected) p.bgElevated else p.bgSurface,
+                    padding = 14.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(preset.label, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(preset.description, color = p.textSecondary, fontSize = 12.sp)
+                        }
+                        if (selected) {
+                            PillBadge(text = "Active", color = p.accent)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        preset.swatches.forEach { swatch ->
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .background(swatch, CircleShape)
+                                    .border(1.dp, p.borderStrong, CircleShape),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Display scale
+        SectionLabel("Display scale")
+        SurfaceCard {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BastionUiScale.entries.forEach { scale ->
+                    FilterChip(
+                        selected = scale == activeScale,
+                        onClick = { onUpdatePrefs { it.copy(uiScaleId = scale.id) } },
+                        label = { Text(scale.label) },
+                    )
+                }
+            }
+        }
+
+        // Block-start reminders
+        SectionLabel("Block reminders")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Remind before block starts", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        "Uses exact alarms when permitted; falls back to inexact timing otherwise.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = prefs.remindersEnabled,
+                    onCheckedChange = { on -> onUpdatePrefs { it.copy(remindersEnabled = on) } },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ReminderBounds.PRESET_MINUTES.forEach { mins ->
+                    FilterChip(
+                        selected = prefs.reminderLeadMinutes == mins,
+                        onClick = {
+                            leadError = null
+                            onUpdatePrefs { it.copy(reminderLeadMinutes = mins) }
+                        },
+                        label = { Text("${mins}m") },
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = leadInput,
+                    onValueChange = { leadInput = it },
+                    label = { Text("Custom minutes (1–1440)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        ReminderBounds.parseLeadMinutes(leadInput)
+                            .onSuccess { valid ->
+                                leadError = null
+                                onUpdatePrefs { it.copy(reminderLeadMinutes = valid) }
+                            }
+                            .onFailure { leadError = it.message }
+                    },
+                ) {
+                    Text("Apply")
+                }
+            }
+            leadError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
+        }
+
+        // Allowance warnings
+        SectionLabel("Allowance warnings")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Warn before allowance expires", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Alerts at 5m and 1m remaining by default.", color = p.textMuted, fontSize = 12.sp)
+                }
+                Switch(
+                    checked = prefs.allowanceWarningsEnabled,
+                    onCheckedChange = { on -> onUpdatePrefs { it.copy(allowanceWarningsEnabled = on) } },
+                )
+            }
+        }
+
+        // Local VPN routing & DNS
+        SectionLabel("Local VPN and DNS")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Bypass LAN and captive portals", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Excludes private subnets while still routing active network DNS servers through Bastion.", color = p.textMuted, fontSize = 12.sp)
+                }
+                Switch(
+                    checked = prefs.bypassLan,
+                    onCheckedChange = { on -> onUpdatePrefs { it.copy(bypassLan = on) } },
+                )
+            }
+            HorizontalDivider(color = p.border)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = upstreamInput,
+                    onValueChange = { upstreamInput = it },
+                    label = { Text("Upstream DNS override (optional)") },
+                    placeholder = { Text("Auto active network DNS", fontFamily = FontFamily.Monospace) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = { onUpdatePrefs { it.copy(upstreamDnsOverride = upstreamInput.trim()) } },
+                ) {
+                    Text("Save")
+                }
+            }
+            MetricPair("Known DoH IPv4 blocked", dohBlockedIpv4().size.toString(), monospace = true)
+            MetricPair("Known DoH IPv6 blocked", dohBlockedIpv6().size.toString(), monospace = true)
+            MetricPair("Private DNS mode", health.privateDnsMode, monospace = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onOpenNetworkSettings, modifier = Modifier.weight(1f)) {
+                    Text("Private DNS")
+                }
+                OutlinedButton(onClick = onOpenVpnSettings, modifier = Modifier.weight(1f)) {
+                    Text("VPN settings")
+                }
+            }
+            OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.fillMaxWidth()) {
+                Text("Battery optimization settings")
+            }
+        }
+
+        // Privacy, limitations, and safe recovery
+        SectionLabel("Privacy and recovery")
+        SurfaceCard {
+            MetricPair("Version", BuildConfig.VERSION_NAME, monospace = true)
+            Text(
+                text = "Zero remote servers, user accounts, or analytics SDKs. DNS queries are evaluated in memory and never uploaded.",
+                color = p.textSecondary,
+                fontSize = 12.sp,
+            )
+            Text(
+                text = "Non-root Android limits: one active VPN per profile, raw ICMP/ICMPv6 ping is dropped inside the relay, DoH to unlisted IPs can bypass DNS filtering, and clearing app data resets locks and clock anchors.",
+                color = p.textMuted,
+                fontSize = 12.sp,
+            )
+            Text(
+                text = "Safe recovery: turn off VPN in Quick Settings, revoke Usage Access in Settings, Force Stop, or boot into Safe Mode to restore normal access immediately.",
+                color = p.textMuted,
+                fontSize = 12.sp,
+            )
+            TextButton(onClick = { showDiagnostics = !showDiagnostics }) {
+                Text(if (showDiagnostics) "Hide diagnostics" else "Show diagnostics")
+            }
+            if (showDiagnostics) {
+                OutlinedButton(
+                    onClick = {
+                        if (diagRunning) return@OutlinedButton
+                        diagRunning = true
+                        scope.launch {
+                            diagOutput = withContext(Dispatchers.Default) {
+                                val nowSecs = System.currentTimeMillis() / 1000L
+                                val probe = probeTimezone(nowSecs, TimeZone.getDefault().id)
+                                val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                                val t0 = System.nanoTime()
+                                val lockJson = createPasswordLockJson("bastion-diag-check", salt)
+                                val t1 = System.nanoTime()
+                                val ok = verifyLockProof(lockJson, FfiProof.Password("bastion-diag-check"))
+                                val t2 = System.nanoTime()
+                                "zone=${probe.resolvedIanaName} fallback=${probe.usedFallback} hash=${(t1 - t0) / 1_000_000L}ms verify=${(t2 - t1) / 1_000_000L}ms ok=$ok"
+                            }
+                            diagRunning = false
+                        }
+                    },
+                    enabled = !diagRunning,
+                ) {
+                    Text(if (diagRunning) "Running check..." else "Run timezone and Argon2id check")
+                }
+                diagOutput?.let {
+                    Text(it, color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+    }
+}
