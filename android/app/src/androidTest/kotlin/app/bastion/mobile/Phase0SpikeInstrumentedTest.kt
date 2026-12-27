@@ -41,6 +41,7 @@ import uniffi.bastion_mobile_ffi.verifyLockProof
 import uniffi.bastion_mobile_ffi.webRuleMatchesDomain
 import uniffi.bastion_mobile_ffi.webRuleMatchesUrl
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -144,6 +145,13 @@ class Phase0SpikeInstrumentedTest {
             "JIFF_TZ_FALLBACK resolved=${fallbackProbe.resolvedIanaName} usedFallback=${fallbackProbe.usedFallback} " +
                 "offset=${fallbackProbe.offsetSecs} local=${fallbackProbe.localIso}",
         )
+        assertEquals(deviceTzId, fallbackProbe.resolvedIanaName)
+        if (sysProbe != null) {
+            assertFalse("system timezone probe must not return unknown", sysProbe.systemIsUnknown)
+            assertEquals(sysProbe.systemIanaName != deviceTzId, fallbackProbe.usedFallback)
+        } else {
+            assertTrue("expected usedFallback=true when system probe failed", fallbackProbe.usedFallback)
+        }
 
         val nySpring = probeTimezone(springExpected, "America/New_York")
         assertEquals("America/New_York", nySpring.resolvedIanaName)
@@ -303,7 +311,7 @@ class Phase0SpikeInstrumentedTest {
                     s.connect(InetSocketAddress("1.1.1.1", 853), 800)
                     fail("Expected TCP/853 DoT connection to be dropped by TUN")
                 }
-            } catch (_: Throwable) {
+            } catch (_: IOException) {
             }
 
             // 7. Direct IPv6 DoH TCP/443 to 2606:4700:4700::1111 must fail/drop.
@@ -312,7 +320,7 @@ class Phase0SpikeInstrumentedTest {
                     s.connect(InetSocketAddress("2606:4700:4700::1111", 443), 800)
                     fail("Expected IPv6 DoH TCP/443 connection to be dropped by TUN")
                 }
-            } catch (_: Throwable) {
+            } catch (_: IOException) {
             }
 
             // 8. Unlisted IPv6 UDP traffic must be captured by ::/0 and dropped rather than leaked.
@@ -326,9 +334,11 @@ class Phase0SpikeInstrumentedTest {
             assertTrue("expected allowed.test at mock upstream: $upstreamQueries", upstreamQueries.contains("allowed.test"))
             assertTrue("expected >=2 blocked local replies, got ${snap.blockedCount}", snap.blockedCount >= 2)
             assertTrue("expected >=2 forwarded DNS replies (IPv4 + IPv6), got ${snap.forwardedCount}", snap.forwardedCount >= 2)
-            assertTrue("expected >=1 direct DNS drop, got ${snap.droppedDirectDnsCount}", snap.droppedDirectDnsCount >= 1)
+            assertTrue("expected >=1 DoT drop, got ${snap.droppedDotCount}", snap.droppedDotCount >= 1)
+            assertTrue("expected >=1 DoH drop, got ${snap.droppedDohCount}", snap.droppedDohCount >= 1)
+            assertTrue("expected >=1 direct IPv4 DNS drop, got ${snap.droppedDirectDnsIpv4Count}", snap.droppedDirectDnsIpv4Count >= 1)
+            assertTrue("expected >=1 direct IPv6 DNS drop, got ${snap.droppedDirectDnsIpv6Count}", snap.droppedDirectDnsIpv6Count >= 1)
             assertTrue("expected >=1 unhandled IPv6 drop, got ${snap.droppedIpv6Count}", snap.droppedIpv6Count >= 1)
-            assertTrue("expected >=1 DoT/DoH drop, got dot=${snap.droppedDotCount} doh=${snap.droppedDohCount}", (snap.droppedDotCount + snap.droppedDohCount) >= 1)
         } finally {
             context.startService(
                 Intent(context, BastionSpikeVpnService::class.java).apply {

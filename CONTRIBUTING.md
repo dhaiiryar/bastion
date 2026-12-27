@@ -19,6 +19,8 @@ By contributing, you agree that your contributions will be licensed under the GN
 - `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
 - `crates/nmh`: `bastion-nmh`, browser native messaging host.
 - `crates/pam`: `pam_bastion.so`, Linux PAM module for Lockdown mode.
+- `crates/mobile-ffi`: UniFFI bridge exposing `bastion-core` and DNS TUN packet helpers for Android.
+- `android/`: Phase 0 Android spike app targeting API 36.
 - `extension/`: Browser extension (TypeScript, esbuild, Vitest).
 - `packaging/`: Systemd unit, `.deb`/`.rpm`/tarball/AUR scripts, macOS LaunchDaemon, Windows installer, and packaging tests.
 - `docs/`: Project documentation.

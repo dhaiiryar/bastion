@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use bastion_core::WebRule;
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
@@ -111,8 +111,8 @@ pub fn process_tun_packet(
     }
 
     let rules: Vec<WebRule> = blocked_rules.iter().filter_map(|raw| WebRule::from_str(raw).ok()).collect();
-    if let Some(matched_domain) = first_blocked_domain(&req, &rules) {
-        let Some(reply_dns) = build_blocked_dns_reply(&req) else {
+    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, &rules) {
+        let Some(reply_dns) = build_blocked_dns_reply(&req, matched_query) else {
             return drop_result("dns_encode_failed");
         };
         let Ok(reply_pkt) = build_udp_reply_packet(
@@ -192,19 +192,18 @@ fn is_known_doh_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn first_blocked_domain(req: &Message, rules: &[WebRule]) -> Option<String> {
+fn first_blocked_query<'a>(req: &'a Message, rules: &[WebRule]) -> Option<(&'a Query, String)> {
     for query in &req.queries {
         let host = query.name().to_utf8();
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
         if rules.iter().any(|rule| rule.matches_domain(&normalized)) {
-            return Some(normalized);
+            return Some((query, normalized));
         }
     }
     None
 }
 
-fn build_blocked_dns_reply(req: &Message) -> Option<Vec<u8>> {
-    let query = req.queries.first()?;
+fn build_blocked_dns_reply(req: &Message, query: &Query) -> Option<Vec<u8>> {
     let mut resp = Message::response(req.id, req.op_code);
     resp.metadata.recursion_desired = req.recursion_desired;
     resp.metadata.recursion_available = true;
@@ -462,7 +461,6 @@ fn ipv6_udp_checksum(src: Ipv6Addr, dst: Ipv6Addr, udp_segment: &[u8]) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use hickory_proto::op::Query;
     use hickory_proto::rr::Name;
 
     use super::*;
@@ -648,5 +646,27 @@ mod tests {
         frag[6] = IPV6_FRAGMENT;
         let res_frag = process_tun_packet(frag, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());
         assert_eq!(res_frag.action, TunPacketAction::Drop);
+    }
+
+    #[test]
+    fn multi_question_query_answers_the_blocked_question() {
+        let client_v4 = Ipv4Addr::new(10, 111, 222, 2);
+        let dns_v4 = VPN_DNS_V4.parse().unwrap();
+        let mut msg = Message::query();
+        msg.metadata.id = 0x7777;
+        msg.metadata.recursion_desired = true;
+        msg.add_query(Query::query(Name::from_str("allowed.test.").unwrap(), RecordType::A));
+        msg.add_query(Query::query(Name::from_str("blocked.test.").unwrap(), RecordType::A));
+        let pkt = wrap_ipv4_udp(client_v4, dns_v4, 44444, DNS_PORT, &msg.to_vec().unwrap());
+
+        let res = process_tun_packet(pkt, vec!["blocked.test".into()], VPN_DNS_V4.into(), VPN_DNS_V6.into());
+        assert_eq!(res.action, TunPacketAction::ReplyLocal);
+        assert_eq!(res.matched_domain.as_deref(), Some("blocked.test"));
+        let reply = Message::from_vec(&res.packet[28..]).unwrap();
+        assert_eq!(reply.queries.len(), 1);
+        assert_eq!(reply.queries[0].name().to_utf8(), "blocked.test.");
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.answers[0].name.to_utf8(), "blocked.test.");
+        assert_eq!(reply.answers[0].data, RData::A(A(Ipv4Addr::UNSPECIFIED)));
     }
 }

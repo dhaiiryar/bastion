@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -158,10 +159,9 @@ private fun SpikeScreen(
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                text = "Phase 0 · UniFFI bridge · target API 36",
+                text = "Phase 0 UniFFI bridge targeting API 36",
                 color = TextSecondary,
                 fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
             )
         }
 
@@ -171,10 +171,10 @@ private fun SpikeScreen(
                 tzError != null -> Text(text = "Error: $tzError", color = EmberAccent, fontSize = 13.sp)
                 probe == null -> Text(text = "Probing jiff tzdb...", color = TextSecondary, fontSize = 13.sp)
                 else -> {
-                    MetricLine("System IANA", probe.systemIanaName ?: "unknown")
-                    MetricLine("Fallback used", if (probe.usedFallback) "yes" else "no")
-                    MetricLine("Resolved zone", probe.resolvedIanaName ?: "unknown")
-                    MetricLine("Local time", probe.localIso)
+                    MetricLine("System IANA", probe.systemIanaName ?: "unknown", monospace = true)
+                    MetricLine("Fallback used", if (probe.usedFallback) "yes" else "no", monospace = false)
+                    MetricLine("Resolved zone", probe.resolvedIanaName ?: "unknown", monospace = true)
+                    MetricLine("Local time", probe.localIso, monospace = true)
                 }
             }
         }
@@ -184,12 +184,12 @@ private fun SpikeScreen(
                 text = argonSummary,
                 color = TextSecondary,
                 fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = if (argonSummary == "Not measured yet") FontFamily.Default else FontFamily.Monospace,
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Button(
+            OutlinedButton(
                 onClick = {
-                    if (argonRunning) return@Button
+                    if (argonRunning) return@OutlinedButton
                     argonRunning = true
                     scope.launch {
                         argonSummary = withContext(Dispatchers.Default) {
@@ -207,19 +207,21 @@ private fun SpikeScreen(
                     }
                 },
                 enabled = !argonRunning,
-                colors = ButtonDefaults.buttonColors(containerColor = EmberAccent),
             ) {
                 Text(if (argonRunning) "Measuring..." else "Run Argon2id check")
             }
         }
 
         SpikeCard(title = "Local DNS TUN loop") {
-            MetricLine("Status", if (vpnSnapshot.running) "Running" else "Stopped")
-            MetricLine("Blocked local", vpnSnapshot.blockedCount.toString())
-            MetricLine("Forwarded DNS", vpnSnapshot.forwardedCount.toString())
-            MetricLine("DoT / DoH drops", "${vpnSnapshot.droppedDotCount} / ${vpnSnapshot.droppedDohCount}")
-            MetricLine("Direct DNS / IPv6 drops", "${vpnSnapshot.droppedDirectDnsCount} / ${vpnSnapshot.droppedIpv6Count}")
-            vpnSnapshot.lastBlockedDomain?.let { MetricLine("Last blocked", it) }
+            MetricLine("Status", if (vpnSnapshot.running) "Running" else "Stopped", monospace = false)
+            MetricLine("Blocked local", vpnSnapshot.blockedCount.toString(), monospace = true)
+            MetricLine("Forwarded DNS", vpnSnapshot.forwardedCount.toString(), monospace = true)
+            MetricLine("DoT drops", vpnSnapshot.droppedDotCount.toString(), monospace = true)
+            MetricLine("DoH drops", vpnSnapshot.droppedDohCount.toString(), monospace = true)
+            MetricLine("Direct IPv4 DNS drops", vpnSnapshot.droppedDirectDnsIpv4Count.toString(), monospace = true)
+            MetricLine("Direct IPv6 DNS drops", vpnSnapshot.droppedDirectDnsIpv6Count.toString(), monospace = true)
+            MetricLine("Other IPv6 drops", vpnSnapshot.droppedIpv6Count.toString(), monospace = true)
+            vpnSnapshot.lastBlockedDomain?.let { MetricLine("Last blocked", it, monospace = true) }
             vpnSnapshot.lastError?.let { Text(text = "Last error: $it", color = EmberAccent, fontSize = 12.sp) }
             Spacer(modifier = Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -234,7 +236,7 @@ private fun SpikeScreen(
                     onClick = onStopVpn,
                     enabled = vpnSnapshot.running,
                 ) {
-                    Text("Stop TUN", color = TextPrimary)
+                    Text("Stop TUN")
                 }
             }
         }
@@ -265,17 +267,23 @@ private fun SpikeCard(
 }
 
 @Composable
-private fun MetricLine(label: String, value: String) {
+private fun MetricLine(label: String, value: String, monospace: Boolean) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(text = label, color = TextSecondary, fontSize = 13.sp)
+        Text(
+            text = label,
+            color = TextSecondary,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f),
+        )
         Text(
             text = value,
             color = TextPrimary,
             fontSize = 13.sp,
-            fontFamily = FontFamily.Monospace,
+            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+            textAlign = TextAlign.End,
         )
     }
 }

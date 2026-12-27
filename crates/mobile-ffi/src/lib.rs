@@ -318,7 +318,8 @@ pub fn probe_timezone(now_epoch_secs: i64, fallback_iana_id: Option<String>) -> 
             return Err(MobileFfiError::TimeZone { detail: "fallback timezone id must not be empty".to_owned() });
         }
         let tz = TimeZone::get(trimmed).map_err(|e| MobileFfiError::TimeZone { detail: e.to_string() })?;
-        (tz, system_is_unknown)
+        let fallback_used = system_is_unknown || system_iana_name.as_deref() != tz.iana_name();
+        (tz, fallback_used)
     } else {
         return Err(MobileFfiError::TimeZone {
             detail: "jiff TimeZone::system() returned unknown timezone and no fallback was supplied".to_owned(),
@@ -517,6 +518,21 @@ mod tests {
         let probe = probe_timezone(expected.as_second(), Some("America/New_York".into())).unwrap();
         assert_eq!(probe.resolved_iana_name.as_deref(), Some("America/New_York"));
         assert_eq!(probe.offset_secs, -4 * 3600);
+        assert_eq!(
+            probe.used_fallback,
+            probe.system_is_unknown || probe.system_iana_name.as_deref() != Some("America/New_York")
+        );
+        if let Some(sys_name) = probe.system_iana_name.clone() {
+            let same = probe_timezone(expected.as_second(), Some(sys_name)).unwrap();
+            assert!(!same.used_fallback);
+            let other_id = if probe.system_iana_name.as_deref() == Some("Pacific/Honolulu") {
+                "America/New_York"
+            } else {
+                "Pacific/Honolulu"
+            };
+            let diff = probe_timezone(expected.as_second(), Some(other_id.into())).unwrap();
+            assert!(diff.used_fallback);
+        }
         assert_eq!(local_date_key(expected.as_second(), Some("America/New_York".into())).unwrap(), "2026-03-08");
         assert_eq!(local_week_key(expected.as_second(), Some("America/New_York".into())).unwrap(), "week:2026-03-02");
     }

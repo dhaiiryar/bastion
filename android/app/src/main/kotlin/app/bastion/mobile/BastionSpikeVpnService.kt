@@ -31,7 +31,8 @@ data class SpikeVpnSnapshot(
     val forwardedCount: Long,
     val droppedDotCount: Long,
     val droppedDohCount: Long,
-    val droppedDirectDnsCount: Long,
+    val droppedDirectDnsIpv4Count: Long,
+    val droppedDirectDnsIpv6Count: Long,
     val droppedIpv6Count: Long,
     val droppedOtherCount: Long,
     val upstreamErrorCount: Long,
@@ -45,7 +46,8 @@ object SpikeVpnState {
     val forwardedCount = AtomicLong(0)
     val droppedDotCount = AtomicLong(0)
     val droppedDohCount = AtomicLong(0)
-    val droppedDirectDnsCount = AtomicLong(0)
+    val droppedDirectDnsIpv4Count = AtomicLong(0)
+    val droppedDirectDnsIpv6Count = AtomicLong(0)
     val droppedIpv6Count = AtomicLong(0)
     val droppedOtherCount = AtomicLong(0)
     val upstreamErrorCount = AtomicLong(0)
@@ -57,7 +59,8 @@ object SpikeVpnState {
         forwardedCount.set(0)
         droppedDotCount.set(0)
         droppedDohCount.set(0)
-        droppedDirectDnsCount.set(0)
+        droppedDirectDnsIpv4Count.set(0)
+        droppedDirectDnsIpv6Count.set(0)
         droppedIpv6Count.set(0)
         droppedOtherCount.set(0)
         upstreamErrorCount.set(0)
@@ -71,7 +74,8 @@ object SpikeVpnState {
         forwardedCount = forwardedCount.get(),
         droppedDotCount = droppedDotCount.get(),
         droppedDohCount = droppedDohCount.get(),
-        droppedDirectDnsCount = droppedDirectDnsCount.get(),
+        droppedDirectDnsIpv4Count = droppedDirectDnsIpv4Count.get(),
+        droppedDirectDnsIpv6Count = droppedDirectDnsIpv6Count.get(),
         droppedIpv6Count = droppedIpv6Count.get(),
         droppedOtherCount = droppedOtherCount.get(),
         upstreamErrorCount = upstreamErrorCount.get(),
@@ -106,11 +110,15 @@ class BastionSpikeVpnService : VpnService() {
         private const val UPSTREAM_TIMEOUT_MS = 2000
     }
 
-    private var tunInterface: ParcelFileDescriptor? = null
-    private var readerThread: Thread? = null
-    private var forwardExecutor: ExecutorService? = null
-    private val active = AtomicBoolean(false)
-    private val writeLock = Any()
+    private class TunnelSession(
+        val active: AtomicBoolean,
+        val pfd: ParcelFileDescriptor,
+        val executor: ExecutorService,
+        val writeLock: Any = Any(),
+        var readerThread: Thread? = null,
+    )
+
+    private val activeSession = AtomicReference<TunnelSession?>(null)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -153,15 +161,16 @@ class BastionSpikeVpnService : VpnService() {
             val pfd = builder.establish()
                 ?: throw IllegalStateException("VpnService.Builder.establish() returned null (consent missing or revoked)")
 
-            tunInterface = pfd
-            active.set(true)
+            val session = TunnelSession(
+                active = AtomicBoolean(true),
+                pfd = pfd,
+                executor = Executors.newFixedThreadPool(4),
+            )
+            activeSession.set(session)
             SpikeVpnState.running.set(true)
-            val executor = Executors.newFixedThreadPool(4)
-            forwardExecutor = executor
-            val upstreamAddress = InetAddress.getByName(upstreamHost)
 
-            readerThread = Thread({
-                runTunLoop(pfd, blockedRules, upstreamAddress, upstreamPort, executor)
+            session.readerThread = Thread({
+                runTunLoop(session, blockedRules, upstreamHost, upstreamPort)
             }, "bastion-spike-tun").apply { start() }
         } catch (t: Throwable) {
             SpikeVpnState.lastError.set("${t::class.java.simpleName}: ${t.message}")
@@ -183,22 +192,23 @@ class BastionSpikeVpnService : VpnService() {
     }
 
     private fun runTunLoop(
-        pfd: ParcelFileDescriptor,
+        session: TunnelSession,
         blockedRules: List<String>,
-        upstreamAddress: InetAddress,
+        upstreamHost: String,
         upstreamPort: Int,
-        executor: ExecutorService,
     ) {
-        val input = FileInputStream(pfd.fileDescriptor)
-        val output = FileOutputStream(pfd.fileDescriptor)
+        val input = FileInputStream(session.pfd.fileDescriptor)
+        val output = FileOutputStream(session.pfd.fileDescriptor)
         val buffer = ByteArray(MAX_PACKET_BYTES)
 
         try {
-            while (active.get()) {
+            // Resolve upstream host off the main thread to avoid NetworkOnMainThreadException.
+            val upstreamAddress = InetAddress.getByName(upstreamHost)
+            while (session.active.get()) {
                 val read = try {
                     input.read(buffer)
-                } catch (_: IOException) {
-                    if (!active.get()) break else throw IOException("TUN read failed while active")
+                } catch (e: IOException) {
+                    if (!session.active.get()) break else throw e
                 }
                 if (read < 0) break
                 if (read == 0) continue
@@ -209,11 +219,11 @@ class BastionSpikeVpnService : VpnService() {
                     TunPacketAction.REPLY_LOCAL -> {
                         SpikeVpnState.blockedCount.incrementAndGet()
                         decision.matchedDomain?.let { SpikeVpnState.lastBlockedDomain.set(it) }
-                        writePacket(output, decision.packet)
+                        writePacket(session, output, decision.packet)
                     }
                     TunPacketAction.FORWARD_DNS -> {
-                        executor.execute {
-                            forwardDns(output, packet, decision.dnsQuery, upstreamAddress, upstreamPort)
+                        session.executor.execute {
+                            forwardDns(session, output, packet, decision.dnsQuery, upstreamAddress, upstreamPort)
                         }
                     }
                     TunPacketAction.DROP -> {
@@ -222,56 +232,67 @@ class BastionSpikeVpnService : VpnService() {
                 }
             }
         } catch (t: Throwable) {
-            if (active.get()) {
+            if (session.active.get() && activeSession.get() === session) {
                 SpikeVpnState.lastError.set("${t::class.java.simpleName}: ${t.message}")
             }
         } finally {
-            SpikeVpnState.running.set(false)
+            session.active.set(false)
+            session.executor.shutdownNow()
+            try {
+                session.pfd.close()
+            } catch (_: IOException) {
+            }
+            if (activeSession.compareAndSet(session, null)) {
+                SpikeVpnState.running.set(false)
+            }
         }
     }
 
     private fun forwardDns(
+        session: TunnelSession,
         output: FileOutputStream,
         requestPacket: ByteArray,
         dnsQuery: ByteArray,
         upstreamAddress: InetAddress,
         upstreamPort: Int,
     ) {
-        if (!active.get()) return
+        if (!session.active.get()) return
         try {
             DatagramSocket().use { socket ->
                 socket.soTimeout = UPSTREAM_TIMEOUT_MS
                 if (!protect(socket)) {
                     SpikeVpnState.upstreamErrorCount.incrementAndGet()
-                    SpikeVpnState.lastError.set("VpnService.protect() returned false")
+                    if (session.active.get() && activeSession.get() === session) {
+                        SpikeVpnState.lastError.set("VpnService.protect() returned false")
+                    }
                     return
                 }
-                val sendPacket = DatagramPacket(dnsQuery, dnsQuery.size, upstreamAddress, upstreamPort)
-                socket.send(sendPacket)
+                socket.connect(upstreamAddress, upstreamPort)
+                socket.send(DatagramPacket(dnsQuery, dnsQuery.size))
 
                 val recvBuf = ByteArray(MAX_PACKET_BYTES)
                 val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                 socket.receive(recvPacket)
                 val response = recvBuf.copyOf(recvPacket.length)
                 val wrapped = buildTunDnsReply(requestPacket, response)
-                writePacket(output, wrapped)
+                writePacket(session, output, wrapped)
                 SpikeVpnState.forwardedCount.incrementAndGet()
             }
         } catch (t: Throwable) {
-            if (active.get()) {
+            if (session.active.get() && activeSession.get() === session) {
                 SpikeVpnState.upstreamErrorCount.incrementAndGet()
                 SpikeVpnState.lastError.set("upstream: ${t::class.java.simpleName}: ${t.message}")
             }
         }
     }
 
-    private fun writePacket(output: FileOutputStream, packet: ByteArray) {
-        synchronized(writeLock) {
-            if (!active.get()) return
+    private fun writePacket(session: TunnelSession, output: FileOutputStream, packet: ByteArray) {
+        synchronized(session.writeLock) {
+            if (!session.active.get()) return
             try {
                 output.write(packet)
             } catch (e: IOException) {
-                if (active.get()) {
+                if (session.active.get() && activeSession.get() === session) {
                     SpikeVpnState.lastError.set("TUN write: ${e.message}")
                 }
             }
@@ -282,24 +303,23 @@ class BastionSpikeVpnService : VpnService() {
         when (reason) {
             "dot_blocked" -> SpikeVpnState.droppedDotCount.incrementAndGet()
             "doh_blocked" -> SpikeVpnState.droppedDohCount.incrementAndGet()
-            "ipv4_direct_dns_bypass", "ipv6_direct_dns_bypass" -> SpikeVpnState.droppedDirectDnsCount.incrementAndGet()
+            "ipv4_direct_dns_bypass" -> SpikeVpnState.droppedDirectDnsIpv4Count.incrementAndGet()
+            "ipv6_direct_dns_bypass" -> SpikeVpnState.droppedDirectDnsIpv6Count.incrementAndGet()
             "ipv6_unhandled" -> SpikeVpnState.droppedIpv6Count.incrementAndGet()
             else -> SpikeVpnState.droppedOtherCount.incrementAndGet()
         }
     }
 
     private fun stopTunnel() {
-        active.set(false)
-        SpikeVpnState.running.set(false)
-        forwardExecutor?.shutdownNow()
-        forwardExecutor = null
+        val old = activeSession.getAndSet(null) ?: return
+        old.active.set(false)
+        old.executor.shutdownNow()
         try {
-            tunInterface?.close()
+            old.pfd.close()
         } catch (_: IOException) {
         }
-        tunInterface = null
-        readerThread?.interrupt()
-        readerThread = null
+        old.readerThread?.interrupt()
+        SpikeVpnState.running.set(false)
     }
 
     private fun startForegroundNotification() {
