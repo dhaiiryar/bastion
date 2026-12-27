@@ -47,20 +47,20 @@ object ReminderPlanner {
             var scanFrom = nowEpochSecs
             var startSecs: Long? = null
             // Skip occurrences that already fired so alarms never loop every second inside the lead window.
-            repeat(16) {
+            for (attempt in 0 until 16) {
                 val remaining = horizonEnd - scanFrom
-                if (remaining <= 0L) return@repeat
+                if (remaining <= 0L) break
                 val found = try {
                     nextStartFn(schedJson, scanFrom, tzId, remaining.toULong())
                 } catch (_: Throwable) {
                     null
-                } ?: return@repeat
-                if (found <= scanFrom) return@repeat
+                }
+                if (found == null || found <= scanFrom) break
                 if ((managed.id to found) in firedKeys) {
                     scanFrom = found
                 } else {
                     startSecs = found
-                    return@repeat
+                    break
                 }
             }
             val unfiredStart = startSecs ?: continue

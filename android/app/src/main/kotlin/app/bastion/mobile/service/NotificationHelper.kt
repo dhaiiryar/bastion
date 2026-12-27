@@ -97,6 +97,7 @@ object NotificationHelper {
             .setSmallIcon(R.drawable.ic_stat_bastion)
             .setContentIntent(tapIntent)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
             .build()
         manager.notify(notifId, notif)
     }

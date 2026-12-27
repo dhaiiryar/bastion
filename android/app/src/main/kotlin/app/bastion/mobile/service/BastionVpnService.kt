@@ -171,15 +171,18 @@ class BastionVpnService : VpnService() {
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             val session = activeSession.get() ?: return
             if (session.overrideRulesJson != null) return
-            val dnsList = linkProperties.dnsServers.mapNotNull { it.hostAddress }.toSet()
-            if (dnsList.isEmpty()) return
+            // Compare the union of all active underlying networks with activeDnsRoutes so a single
+            // network callback (for example cellular while Wi-Fi is active) does not trigger rebuild loops.
+            val activeDnsList = collectActiveNetworkDnsServers()
+            val activeDnsSet = activeDnsList.toSet()
+            if (activeDnsSet.isEmpty()) return
             if (!explicitUpstreamOverride.get()) {
-                pickPreferredUpstream(dnsList.toList())?.let { addr ->
+                pickPreferredUpstream(activeDnsList)?.let { addr ->
                     upstreamAddressRef.set(addr)
                     BastionVpnState.activeUpstreamHost.set(addr.hostAddress)
                 }
             }
-            if (dnsList != session.activeDnsRoutes) {
+            if (activeDnsSet != session.activeDnsRoutes) {
                 triggerRebuild(session.overrideRulesJson, session.bypassLan, session.upstreamOverride, session.explicitUpstreamPort)
             }
         }

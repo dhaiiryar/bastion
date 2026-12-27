@@ -75,6 +75,28 @@ class ReminderAndHealthTest {
     }
 
     @Test
+    fun reminderPlannerStopsScanningAfterFirstUnfiredStart() {
+        val block = ManagedBlock(
+            block = CoreBlock("4", CoreBlockSettings("Sooner", enabled = true, schedule = CoreSchedule("weekly", listOf(CoreTimeSlot("mon", 540, 600))))),
+            createdAtSecs = 0, updatedAtSecs = 0, breakAnchorEpochSecs = null, sessionStartEpochSecs = null,
+        )
+        var calls = 0
+        val next = ReminderPlanner.nextReminder(
+            blocks = listOf(block),
+            enabled = true,
+            leadMinutes = 5,
+            nowEpochSecs = 1000L,
+            tzId = "UTC",
+        ) { _, _, _, _ ->
+            calls++
+            1500L
+        }
+        assertEquals("4", next?.blockId)
+        assertEquals(1500L, next?.startEpochSecs)
+        assertEquals(1, calls)
+    }
+
+    @Test
     fun privateDnsDetectorFlagsStrictAndAutomaticModesAndSafeRecoveryProtectsCoreApps() {
         val strict = PrivateDnsDetector.evaluate("hostname", "dns.example.com")
         assertEquals(HealthSeverity.CRITICAL, strict?.severity)
