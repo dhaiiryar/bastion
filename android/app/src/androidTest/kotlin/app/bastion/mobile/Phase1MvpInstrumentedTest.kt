@@ -20,6 +20,7 @@ import app.bastion.mobile.data.BlockRepository
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
+import app.bastion.mobile.service.VpnRuntimeSnapshot
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -29,12 +30,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.bastion_mobile_ffi.FfiProof
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 @RunWith(AndroidJUnit4::class)
 class Phase1MvpInstrumentedTest {
@@ -52,8 +56,9 @@ class Phase1MvpInstrumentedTest {
         override fun bootCount(): Int = boot
     }
 
+    // JUnit requires @Test methods to be void; returning runBlocking's Unit value makes the method boxed and fails discovery.
     @Test
-    fun roomPersistenceSurvivesReopenAndEnforcesAllLockTypes() = runBlocking {
+    fun roomPersistenceSurvivesReopenAndEnforcesAllLockTypes(): Unit = runBlocking<Unit> {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val dbFile = File(context.cacheDir, "bastion_mvp_test.db")
         dbFile.delete()
@@ -191,6 +196,143 @@ class Phase1MvpInstrumentedTest {
         db3.close()
         dbFile.delete()
         Log.i(TAG, "ROOM_AND_LOCKS_PASS")
+    }
+
+    private fun dnsQueryPacket(host: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+        for (label in host.split('.')) {
+            out.write(label.length)
+            out.write(label.toByteArray(Charsets.US_ASCII))
+        }
+        out.write(0)
+        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01))
+        return out.toByteArray()
+    }
+
+    private fun assertUdpDropped(host: String, port: Int, payload: ByteArray, timeoutMs: Int = 1200) {
+        DatagramSocket().use { socket ->
+            socket.soTimeout = timeoutMs
+            socket.send(DatagramPacket(payload, payload.size, InetAddress.getByName(host), port))
+            val buf = ByteArray(512)
+            val response = DatagramPacket(buf, buf.size)
+            var answered = false
+            try {
+                socket.receive(response)
+                answered = true
+            } catch (_: SocketTimeoutException) {
+            } catch (_: IOException) {
+                // No route or reset also yields no answer; the relay counter below proves the drop.
+            }
+            assertFalse("Expected dropped UDP $host:$port but received a reply", answered)
+        }
+    }
+
+    private fun assertTcpBlocked(host: String, port: Int) {
+        val address = InetAddress.getByName(host)
+        try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(address, port), 1500)
+            }
+        } catch (_: IOException) {
+            return
+        }
+        throw AssertionError("Expected TCP $host:$port to be blocked, but connect succeeded")
+    }
+
+    private fun awaitSnapshot(description: String, predicate: (VpnRuntimeSnapshot) -> Boolean): VpnRuntimeSnapshot {
+        val deadline = System.currentTimeMillis() + 4000L
+        var snapshot = BastionVpnState.snapshot()
+        while (System.currentTimeMillis() < deadline) {
+            snapshot = BastionVpnState.snapshot()
+            if (predicate(snapshot)) return snapshot
+            Thread.sleep(50)
+        }
+        throw AssertionError("Timed out waiting for $description; snapshot=$snapshot")
+    }
+
+    // Live-routing proof: unlisted DNS resolvers, TCP/53, DoT 853, and known DoH IPs must not bypass the tunnel.
+    @Test
+    fun unlistedDirectDnsDotDohAreDroppedNotForwardedThroughLiveVpn() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assertNull("VPN consent must be granted before test", VpnService.prepare(context))
+
+        val overrideBlocksJson =
+            """[{"id":"00000000-0000-0000-0000-000000000003","settings":{"name":"Web","mode":"blocklist","web_rules":["blocked.test"],"app_rules":[],"enabled":true,"schedule":{"kind":"always"},"schedule_lock":false},"lock":{"kind":"none"}}]"""
+
+        try {
+            context.startForegroundService(
+                Intent(context, BastionVpnService::class.java).apply {
+                    action = BastionVpnService.ACTION_START
+                    putExtra(BastionVpnService.EXTRA_OVERRIDE_RULES, overrideBlocksJson)
+                    putExtra(BastionVpnService.EXTRA_BYPASS_LAN, false)
+                },
+            )
+            val deadline = System.currentTimeMillis() + 5000L
+            while (!BastionVpnState.running.get() && System.currentTimeMillis() < deadline) {
+                Thread.sleep(50)
+            }
+            assertTrue("VPN failed to start: ${BastionVpnState.lastError.get()}", BastionVpnState.running.get())
+
+            val cm = context.getSystemService(ConnectivityManager::class.java)
+            var ready = false
+            val netDeadline = System.currentTimeMillis() + 5000L
+            while (System.currentTimeMillis() < netDeadline) {
+                val active = cm.activeNetwork
+                val caps = active?.let { cm.getNetworkCapabilities(it) }
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                    ready = true
+                    break
+                }
+                Thread.sleep(50)
+            }
+            assertTrue("VPN network did not activate", ready)
+
+            val before = BastionVpnState.snapshot()
+
+            // Positive control: the virtual DNS endpoint answers listed domains from the local sinkhole.
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 3000
+                val query = dnsQueryPacket("blocked.test")
+                socket.send(DatagramPacket(query, query.size, InetAddress.getByName("10.111.222.1"), 53))
+                val buf = ByteArray(512)
+                val reply = DatagramPacket(buf, buf.size)
+                socket.receive(reply)
+                assertTrue("Expected a local sinkhole DNS reply", reply.length >= 16)
+            }
+            awaitSnapshot("blocked.test sinkhole reply counted") {
+                it.blockedDns >= before.blockedDns + 1 && it.lastBlockedDomain == "blocked.test"
+            }
+
+            // Unlisted IPv4 and IPv6 resolvers on UDP/53 receive no response; the relay counts each drop.
+            assertUdpDropped("8.8.8.8", 53, dnsQueryPacket("example.com"))
+            assertUdpDropped("9.9.9.9", 53, dnsQueryPacket("example.com"))
+            assertUdpDropped("2001:4860:4860::8888", 53, dnsQueryPacket("example.com"))
+            awaitSnapshot("unlisted UDP/53 direct DNS drops counted") {
+                it.droppedDirectDnsIpv4 >= before.droppedDirectDnsIpv4 + 2 &&
+                    it.droppedDirectDnsIpv6 >= before.droppedDirectDnsIpv6 + 1
+            }
+
+            // Direct DoT (TCP/853 and UDP/853), TCP/53, and known DoH IP port 443 are dropped.
+            assertTcpBlocked("8.8.8.8", 53)
+            assertTcpBlocked("9.9.9.9", 853)
+            assertTcpBlocked("2606:4700:4700::1111", 853)
+            assertTcpBlocked("1.1.1.1", 443)
+            assertUdpDropped("9.9.9.9", 853, "doq-probe".toByteArray())
+            awaitSnapshot("DoT, DoH and TCP/53 drops counted") {
+                it.droppedTcpDns >= before.droppedTcpDns + 1 &&
+                    it.droppedDot >= before.droppedDot + 3 &&
+                    it.droppedDoh >= before.droppedDoh + 1
+            }
+
+            val after = BastionVpnState.snapshot()
+            Log.i(TAG, "UNLISTED_RESOLVER_SNAPSHOT_BEFORE=$before")
+            Log.i(TAG, "UNLISTED_RESOLVER_SNAPSHOT_AFTER=$after")
+        } finally {
+            context.startService(
+                Intent(context, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP },
+            )
+        }
     }
 
     @Test
