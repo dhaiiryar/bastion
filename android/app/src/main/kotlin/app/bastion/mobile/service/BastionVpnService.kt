@@ -1,9 +1,9 @@
 package app.bastion.mobile.service
 
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -11,8 +11,12 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.CidrPrefix
 import app.bastion.mobile.core.CidrRouting
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import uniffi.bastion_mobile_ffi.DnsForwardRequest
 import uniffi.bastion_mobile_ffi.RelayCounters
 import uniffi.bastion_mobile_ffi.SocketProtector
@@ -30,6 +34,7 @@ import java.net.InetAddress
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 data class VpnRuntimeSnapshot(
@@ -54,51 +59,33 @@ data class VpnRuntimeSnapshot(
 
 object BastionVpnState {
     val running = AtomicBoolean(false)
-    val counters = AtomicReference(
-        RelayCounters(
-            blockedDns = 0u,
-            forwardedDns = 0u,
-            droppedDot = 0u,
-            droppedDoh = 0u,
-            droppedTcpDns = 0u,
-            droppedDirectDnsIpv4 = 0u,
-            droppedDirectDnsIpv6 = 0u,
-            droppedOther = 0u,
-            tcpSessionsOpened = 0u,
-            tcpActiveSessions = 0u,
-            udpSessionsOpened = 0u,
-            udpActiveSessions = 0u,
-            protectFailures = 0u,
-            lastBlockedDomain = null,
-            lastError = null,
-        ),
-    )
-    val upstreamErrors = java.util.concurrent.atomic.AtomicLong(0L)
+    val counters = AtomicReference(emptyCounters())
+    val upstreamErrors = AtomicLong(0L)
     val lastError = AtomicReference<String?>(null)
     val activeUpstreamHost = AtomicReference<String?>(null)
+
+    private fun emptyCounters() = RelayCounters(
+        blockedDns = 0u,
+        forwardedDns = 0u,
+        droppedDot = 0u,
+        droppedDoh = 0u,
+        droppedTcpDns = 0u,
+        droppedDirectDnsIpv4 = 0u,
+        droppedDirectDnsIpv6 = 0u,
+        droppedOther = 0u,
+        tcpSessionsOpened = 0u,
+        tcpActiveSessions = 0u,
+        udpSessionsOpened = 0u,
+        udpActiveSessions = 0u,
+        protectFailures = 0u,
+        lastBlockedDomain = null,
+        lastError = null,
+    )
 
     fun reset() {
         upstreamErrors.set(0L)
         lastError.set(null)
-        counters.set(
-            RelayCounters(
-                blockedDns = 0u,
-                forwardedDns = 0u,
-                droppedDot = 0u,
-                droppedDoh = 0u,
-                droppedTcpDns = 0u,
-                droppedDirectDnsIpv4 = 0u,
-                droppedDirectDnsIpv6 = 0u,
-                droppedOther = 0u,
-                tcpSessionsOpened = 0u,
-                tcpActiveSessions = 0u,
-                udpSessionsOpened = 0u,
-                udpActiveSessions = 0u,
-                protectFailures = 0u,
-                lastBlockedDomain = null,
-                lastError = null,
-            ),
-        )
+        counters.set(emptyCounters())
     }
 
     fun snapshot(): VpnRuntimeSnapshot {
@@ -128,10 +115,6 @@ object BastionVpnState {
 /**
  * Local `VpnService` running Bastion's full-route DNS/DoT/DoH/TCP-DNS sinkhole plus
  * userspace IPv4/IPv6 TCP and UDP relay over protected sockets.
- *
- * Excludes LAN/captive-portal ranges via CIDR subtraction (API 26–36 compatible) while
- * explicitly routing virtual DNS and active-network DNS servers into the TUN so unlisted
- * IPv4/IPv6 resolvers cannot bypass enforcement and ordinary IPv6 traffic stays connected.
  */
 class BastionVpnService : VpnService() {
     companion object {
@@ -152,14 +135,11 @@ class BastionVpnService : VpnService() {
         private const val UPSTREAM_TIMEOUT_MS = 2500
         private const val DEFAULT_UPSTREAM_DNS = "1.1.1.1"
 
-        fun requestPolicyRefresh(context: Context) {
-            if (!BastionVpnState.running.get()) return
-            try {
-                context.startService(
-                    Intent(context, BastionVpnService::class.java).apply { action = ACTION_REFRESH_POLICY },
-                )
-            } catch (_: Throwable) {
-            }
+        @Volatile
+        private var activeInstance: BastionVpnService? = null
+
+        fun notifyPolicyChanged() {
+            activeInstance?.triggerInProcessRefresh()
         }
     }
 
@@ -172,24 +152,35 @@ class BastionVpnService : VpnService() {
         val pumpLock: Object = Object(),
         var readerThread: Thread? = null,
         var pumpThread: Thread? = null,
-        var overrideRulesJson: String? = null,
+        val overrideRulesJson: String?,
+        val bypassLan: Boolean,
+        val upstreamOverride: String?,
+        val explicitUpstreamPort: Int,
+        val activeDnsRoutes: Set<String>,
     )
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeSession = AtomicReference<TunnelSession?>(null)
-    private val upstreamHostRef = AtomicReference(DEFAULT_UPSTREAM_DNS)
+    private val upstreamAddressRef = AtomicReference<InetAddress?>(null)
     private val upstreamPortRef = AtomicReference(53)
     private val explicitUpstreamOverride = AtomicBoolean(false)
     private var networkCallbackRegistered = false
+    private val rebuildInFlight = AtomicBoolean(false)
 
     private val underlyingCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
-            if (explicitUpstreamOverride.get()) return
-            val dns = linkProperties.dnsServers
-                .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-                ?.hostAddress
-            if (dns != null) {
-                upstreamHostRef.set(dns)
-                BastionVpnState.activeUpstreamHost.set(dns)
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            val session = activeSession.get() ?: return
+            if (session.overrideRulesJson != null) return
+            val dnsList = linkProperties.dnsServers.mapNotNull { it.hostAddress }.toSet()
+            if (dnsList.isEmpty()) return
+            if (!explicitUpstreamOverride.get()) {
+                pickPreferredUpstream(dnsList.toList())?.let { addr ->
+                    upstreamAddressRef.set(addr)
+                    BastionVpnState.activeUpstreamHost.set(addr.hostAddress)
+                }
+            }
+            if (dnsList != session.activeDnsRoutes) {
+                triggerRebuild(session.overrideRulesJson, session.bypassLan, session.upstreamOverride, session.explicitUpstreamPort)
             }
         }
     }
@@ -198,37 +189,114 @@ class BastionVpnService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopTunnel()
+                BastionTileService.requestUpdate(this)
+                EnforcementCoordinator.stopIfIdle(this)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_REFRESH_POLICY -> {
-                activeSession.get()?.let { refreshPolicyOnSession(it) }
+                triggerInProcessRefresh()
                 return START_STICKY
             }
         }
 
         startForegroundWithType()
+        activeInstance = this
+
+        val overrideRules = intent?.getStringExtra(EXTRA_OVERRIDE_RULES)
+        val hasBypassExtra = intent?.hasExtra(EXTRA_BYPASS_LAN) == true
+        val bypassExtra = if (hasBypassExtra) intent?.getBooleanExtra(EXTRA_BYPASS_LAN, true) else null
+        val upstreamExtra = intent?.getStringExtra(EXTRA_UPSTREAM_HOST)?.takeIf { it.isNotBlank() }
+        val portExtra = intent?.getIntExtra(EXTRA_UPSTREAM_PORT, 53) ?: 53
+
+        serviceScope.launch {
+            establishTunnel(overrideRules, bypassExtra, upstreamExtra, portExtra)
+        }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        val reason = "VPN permission was revoked or replaced by another VPN app."
+        val app = application as BastionApplication
+        serviceScope.launch {
+            app.repository.updatePreferences {
+                it.copy(
+                    vpnDesiredEnabled = false,
+                    lastVpnRevokedReason = reason,
+                    lastVpnRevokedAtSecs = app.clockGuard.effectiveNowSecs(),
+                )
+            }
+        }
+        NotificationHelper.postAlert(this, NotificationHelper.NOTIF_ID_REVOKED, "Bastion VPN stopped", reason)
+        stopTunnel()
+        BastionTileService.requestUpdate(this)
+        EnforcementCoordinator.stopIfIdle(this)
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        stopTunnel()
+        EnforcementCoordinator.stopIfIdle(this)
+        super.onDestroy()
+    }
+
+    private fun triggerInProcessRefresh() {
+        val session = activeSession.get() ?: return
+        serviceScope.launch {
+            val app = application as BastionApplication
+            if (session.overrideRulesJson == null) {
+                val prefs = app.repository.getPreferences()
+                val desiredOverride = prefs.upstreamDnsOverride.trim().takeIf { it.isNotEmpty() }
+                if (prefs.bypassLan != session.bypassLan || desiredOverride != session.upstreamOverride) {
+                    triggerRebuild(null, prefs.bypassLan, desiredOverride, 53)
+                    return@launch
+                }
+            }
+            refreshPolicyOnSession(session)
+        }
+    }
+
+    private fun triggerRebuild(
+        overrideRules: String?,
+        bypassLan: Boolean,
+        upstreamHost: String?,
+        upstreamPort: Int,
+    ) {
+        if (!rebuildInFlight.compareAndSet(false, true)) return
+        serviceScope.launch {
+            try {
+                establishTunnel(overrideRules, bypassLan, upstreamHost, upstreamPort)
+            } finally {
+                rebuildInFlight.set(false)
+            }
+        }
+    }
+
+    private suspend fun establishTunnel(
+        overrideRulesJson: String?,
+        bypassLanOverride: Boolean?,
+        intentUpstream: String?,
+        chosenPort: Int,
+    ) {
         stopTunnel()
         BastionVpnState.reset()
 
         val app = application as BastionApplication
-        val prefs = runBlocking { app.repository.getPreferences() }
-        val bypassLan = intent?.getBooleanExtra(EXTRA_BYPASS_LAN, prefs.bypassLan) ?: prefs.bypassLan
-        val overrideRulesJson = intent?.getStringExtra(EXTRA_OVERRIDE_RULES)
-
+        val prefs = app.repository.getPreferences()
+        val bypassLan = bypassLanOverride ?: prefs.bypassLan
         val activeDnsList = collectActiveNetworkDnsServers()
-        val intentUpstream = intent?.getStringExtra(EXTRA_UPSTREAM_HOST)?.takeIf { it.isNotBlank() }
-        val prefUpstream = prefs.upstreamDnsOverride.takeIf { it.isNotBlank() }
-        val chosenUpstream = intentUpstream
-            ?: prefUpstream
-            ?: activeDnsList.firstOrNull { '.' in it && ':' !in it && !it.startsWith("127.") }
-            ?: DEFAULT_UPSTREAM_DNS
-        val chosenPort = intent?.getIntExtra(EXTRA_UPSTREAM_PORT, 53) ?: 53
 
-        explicitUpstreamOverride.set(intentUpstream != null || prefUpstream != null)
-        upstreamHostRef.set(chosenUpstream)
+        val validatedOverride = listOfNotNull(intentUpstream, prefs.upstreamDnsOverride.trim().takeIf { it.isNotEmpty() })
+            .firstOrNull { CidrRouting.isValidIpLiteral(it) }
+        val upstreamAddr = validatedOverride?.let { CidrPrefix.parseIpLiteral(it) }
+            ?: pickPreferredUpstream(activeDnsList)
+            ?: CidrPrefix.parseIpLiteral(DEFAULT_UPSTREAM_DNS)
+
+        explicitUpstreamOverride.set(validatedOverride != null)
+        upstreamAddressRef.set(upstreamAddr)
         upstreamPortRef.set(chosenPort)
-        BastionVpnState.activeUpstreamHost.set(chosenUpstream)
+        BastionVpnState.activeUpstreamHost.set(upstreamAddr.hostAddress)
 
         try {
             val routePlan = CidrRouting.buildRoutePlan(
@@ -258,9 +326,7 @@ class BastionVpnService : VpnService() {
                 builder.addRoute(prefix.formatAddress(), prefix.prefixLength)
             }
 
-            val pfd = builder.establish()
-                ?: throw IllegalStateException("VPN consent missing or revoked")
-
+            val pfd = builder.establish() ?: throw IllegalStateException("VPN consent missing or revoked")
             val relay = TunRelayEngine(
                 vpnDnsIpv4 = VPN_DNS_IPV4,
                 vpnDnsIpv6 = VPN_DNS_IPV6,
@@ -275,6 +341,10 @@ class BastionVpnService : VpnService() {
                 relay = relay,
                 dnsExecutor = Executors.newFixedThreadPool(4),
                 overrideRulesJson = overrideRulesJson,
+                bypassLan = bypassLan,
+                upstreamOverride = prefs.upstreamDnsOverride.trim().takeIf { it.isNotEmpty() },
+                explicitUpstreamPort = chosenPort,
+                activeDnsRoutes = activeDnsList.toSet(),
             )
             refreshPolicyOnSession(session)
 
@@ -284,13 +354,9 @@ class BastionVpnService : VpnService() {
             EnforcementCoordinator.ensureStarted(this)
             registerUnderlyingCallback()
 
-            runBlocking {
+            if (overrideRulesJson == null && (!prefs.vpnDesiredEnabled || prefs.lastVpnRevokedReason != null)) {
                 app.repository.updatePreferences {
-                    it.copy(
-                        vpnDesiredEnabled = true,
-                        lastVpnRevokedReason = null,
-                        lastVpnRevokedAtSecs = null,
-                    )
+                    it.copy(vpnDesiredEnabled = true, lastVpnRevokedReason = null, lastVpnRevokedAtSecs = null)
                 }
             }
 
@@ -301,52 +367,34 @@ class BastionVpnService : VpnService() {
             stopTunnel()
             stopSelf()
         }
-
-        return START_STICKY
     }
 
-    override fun onRevoke() {
-        val reason = "VPN permission was revoked or replaced by another VPN app."
-        val app = application as BastionApplication
-        runBlocking {
-            app.repository.updatePreferences {
-                it.copy(
-                    vpnDesiredEnabled = false,
-                    lastVpnRevokedReason = reason,
-                    lastVpnRevokedAtSecs = app.clockGuard.effectiveNowSecs(),
-                )
+    private fun pickPreferredUpstream(dnsList: List<String>): InetAddress? {
+        val parsed = dnsList.mapNotNull { raw ->
+            try {
+                CidrPrefix.parseIpLiteral(raw)
+            } catch (_: Throwable) {
+                null
             }
-        }
-        NotificationHelper.postAlert(
-            this,
-            NotificationHelper.NOTIF_ID_REVOKED,
-            "Bastion VPN stopped",
-            reason,
-        )
-        stopTunnel()
-        BastionTileService.requestUpdate(this)
-        super.onRevoke()
+        }.filter { !it.isLoopbackAddress }
+        return parsed.firstOrNull { it is Inet4Address } ?: parsed.firstOrNull()
     }
 
-    override fun onDestroy() {
-        stopTunnel()
-        super.onDestroy()
-    }
-
-    private fun refreshPolicyOnSession(session: TunnelSession) {
-        val overrideJson = session.overrideRulesJson
+    private suspend fun refreshPolicyOnSession(session: TunnelSession) {
         val app = application as BastionApplication
+        val overrideJson = session.overrideRulesJson
         if (overrideJson != null) {
+            val now = app.awaitClockGuard().effectiveNowSecs()
             session.relay.updatePolicy(
                 blocksJson = overrideJson,
                 allowanceRemainingIds = emptyList(),
                 onBreakIds = emptyList(),
-                nowEpochSecs = app.clockGuard.effectiveNowSecs(),
+                nowEpochSecs = now,
                 tzId = java.util.TimeZone.getDefault().id,
             )
             return
         }
-        val bundle = runBlocking { app.repository.loadRuntimeBundle() }
+        val bundle = app.repository.loadRuntimeBundle()
         session.relay.updatePolicy(
             blocksJson = bundle.blocksJson,
             allowanceRemainingIds = bundle.allowanceRemainingIds,
@@ -425,9 +473,8 @@ class BastionVpnService : VpnService() {
     ) {
         if (!session.active.get()) return
         try {
-            val host = upstreamHostRef.get()
+            val upstreamAddress = upstreamAddressRef.get() ?: CidrPrefix.parseIpLiteral(DEFAULT_UPSTREAM_DNS)
             val port = upstreamPortRef.get()
-            val upstreamAddress = InetAddress.getByName(host)
             DatagramSocket().use { socket ->
                 socket.soTimeout = UPSTREAM_TIMEOUT_MS
                 if (!protect(socket)) {

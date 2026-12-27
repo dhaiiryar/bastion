@@ -54,6 +54,24 @@ class ReminderAndHealthTest {
         assertNull(
             ReminderPlanner.nextReminder(listOf(sooner), enabled = false, leadMinutes = 5, nowEpochSecs = 1000L, tzId = "UTC") { _, _, _, _ -> 1500L },
         )
+
+        // Already-fired occurrence is skipped instead of re-arming every second.
+        val afterFired = ReminderPlanner.nextReminder(
+            blocks = listOf(sooner, later),
+            enabled = true,
+            leadMinutes = 5,
+            nowEpochSecs = 1200L,
+            tzId = "UTC",
+            firedKeys = setOf("4" to 1500L),
+        ) { json, scanFrom, _, _ ->
+            when {
+                json.contains("\"start\":540") && scanFrom < 1500L -> 1500L
+                json.contains("\"start\":600") && scanFrom < 2000L -> 2000L
+                else -> null
+            }
+        }
+        assertEquals("3", afterFired?.blockId)
+        assertEquals(2000L, afterFired?.startEpochSecs)
     }
 
     @Test

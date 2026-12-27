@@ -1,5 +1,6 @@
 package app.bastion.mobile.service
 
+import android.app.KeyguardManager
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.BroadcastReceiver
@@ -7,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.PowerManager
+import android.os.SystemClock
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.core.SafeRecovery
@@ -32,16 +34,25 @@ object EnforcementCoordinator {
     private var screenReceiverRegistered = false
     private val screenInteractive = AtomicBoolean(true)
     private val currentForegroundPkg = AtomicReference<String?>(null)
-    private val lastTickMs = AtomicLong(0L)
-    private val lastBlockLaunchMs = AtomicLong(0L)
+    private val lastTickElapsedMs = AtomicLong(0L)
+    private val lastTickWallMs = AtomicLong(0L)
+    private val lastBlockLaunchElapsedMs = AtomicLong(0L)
     private val lastBreakPhases = mutableMapOf<String, String>()
-    private var lastAnchorPersistSecs = 0L
+    private var lastAnchorPersistElapsedMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                Intent.ACTION_SCREEN_OFF -> screenInteractive.set(false)
-                Intent.ACTION_SCREEN_ON -> screenInteractive.set(true)
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenInteractive.set(false)
+                    currentForegroundPkg.set(null)
+                    lastTickElapsedMs.set(0L)
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    screenInteractive.set(true)
+                    lastTickElapsedMs.set(SystemClock.elapsedRealtime())
+                    lastTickWallMs.set(System.currentTimeMillis())
+                }
             }
         }
     }
@@ -54,18 +65,23 @@ object EnforcementCoordinator {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
             }
             app.registerReceiver(screenReceiver, filter)
             screenReceiverRegistered = true
         }
         if (!running.compareAndSet(false, true)) return
 
-        lastTickMs.set(System.currentTimeMillis())
+        lastTickElapsedMs.set(SystemClock.elapsedRealtime())
+        lastTickWallMs.set(System.currentTimeMillis())
         loopJob = scope.launch {
             while (isActive && running.get()) {
                 try {
-                    if (screenInteractive.get()) {
+                    if (isDeviceUnlockedAndAwake(app)) {
                         tick(app)
+                    } else {
+                        currentForegroundPkg.set(null)
+                        lastTickElapsedMs.set(0L)
                     }
                 } catch (_: Throwable) {
                 }
@@ -74,8 +90,16 @@ object EnforcementCoordinator {
         }
     }
 
+    fun stopIfIdle(context: Context) {
+        if (!BastionVpnState.running.get() && !BastionEnforcementService.running.get()) {
+            stop(context)
+        }
+    }
+
     fun stop(context: Context) {
         running.set(false)
+        currentForegroundPkg.set(null)
+        lastTickElapsedMs.set(0L)
         loopJob?.cancel()
         loopJob = null
         if (screenReceiverRegistered) {
@@ -87,18 +111,29 @@ object EnforcementCoordinator {
         }
     }
 
+    private fun isDeviceUnlockedAndAwake(context: Context): Boolean {
+        if (!screenInteractive.get()) return false
+        val pm = context.getSystemService(PowerManager::class.java)
+        if (pm != null && !pm.isInteractive) return false
+        val km = context.getSystemService(KeyguardManager::class.java)
+        return km == null || !km.isKeyguardLocked
+    }
+
     private suspend fun tick(app: BastionApplication) {
-        val nowMs = System.currentTimeMillis()
-        val prevMs = lastTickMs.getAndSet(nowMs).coerceAtLeast(nowMs - 60_000L)
-        val deltaSecs = ((nowMs - prevMs) / 1000L).coerceIn(1L, 60L)
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val prevElapsedMs = lastTickElapsedMs.getAndSet(nowElapsedMs)
+        val nowWallMs = System.currentTimeMillis()
+        val prevWallMs = lastTickWallMs.getAndSet(nowWallMs)
+        // Skip charging usage on the first tick after wake or unlock.
+        val deltaSecs = if (prevElapsedMs <= 0L) 0L else ((nowElapsedMs - prevElapsedMs) / 1000L).coerceIn(0L, 5L)
 
         val bundle = app.repository.loadRuntimeBundle()
         val prefs = app.repository.getPreferences()
         val homePackages = SafeRecovery.resolveHomePackages(app)
 
-        if (bundle.nowEpochSecs - lastAnchorPersistSecs >= 30L) {
+        if (nowElapsedMs - lastAnchorPersistElapsedMs >= 30_000L) {
             app.repository.persistClockAnchor()
-            lastAnchorPersistSecs = bundle.nowEpochSecs
+            lastAnchorPersistElapsedMs = nowElapsedMs
         }
 
         // Notify on Pomodoro Work <-> Break transitions.
@@ -112,66 +147,80 @@ object EnforcementCoordinator {
                     "Focus resumed: ${block.name}" to "Break ended; blocking is active again."
                 }
                 NotificationHelper.postReminder(app, block.id.hashCode(), title, body)
-                BastionVpnService.requestPolicyRefresh(app)
+                BastionVpnService.notifyPolicyChanged()
             }
         }
 
         if (!PermissionHealthInspector.hasUsageStatsAccess(app)) return
 
-        val fgPkg = queryForegroundPackage(app, prevMs - 5000L, nowMs) ?: currentForegroundPkg.get()
-        if (!fgPkg.isNullOrBlank()) {
-            currentForegroundPkg.set(fgPkg)
-            app.repository.recordForegroundUsage(fgPkg, deltaSecs)
+        val trackedPackages = bundle.managedBlocks
+            .filter { it.enabled }
+            .flatMap { it.block.settings.appRules }
+            .filter { it.startsWith("android:") }
+            .map { it.removePrefix("android:") }
+            .toSet()
+        if (trackedPackages.isEmpty()) return
 
-            // Refresh warnings after incrementing usage.
-            val updatedBundle = app.repository.loadRuntimeBundle()
-            for (block in updatedBundle.managedBlocks) {
-                if (block.block.settings.appRules.none { it == "android:$fgPkg" }) continue
-                val due = app.repository.claimDueAllowanceWarnings(block, prefs)
-                for (threshold in due) {
-                    NotificationHelper.postAllowanceWarning(
-                        app,
-                        (block.id + threshold).hashCode(),
-                        "Allowance running low: ${block.name}",
-                        "${formatDurationShort(threshold)} remaining before blocking engages.",
+        val queryStartMs = (if (prevWallMs > 0L) prevWallMs else nowWallMs) - 5000L
+        val fgPkg = queryForegroundPackage(app, queryStartMs, nowWallMs) ?: currentForegroundPkg.get()
+        if (fgPkg.isNullOrBlank()) return
+        currentForegroundPkg.set(fgPkg)
+
+        // Only write SQLite usage rows for packages referenced by enabled blocks.
+        if (fgPkg in trackedPackages && deltaSecs > 0L) {
+            app.repository.recordForegroundUsage(fgPkg, deltaSecs)
+        } else if (fgPkg !in trackedPackages) {
+            return
+        }
+
+        val updatedBundle = app.repository.loadRuntimeBundle()
+        for (block in updatedBundle.managedBlocks) {
+            if (block.block.settings.appRules.none { it == "android:$fgPkg" }) continue
+            val due = app.repository.claimDueAllowanceWarnings(block, prefs)
+            for (threshold in due) {
+                NotificationHelper.postAllowanceWarning(
+                    app,
+                    (block.id + threshold).hashCode(),
+                    "Allowance running low: ${block.name}",
+                    "${formatDurationShort(threshold)} remaining before blocking engages.",
+                )
+            }
+        }
+
+        if (updatedBundle.allowanceRemainingIds != bundle.allowanceRemainingIds ||
+            updatedBundle.onBreakIds != bundle.onBreakIds
+        ) {
+            BastionVpnService.notifyPolicyChanged()
+        }
+
+        if (!SafeRecovery.isExemptPackage(fgPkg, homePackages)) {
+            val match = inspectAndroidAppPolicy(
+                blocksJson = updatedBundle.blocksJson,
+                packageName = fgPkg,
+                allowanceRemainingIds = updatedBundle.allowanceRemainingIds,
+                onBreakIds = updatedBundle.onBreakIds,
+                nowEpochSecs = updatedBundle.nowEpochSecs,
+                tzId = updatedBundle.tzId,
+            )
+            val lastLaunch = lastBlockLaunchElapsedMs.get()
+            if (match.blocked && (lastLaunch == 0L || nowElapsedMs - lastLaunch >= 1200L)) {
+                lastBlockLaunchElapsedMs.set(nowElapsedMs)
+                val appLabel = try {
+                    val ai = app.packageManager.getApplicationInfo(fgPkg, 0)
+                    app.packageManager.getApplicationLabel(ai).toString()
+                } catch (_: Throwable) {
+                    fgPkg
+                }
+                val blockIntent = Intent(app, BlockedAppActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra(BlockedAppActivity.EXTRA_PACKAGE_NAME, fgPkg)
+                    putExtra(BlockedAppActivity.EXTRA_APP_LABEL, appLabel)
+                    putStringArrayListExtra(
+                        BlockedAppActivity.EXTRA_BLOCK_NAMES,
+                        ArrayList(match.matchedBlockNames),
                     )
                 }
-            }
-
-            if (updatedBundle.allowanceRemainingIds != bundle.allowanceRemainingIds ||
-                updatedBundle.onBreakIds != bundle.onBreakIds
-            ) {
-                BastionVpnService.requestPolicyRefresh(app)
-            }
-
-            if (!SafeRecovery.isExemptPackage(fgPkg, homePackages)) {
-                val match = inspectAndroidAppPolicy(
-                    blocksJson = updatedBundle.blocksJson,
-                    packageName = fgPkg,
-                    allowanceRemainingIds = updatedBundle.allowanceRemainingIds,
-                    onBreakIds = updatedBundle.onBreakIds,
-                    nowEpochSecs = updatedBundle.nowEpochSecs,
-                    tzId = updatedBundle.tzId,
-                )
-                if (match.blocked && nowMs - lastBlockLaunchMs.get() >= 1200L) {
-                    lastBlockLaunchMs.set(nowMs)
-                    val appLabel = try {
-                        val ai = app.packageManager.getApplicationInfo(fgPkg, 0)
-                        app.packageManager.getApplicationLabel(ai).toString()
-                    } catch (_: Throwable) {
-                        fgPkg
-                    }
-                    val blockIntent = Intent(app, BlockedAppActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        putExtra(BlockedAppActivity.EXTRA_PACKAGE_NAME, fgPkg)
-                        putExtra(BlockedAppActivity.EXTRA_APP_LABEL, appLabel)
-                        putStringArrayListExtra(
-                            BlockedAppActivity.EXTRA_BLOCK_NAMES,
-                            ArrayList(match.matchedBlockNames),
-                        )
-                    }
-                    app.startActivity(blockIntent)
-                }
+                app.startActivity(blockIntent)
             }
         }
     }

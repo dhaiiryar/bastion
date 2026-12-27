@@ -131,6 +131,9 @@ interface ReminderDao {
     @Query("SELECT EXISTS(SELECT 1 FROM fired_reminders WHERE blockId = :blockId AND startEpochSecs = :startEpochSecs)")
     suspend fun hasFired(blockId: String, startEpochSecs: Long): Boolean
 
+    @Query("SELECT * FROM fired_reminders")
+    suspend fun getAllFired(): List<FiredReminderEntity>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun markFired(entity: FiredReminderEntity)
 

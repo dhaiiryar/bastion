@@ -185,9 +185,17 @@ fun ScheduleScreen(
             }
 
             // 7x24 interactive visual schedule grid
+            val hasNonHourAligned = remember(schedule) { hasSubHourOrOvernightSlots(schedule) }
             SectionLabel("7 x 24 grid (tap an hour to toggle)")
             SurfaceCard(padding = 12.dp) {
                 val activeCells = remember(schedule) { buildActiveHourSet(schedule) }
+                if (hasNonHourAligned) {
+                    Text(
+                        text = "Contains sub-hour or overnight slots. Edit slots below to keep exact minute boundaries.",
+                        color = p.warn,
+                        fontSize = 12.sp,
+                    )
+                }
                 Column(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -204,7 +212,7 @@ fun ScheduleScreen(
                             )
                         }
                     }
-                    CoreTimeSlot.WEEKDAYS.forEachIndexed { dayIdx, dayKey ->
+                    CoreTimeSlot.WEEKDAYS.forEachIndexed { dayIdx, _ ->
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -230,7 +238,7 @@ fun ScheduleScreen(
                                             if (cellOn) p.accent.copy(alpha = 0.7f) else p.border,
                                             RoundedCornerShape(3.dp),
                                         )
-                                        .clickable {
+                                        .clickable(enabled = !hasNonHourAligned) {
                                             val updated = toggleHourInSchedule(activeCells, dayIdx, h)
                                             scope.launch {
                                                 val nextSettings = selected.block.settings.copy(schedule = updated)
@@ -370,6 +378,13 @@ private fun handleMutation(result: MutationResult, onOk: () -> Unit, onErr: (Str
         MutationResult.Success -> onOk()
         is MutationResult.Rejected -> onErr(result.message)
         is MutationResult.Error -> onErr(result.message)
+    }
+}
+
+private fun hasSubHourOrOvernightSlots(schedule: CoreSchedule): Boolean {
+    if (schedule.kind != "weekly") return false
+    return schedule.slots.orEmpty().any { slot ->
+        slot.start % 60 != 0 || slot.end % 60 != 0 || slot.crossesMidnight()
     }
 }
 

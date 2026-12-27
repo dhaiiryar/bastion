@@ -1,14 +1,5 @@
 package app.bastion.mobile.core
 
-import kotlinx.serialization.Serializable
-
-/** Canonical refill periods matching `bastion_core::stats::RefillPeriod`. */
-@Serializable
-data class AllowanceRefillSpec(
-    val kind: String = "daily",
-    val windowSecs: Long? = null,
-)
-
 /** One persisted foreground usage sample bucket (per-block-target + epoch second). */
 data class UsageBucketSample(
     val target: String,

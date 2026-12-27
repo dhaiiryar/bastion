@@ -11,8 +11,10 @@ import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.ReminderPlanner
 import app.bastion.mobile.core.ReminderScheduler
 import app.bastion.mobile.core.UsageBucketSample
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uniffi.bastion_mobile_ffi.FfiBreakPhase
@@ -59,8 +61,16 @@ data class RuntimePolicyBundle(
 class BlockRepository(
     private val context: Context,
     private val db: BastionDatabase,
-    private val clockGuard: ClockGuard,
+    private val clockGuardProvider: suspend () -> ClockGuard,
+    private val onPolicyChanged: () -> Unit = {},
 ) {
+    constructor(
+        context: Context,
+        db: BastionDatabase,
+        clockGuard: ClockGuard,
+        onPolicyChanged: () -> Unit = {},
+    ) : this(context, db, { clockGuard }, onPolicyChanged)
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -68,24 +78,31 @@ class BlockRepository(
     private val random = SecureRandom()
 
     fun observePreferences(): Flow<AppPreferencesEntity> =
-        db.preferencesDao().observe().combine(db.blockDao().observeAll()) { prefs, _ ->
-            prefs ?: AppPreferencesEntity()
-        }
+        db.preferencesDao().observe().map { it ?: AppPreferencesEntity() }
 
     fun observeBlocks(): Flow<List<BlockEntity>> = db.blockDao().observeAll()
 
-    suspend fun getPreferences(): AppPreferencesEntity = db.preferencesDao().get() ?: AppPreferencesEntity()
+    suspend fun getPreferences(): AppPreferencesEntity = withContext(Dispatchers.IO) {
+        db.preferencesDao().get() ?: AppPreferencesEntity()
+    }
 
     suspend fun updatePreferences(transform: (AppPreferencesEntity) -> AppPreferencesEntity): AppPreferencesEntity {
-        val current = getPreferences()
-        val updated = transform(current).copy(singletonId = 1)
-        db.preferencesDao().upsert(updated)
+        val updated = withContext(Dispatchers.IO) {
+            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+            val next = transform(current).copy(singletonId = 1)
+            db.preferencesDao().upsert(next)
+            next
+        }
         rescheduleReminders()
+        onPolicyChanged()
         return updated
     }
 
-    suspend fun persistClockAnchor() {
-        val a = clockGuard.persistedAnchor()
+    suspend fun persistClockAnchor() = withContext(Dispatchers.IO) {
+        val guard = clockGuardProvider()
+        // Evaluate drift first so persisted high-water mark reflects the latest reading.
+        guard.effectiveNowSecs()
+        val a = guard.persistedAnchor()
         db.clockAnchorDao().upsert(
             ClockAnchorEntity(
                 singletonId = 1,
@@ -97,7 +114,8 @@ class BlockRepository(
         )
     }
 
-    suspend fun loadRuntimeBundle(): RuntimePolicyBundle {
+    suspend fun loadRuntimeBundle(): RuntimePolicyBundle = withContext(Dispatchers.IO) {
+        val clockGuard = clockGuardProvider()
         val nowSecs = clockGuard.effectiveNowSecs()
         val tzId = TimeZone.getDefault().id
         val dateKey = localDateKey(nowSecs, tzId)
@@ -208,7 +226,7 @@ class BlockRepository(
         }
         val hasApp = hydrated.any { it.enabled && it.block.settings.appRules.isNotEmpty() }
 
-        return RuntimePolicyBundle(
+        return@withContext RuntimePolicyBundle(
             blocksJson = blocksJson,
             managedBlocks = hydrated,
             allowanceRemainingIds = allowanceRemainingIds,
@@ -223,8 +241,9 @@ class BlockRepository(
     suspend fun createBlock(
         settings: CoreBlockSettings,
         lock: CoreLock = CoreLock(kind = "none"),
-    ): MutationResult {
-        return try {
+    ): MutationResult = withContext(Dispatchers.IO) {
+        try {
+            val clockGuard = clockGuardProvider()
             val rawSettings = json.encodeToString(settings)
             val normalizedJson = validateBlockSettingsJson(rawSettings)
             val normalized = json.decodeFromString<CoreBlockSettings>(normalizedJson)
@@ -242,6 +261,7 @@ class BlockRepository(
             db.blockDao().upsert(entity)
             persistClockAnchor()
             rescheduleReminders()
+            onPolicyChanged()
             MutationResult.Success
         } catch (e: MobileFfiException) {
             MutationResult.Error(e.message ?: "Invalid block settings")
@@ -255,10 +275,11 @@ class BlockRepository(
         proposedSettings: CoreBlockSettings,
         proposedLock: CoreLock,
         proof: FfiProof = FfiProof.None,
-    ): MutationResult {
-        val currentEntity = db.blockDao().getById(blockId)
-            ?: return MutationResult.Error("Block not found")
-        return try {
+    ): MutationResult = withContext(Dispatchers.Default) {
+        val currentEntity = withContext(Dispatchers.IO) { db.blockDao().getById(blockId) }
+            ?: return@withContext MutationResult.Error("Block not found")
+        try {
+            val clockGuard = clockGuardProvider()
             val normalizedJson = validateBlockSettingsJson(json.encodeToString(proposedSettings))
             val normalized = json.decodeFromString<CoreBlockSettings>(normalizedJson)
             val currentBlock = json.decodeFromString<CoreBlock>(currentEntity.json)
@@ -287,16 +308,19 @@ class BlockRepository(
                 currentEntity.sessionStartEpochSecs ?: now
             }
 
-            db.blockDao().upsert(
-                currentEntity.copy(
-                    json = json.encodeToString(proposedBlock),
-                    updatedAtSecs = now,
-                    breakAnchorEpochSecs = breakAnchor,
-                    sessionStartEpochSecs = sessionStart,
-                ),
-            )
+            withContext(Dispatchers.IO) {
+                db.blockDao().upsert(
+                    currentEntity.copy(
+                        json = json.encodeToString(proposedBlock),
+                        updatedAtSecs = now,
+                        breakAnchorEpochSecs = breakAnchor,
+                        sessionStartEpochSecs = sessionStart,
+                    ),
+                )
+            }
             persistClockAnchor()
             rescheduleReminders()
+            onPolicyChanged()
             MutationResult.Success
         } catch (e: MobileFfiException.PolicyRejected) {
             MutationResult.Rejected(e.detail, invalidProof = false)
@@ -309,43 +333,47 @@ class BlockRepository(
         }
     }
 
-    suspend fun deleteBlock(blockId: String, proof: FfiProof = FfiProof.None): MutationResult {
-        val currentEntity = db.blockDao().getById(blockId)
-            ?: return MutationResult.Error("Block not found")
-        return try {
-            val now = clockGuard.effectiveNowSecs()
-            val tzId = TimeZone.getDefault().id
-            val bootId = clockGuard.status().bootCount.toString()
-            checkBlockChange(
-                currentBlockJson = currentEntity.json,
-                proposedBlockJson = null,
-                nowEpochSecs = now,
-                tzId = tzId,
-                bootId = bootId,
-                proof = proof,
-            )
-            db.blockDao().deleteById(blockId)
-            persistClockAnchor()
-            rescheduleReminders()
-            MutationResult.Success
-        } catch (e: MobileFfiException.PolicyRejected) {
-            MutationResult.Rejected(e.detail, invalidProof = false)
-        } catch (e: MobileFfiException.PolicyInvalidProof) {
-            MutationResult.Rejected(e.detail, invalidProof = true)
-        } catch (t: Throwable) {
-            MutationResult.Error(t.message ?: t::class.java.simpleName)
+    suspend fun deleteBlock(blockId: String, proof: FfiProof = FfiProof.None): MutationResult =
+        withContext(Dispatchers.Default) {
+            val currentEntity = withContext(Dispatchers.IO) { db.blockDao().getById(blockId) }
+                ?: return@withContext MutationResult.Error("Block not found")
+            try {
+                val clockGuard = clockGuardProvider()
+                val now = clockGuard.effectiveNowSecs()
+                val tzId = TimeZone.getDefault().id
+                val bootId = clockGuard.status().bootCount.toString()
+                checkBlockChange(
+                    currentBlockJson = currentEntity.json,
+                    proposedBlockJson = null,
+                    nowEpochSecs = now,
+                    tzId = tzId,
+                    bootId = bootId,
+                    proof = proof,
+                )
+                withContext(Dispatchers.IO) { db.blockDao().deleteById(blockId) }
+                persistClockAnchor()
+                rescheduleReminders()
+                onPolicyChanged()
+                MutationResult.Success
+            } catch (e: MobileFfiException.PolicyRejected) {
+                MutationResult.Rejected(e.detail, invalidProof = false)
+            } catch (e: MobileFfiException.PolicyInvalidProof) {
+                MutationResult.Rejected(e.detail, invalidProof = true)
+            } catch (t: Throwable) {
+                MutationResult.Error(t.message ?: t::class.java.simpleName)
+            }
         }
-    }
 
-    suspend fun resetBreakAnchor(blockId: String) {
-        val current = db.blockDao().getById(blockId) ?: return
-        val now = clockGuard.effectiveNowSecs()
+    suspend fun resetBreakAnchor(blockId: String) = withContext(Dispatchers.IO) {
+        val current = db.blockDao().getById(blockId) ?: return@withContext
+        val now = clockGuardProvider().effectiveNowSecs()
         db.blockDao().upsert(current.copy(breakAnchorEpochSecs = now, updatedAtSecs = now))
+        onPolicyChanged()
     }
 
-    suspend fun recordForegroundUsage(packageName: String, deltaSecs: Long) {
-        if (packageName.isBlank() || deltaSecs <= 0L) return
-        val now = clockGuard.effectiveNowSecs()
+    suspend fun recordForegroundUsage(packageName: String, deltaSecs: Long) = withContext(Dispatchers.IO) {
+        if (packageName.isBlank() || deltaSecs <= 0L) return@withContext
+        val now = clockGuardProvider().effectiveNowSecs()
         val tzId = TimeZone.getDefault().id
         val dateKey = localDateKey(now, tzId)
         val weekKey = localWeekKey(now, tzId)
@@ -375,7 +403,7 @@ class BlockRepository(
             .ifEmpty { AllowanceEngine.DEFAULT_WARNING_THRESHOLDS_SECS }
         val already = db.reminderDao().getFiredWarningThresholds(block.id, allowance.periodKey).toSet()
         val due = AllowanceEngine.dueWarningThresholds(allowance, thresholds, already)
-        val now = clockGuard.effectiveNowSecs()
+        val now = clockGuardProvider().effectiveNowSecs()
         for (threshold in due) {
             db.reminderDao().markAllowanceWarningFired(
                 FiredAllowanceWarningEntity(
@@ -428,20 +456,25 @@ class BlockRepository(
     suspend fun rescheduleReminders(): Boolean {
         val prefs = getPreferences()
         val bundle = loadRuntimeBundle()
+        val firedKeys = withContext(Dispatchers.IO) {
+            db.reminderDao().pruneExpired(bundle.nowEpochSecs - 3600L)
+            db.reminderDao().getAllFired().map { it.blockId to it.startEpochSecs }.toSet()
+        }
         val next = ReminderPlanner.nextReminder(
             blocks = bundle.managedBlocks,
             enabled = prefs.remindersEnabled,
             leadMinutes = prefs.reminderLeadMinutes,
             nowEpochSecs = bundle.nowEpochSecs,
             tzId = bundle.tzId,
+            firedKeys = firedKeys,
         )
         return ReminderScheduler.scheduleNext(context, next)
     }
 
-    suspend fun tryClaimReminderFire(blockId: String, startEpochSecs: Long): Boolean {
-        val now = clockGuard.effectiveNowSecs()
+    suspend fun tryClaimReminderFire(blockId: String, startEpochSecs: Long): Boolean = withContext(Dispatchers.IO) {
+        val now = clockGuardProvider().effectiveNowSecs()
         db.reminderDao().pruneExpired(now - 3600L)
-        if (db.reminderDao().hasFired(blockId, startEpochSecs)) return false
+        if (db.reminderDao().hasFired(blockId, startEpochSecs)) return@withContext false
         db.reminderDao().markFired(
             FiredReminderEntity(
                 blockId = blockId,
@@ -449,11 +482,11 @@ class BlockRepository(
                 firedAtEpochSecs = now,
             ),
         )
-        return true
+        true
     }
 
-    fun buildTimerLock(durationSecs: Long): CoreLock {
-        val raw = createTimerLockJson(clockGuard.effectiveNowSecs(), durationSecs)
+    suspend fun buildTimerLock(durationSecs: Long): CoreLock {
+        val raw = createTimerLockJson(clockGuardProvider().effectiveNowSecs(), durationSecs)
         return json.decodeFromString(raw)
     }
 
@@ -462,16 +495,16 @@ class BlockRepository(
         return json.decodeFromString(raw)
     }
 
-    fun buildRestartLock(): CoreLock {
-        val bootId = clockGuard.status().bootCount.toString()
+    suspend fun buildRestartLock(): CoreLock {
+        val bootId = clockGuardProvider().status().bootCount.toString()
         val raw = createRestartLockJson(bootId)
         return json.decodeFromString(raw)
     }
 
-    fun buildPasswordLock(password: String): CoreLock {
+    suspend fun buildPasswordLock(password: String): CoreLock = withContext(Dispatchers.Default) {
         val salt = ByteArray(16).also { random.nextBytes(it) }
         val raw = createPasswordLockJson(password, salt)
-        return json.decodeFromString(raw)
+        json.decodeFromString(raw)
     }
 
     fun generateChallenge(length: Int): String {

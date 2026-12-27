@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BuildConfig
+import app.bastion.mobile.core.CidrRouting
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
 import app.bastion.mobile.data.AppPreferencesEntity
@@ -71,6 +72,7 @@ fun SettingsScreen(
     var leadInput by remember(prefs.reminderLeadMinutes) { mutableStateOf(prefs.reminderLeadMinutes.toString()) }
     var leadError by remember { mutableStateOf<String?>(null) }
     var upstreamInput by remember(prefs.upstreamDnsOverride) { mutableStateOf(prefs.upstreamDnsOverride) }
+    var upstreamError by remember { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var diagOutput by remember { mutableStateOf<String?>(null) }
     var diagRunning by remember { mutableStateOf(false) }
@@ -247,14 +249,29 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f),
                 )
                 OutlinedButton(
-                    onClick = { onUpdatePrefs { it.copy(upstreamDnsOverride = upstreamInput.trim()) } },
+                    onClick = {
+                        val trimmed = upstreamInput.trim()
+                        if (trimmed.isNotEmpty() && !CidrRouting.isValidIpLiteral(trimmed)) {
+                            upstreamError = "Enter an IPv4 or IPv6 address literal (for example 9.9.9.9), or leave blank for automatic."
+                        } else {
+                            upstreamError = null
+                            onUpdatePrefs { it.copy(upstreamDnsOverride = trimmed) }
+                        }
+                    },
                 ) {
                     Text("Save")
                 }
             }
+            upstreamError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
             MetricPair("Known DoH IPv4 blocked", dohBlockedIpv4().size.toString(), monospace = true)
             MetricPair("Known DoH IPv6 blocked", dohBlockedIpv6().size.toString(), monospace = true)
-            MetricPair("Private DNS mode", health.privateDnsMode, monospace = true)
+            val privateDnsLabel = when (health.privateDnsMode.lowercase()) {
+                "hostname" -> "Strict mode"
+                "opportunistic" -> "Automatic"
+                "off" -> "Off"
+                else -> "Unknown"
+            }
+            MetricPair("Private DNS", privateDnsLabel)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onOpenNetworkSettings, modifier = Modifier.weight(1f)) {
                     Text("Private DNS")
@@ -297,15 +314,19 @@ fun SettingsScreen(
                         diagRunning = true
                         scope.launch {
                             diagOutput = withContext(Dispatchers.Default) {
-                                val nowSecs = System.currentTimeMillis() / 1000L
-                                val probe = probeTimezone(nowSecs, TimeZone.getDefault().id)
-                                val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                                val t0 = System.nanoTime()
-                                val lockJson = createPasswordLockJson("bastion-diag-check", salt)
-                                val t1 = System.nanoTime()
-                                val ok = verifyLockProof(lockJson, FfiProof.Password("bastion-diag-check"))
-                                val t2 = System.nanoTime()
-                                "zone=${probe.resolvedIanaName} fallback=${probe.usedFallback} hash=${(t1 - t0) / 1_000_000L}ms verify=${(t2 - t1) / 1_000_000L}ms ok=$ok"
+                                try {
+                                    val nowSecs = System.currentTimeMillis() / 1000L
+                                    val probe = probeTimezone(nowSecs, TimeZone.getDefault().id)
+                                    val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                                    val t0 = System.nanoTime()
+                                    val lockJson = createPasswordLockJson("bastion-diag-check", salt)
+                                    val t1 = System.nanoTime()
+                                    val ok = verifyLockProof(lockJson, FfiProof.Password("bastion-diag-check"))
+                                    val t2 = System.nanoTime()
+                                    "zone=${probe.resolvedIanaName} fallback=${probe.usedFallback} hash=${(t1 - t0) / 1_000_000L}ms verify=${(t2 - t1) / 1_000_000L}ms ok=$ok"
+                                } catch (t: Throwable) {
+                                    "Diagnostic check failed: ${t.message ?: t::class.java.simpleName}"
+                                }
                             }
                             diagRunning = false
                         }

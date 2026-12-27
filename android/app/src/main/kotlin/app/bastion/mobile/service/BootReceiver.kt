@@ -31,6 +31,7 @@ class BootReceiver : BroadcastReceiver() {
         Thread {
             try {
                 runBlocking {
+                    app.awaitClockGuard().effectiveNowSecs()
                     app.repository.persistClockAnchor()
                     app.repository.rescheduleReminders()
                     val prefs = app.repository.getPreferences()

@@ -45,12 +45,13 @@ class BlockedAppActivity : ComponentActivity() {
         const val EXTRA_BLOCK_NAMES = "blocked_block_names"
     }
 
+    private val pkgState = mutableStateOf("Unknown app")
+    private val labelState = mutableStateOf("Unknown app")
+    private val blockNamesState = mutableStateOf<List<String>>(emptyList())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pkg = intent?.getStringExtra(EXTRA_PACKAGE_NAME) ?: "Unknown app"
-        val label = intent?.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() } ?: pkg
-        val blockNames = intent?.getStringArrayListExtra(EXTRA_BLOCK_NAMES)?.filter { it.isNotBlank() }
-            ?: emptyList()
+        applyIntentExtras(intent)
 
         setContent {
             val app = application as BastionApplication
@@ -61,6 +62,10 @@ class BlockedAppActivity : ComponentActivity() {
                 theme = BastionThemePreset.fromId(prefs.themeId)
                 scale = BastionUiScale.fromId(prefs.uiScaleId)
             }
+            val pkg = pkgState.value
+            val label = labelState.value
+            val blockNames = blockNamesState.value
+
             BastionTheme(preset = theme, uiScale = scale) {
                 val p = LocalBastionPalette.current
                 Column(
@@ -93,11 +98,7 @@ class BlockedAppActivity : ComponentActivity() {
                     Spacer(modifier = Modifier.height(20.dp))
                     if (blockNames.isNotEmpty()) {
                         SurfaceCard {
-                            Text(
-                                text = "Enforced by",
-                                color = p.textMuted,
-                                fontSize = 12.sp,
-                            )
+                            Text(text = "Enforced by", color = p.textMuted, fontSize = 12.sp)
                             Text(
                                 text = blockNames.joinToString(", "),
                                 color = p.textPrimary,
@@ -125,6 +126,22 @@ class BlockedAppActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyIntentExtras(intent)
+    }
+
+    private fun applyIntentExtras(intent: Intent?) {
+        val pkg = intent?.getStringExtra(EXTRA_PACKAGE_NAME) ?: "Unknown app"
+        val label = intent?.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() } ?: pkg
+        val blockNames = intent?.getStringArrayListExtra(EXTRA_BLOCK_NAMES)?.filter { it.isNotBlank() }
+            ?: emptyList()
+        pkgState.value = pkg
+        labelState.value = label
+        blockNamesState.value = blockNames
     }
 
     private fun goHome() {

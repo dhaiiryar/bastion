@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use bastion_core::{Block, BlockId, PolicySnapshot, RuntimeBlockState, WebRule};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
@@ -206,6 +206,11 @@ pub fn process_tun_packet(
     evaluate_tun_packet(&packet, &CachedMatcher::Rules(parsed_rules), &vpn_dns_ipv4, &vpn_dns_ipv6, false)
 }
 
+static DOH_IPV4_SET: LazyLock<HashSet<Ipv4Addr>> =
+    LazyLock::new(|| doh::DOH_IPV4.iter().filter_map(|s| s.parse().ok()).collect());
+static DOH_IPV6_SET: LazyLock<HashSet<Ipv6Addr>> =
+    LazyLock::new(|| doh::DOH_IPV6.iter().filter_map(|s| s.parse().ok()).collect());
+
 /// Shared packet decision routine used by both [`process_tun_packet`] and [`TunDnsEngine`].
 fn evaluate_tun_packet(
     packet: &[u8],
@@ -237,24 +242,7 @@ fn evaluate_tun_packet(
     }
 
     let dns_bytes = &packet[parsed.payload_start..parsed.payload_end];
-    evaluate_dns_udp(parsed, dns_bytes, matcher, vpn_dns_ipv4, vpn_dns_ipv6)
-}
-
-#[allow(dead_code)]
-pub(crate) fn evaluate_dns_for_snapshot(
-    parsed: ParsedIpTransport,
-    dns_bytes: &[u8],
-    snapshot: &PolicySnapshot,
-    vpn_dns_ipv4: &str,
-    vpn_dns_ipv6: &str,
-) -> TunPacketResult {
-    evaluate_dns_udp(
-        parsed,
-        dns_bytes,
-        &CachedMatcher::Snapshot(Arc::new(snapshot.clone())),
-        vpn_dns_ipv4,
-        vpn_dns_ipv6,
-    )
+    evaluate_dns_with_matcher(parsed, dns_bytes, |h| matcher.is_domain_blocked(h), vpn_dns_ipv4, vpn_dns_ipv6)
 }
 
 pub(crate) fn evaluate_dns_for_shared_snapshot(
@@ -264,22 +252,13 @@ pub(crate) fn evaluate_dns_for_shared_snapshot(
     vpn_dns_ipv4: &str,
     vpn_dns_ipv6: &str,
 ) -> TunPacketResult {
-    let Ok(req) = Message::from_vec(dns_bytes) else {
-        return drop_result("malformed_dns");
-    };
-    if req.message_type != MessageType::Query || req.op_code != OpCode::Query || req.queries.is_empty() {
-        return drop_result("invalid_dns_query");
-    }
-    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, |h| snapshot.is_domain_blocked(h)) {
-        return reply_blocked_dns(parsed, &req, matched_query, matched_domain);
-    }
-    check_allowed_dns_target(parsed, dns_bytes, vpn_dns_ipv4, vpn_dns_ipv6)
+    evaluate_dns_with_matcher(parsed, dns_bytes, |h| snapshot.is_domain_blocked(h), vpn_dns_ipv4, vpn_dns_ipv6)
 }
 
-fn evaluate_dns_udp(
+fn evaluate_dns_with_matcher(
     parsed: ParsedIpTransport,
     dns_bytes: &[u8],
-    matcher: &CachedMatcher,
+    matches_host: impl Fn(&str) -> bool,
     vpn_dns_ipv4: &str,
     vpn_dns_ipv6: &str,
 ) -> TunPacketResult {
@@ -289,11 +268,9 @@ fn evaluate_dns_udp(
     if req.message_type != MessageType::Query || req.op_code != OpCode::Query || req.queries.is_empty() {
         return drop_result("invalid_dns_query");
     }
-
-    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, |h| matcher.is_domain_blocked(h)) {
+    if let Some((matched_query, matched_domain)) = first_blocked_query(&req, matches_host) {
         return reply_blocked_dns(parsed, &req, matched_query, matched_domain);
     }
-
     check_allowed_dns_target(parsed, dns_bytes, vpn_dns_ipv4, vpn_dns_ipv6)
 }
 
@@ -442,8 +419,8 @@ pub(crate) fn drop_result(reason: &str) -> TunPacketResult {
 
 pub(crate) fn is_known_doh_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => doh::DOH_IPV4.iter().any(|entry| entry.parse::<Ipv4Addr>().ok() == Some(v4)),
-        IpAddr::V6(v6) => doh::DOH_IPV6.iter().any(|entry| entry.parse::<Ipv6Addr>().ok() == Some(v6)),
+        IpAddr::V4(v4) => DOH_IPV4_SET.contains(&v4),
+        IpAddr::V6(v6) => DOH_IPV6_SET.contains(&v6),
     }
 }
 

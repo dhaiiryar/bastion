@@ -71,10 +71,10 @@ fun BlocksScreen(
     onUpdateBlock: suspend (String, CoreBlockSettings, CoreLock, FfiProof) -> MutationResult,
     onDeleteBlock: suspend (String, FfiProof) -> MutationResult,
     onResetBreak: suspend (String) -> Unit,
-    buildTimerLock: (Long) -> CoreLock,
+    buildTimerLock: suspend (Long) -> CoreLock,
     buildRandomTextLock: (Int) -> CoreLock,
-    buildRestartLock: () -> CoreLock,
-    buildPasswordLock: (String) -> CoreLock,
+    buildRestartLock: suspend () -> CoreLock,
+    buildPasswordLock: suspend (String) -> CoreLock,
     generateChallenge: (Int) -> String,
 ) {
     val p = LocalBastionPalette.current
@@ -189,10 +189,9 @@ fun BlocksScreen(
                             trackColor = p.bgHover,
                         )
                         Text(
-                            text = "${settings.allowance?.refillPeriod?.displayLabel() ?: "Daily"} budget: ${formatDurationShort(al.usedSecs)} / ${formatDurationShort(al.limitSecs)}",
+                            text = "${settings.allowance?.refillPeriod?.displayLabel() ?: "Daily"} budget: ${formatDurationShort(al.usedSecs)} of ${formatDurationShort(al.limitSecs)}",
                             color = p.textSecondary,
                             fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
                         )
                     }
 
@@ -202,12 +201,22 @@ fun BlocksScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "Cycle: ${if (phase == "break") "Break" else "Focus"} (${managed.breakRemainingSecs?.let(::formatCountdownClock) ?: "00:00"})",
-                                color = if (phase == "break") p.ok else p.textSecondary,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = if (phase == "break") "Break" else "Focus",
+                                    color = if (phase == "break") p.ok else p.textSecondary,
+                                    fontSize = 12.sp,
+                                )
+                                Text(
+                                    text = managed.breakRemainingSecs?.let(::formatCountdownClock) ?: "00:00",
+                                    color = if (phase == "break") p.ok else p.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
                             TextButton(onClick = { scope.launch { onResetBreak(managed.id) } }) {
                                 Text("Restart cycle", fontSize = 12.sp)
                             }
@@ -247,15 +256,15 @@ fun BlocksScreen(
             buildRestartLock = buildRestartLock,
             buildPasswordLock = buildPasswordLock,
             onDismiss = { showCreate = false },
-            onSave = { settings, lock ->
+            onSave = { settings, lock, onError ->
                 scope.launch {
                     when (val res = onCreateBlock(settings, lock)) {
                         MutationResult.Success -> {
                             showCreate = false
                             notice = null
                         }
-                        is MutationResult.Rejected -> notice = res.message
-                        is MutationResult.Error -> notice = res.message
+                        is MutationResult.Rejected -> onError(res.message)
+                        is MutationResult.Error -> onError(res.message)
                     }
                 }
             },
@@ -272,7 +281,7 @@ fun BlocksScreen(
             buildRestartLock = buildRestartLock,
             buildPasswordLock = buildPasswordLock,
             onDismiss = { editingBlock = null },
-            onSave = { settings, lock ->
+            onSave = { settings, lock, onError ->
                 scope.launch {
                     when (val res = onUpdateBlock(target.id, settings, lock, FfiProof.None)) {
                         MutationResult.Success -> {
@@ -283,7 +292,7 @@ fun BlocksScreen(
                             editingBlock = null
                             pendingUnlock = PendingUnlock.Update(target, settings, lock, res.message)
                         }
-                        is MutationResult.Error -> notice = res.message
+                        is MutationResult.Error -> onError(res.message)
                     }
                 }
             },
@@ -329,15 +338,17 @@ private fun BlockEditorDialog(
     title: String,
     initial: CoreBlockSettings,
     initialLock: CoreLock,
-    buildTimerLock: (Long) -> CoreLock,
+    buildTimerLock: suspend (Long) -> CoreLock,
     buildRandomTextLock: (Int) -> CoreLock,
-    buildRestartLock: () -> CoreLock,
-    buildPasswordLock: (String) -> CoreLock,
+    buildRestartLock: suspend () -> CoreLock,
+    buildPasswordLock: suspend (String) -> CoreLock,
     onDismiss: () -> Unit,
-    onSave: (CoreBlockSettings, CoreLock) -> Unit,
+    onSave: (CoreBlockSettings, CoreLock, onError: (String) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
     val p = LocalBastionPalette.current
+    val dialogScope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf(initial.name) }
     var mode by remember { mutableStateOf(initial.mode) }
     var webText by remember { mutableStateOf(initial.webRules.joinToString("\n")) }
@@ -358,7 +369,8 @@ private fun BlockEditorDialog(
     var breakMins by remember { mutableStateOf(((initial.breaks?.breakSecs ?: 300L) / 60L).toString()) }
 
     var lockKind by remember { mutableStateOf(initialLock.kind) }
-    var timerMins by remember { mutableStateOf("60") }
+    // Keep empty when editing an existing timer lock so strengthening edits preserve the active deadline.
+    var timerMins by remember { mutableStateOf(if (initialLock.kind == "until") "" else "60") }
     var randomLen by remember { mutableStateOf((initialLock.length ?: 16).toString()) }
     var passwordInput by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
@@ -514,7 +526,9 @@ private fun BlockEditorDialog(
                     "until" -> OutlinedTextField(
                         value = timerMins,
                         onValueChange = { timerMins = it },
-                        label = { Text("Lock duration (minutes)") },
+                        label = {
+                            Text(if (initialLock.kind == "until") "New duration (blank keeps current)" else "Lock duration (minutes)")
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -534,7 +548,7 @@ private fun BlockEditorDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     "restart" -> Text(
-                        "Unlocks automatically after the phone reboots (Settings.Global.BOOT_COUNT).",
+                        "Unlocks automatically after the device restarts.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -547,6 +561,7 @@ private fun BlockEditorDialog(
         },
         confirmButton = {
             Button(
+                enabled = !saving,
                 onClick = {
                     val trimmedName = name.trim()
                     if (trimmedName.isEmpty()) {
@@ -582,51 +597,65 @@ private fun BlockEditorDialog(
                     } else {
                         null
                     }
-                    val nextLock = try {
-                        when (lockKind) {
-                            "until" -> {
-                                val mins = timerMins.toLongOrNull() ?: 0L
-                                if (mins <= 0L) {
-                                    localError = "Timer lock minutes must be positive."
-                                    return@Button
-                                }
-                                buildTimerLock(mins * 60L)
-                            }
-                            "random_text" -> {
-                                val len = randomLen.toIntOrNull() ?: 16
-                                buildRandomTextLock(len)
-                            }
-                            "password" -> {
-                                if (passwordInput.isEmpty() && initialLock.kind == "password") {
-                                    initialLock
-                                } else {
-                                    buildPasswordLock(passwordInput)
-                                }
-                            }
-                            "restart" -> {
-                                if (initialLock.kind == "restart") initialLock else buildRestartLock()
-                            }
-                            else -> CoreLock(kind = "none")
-                        }
-                    } catch (t: Throwable) {
-                        localError = t.message ?: "Invalid lock configuration"
-                        return@Button
-                    }
 
-                    onSave(
-                        initial.copy(
-                            name = trimmedName,
-                            mode = mode,
-                            webRules = webRules,
-                            appRules = appRules,
-                            allowance = allowance,
-                            breaks = breaks,
-                        ),
-                        nextLock,
-                    )
+                    saving = true
+                    localError = null
+                    dialogScope.launch {
+                        val nextLock = try {
+                            when (lockKind) {
+                                "until" -> {
+                                    if (timerMins.trim().isEmpty() && initialLock.kind == "until") {
+                                        initialLock
+                                    } else {
+                                        val mins = timerMins.toLongOrNull() ?: 0L
+                                        if (mins <= 0L) {
+                                            localError = "Timer lock minutes must be positive."
+                                            saving = false
+                                            return@launch
+                                        }
+                                        buildTimerLock(mins * 60L)
+                                    }
+                                }
+                                "random_text" -> {
+                                    val len = randomLen.toIntOrNull() ?: 16
+                                    buildRandomTextLock(len)
+                                }
+                                "password" -> {
+                                    if (passwordInput.isEmpty() && initialLock.kind == "password") {
+                                        initialLock
+                                    } else {
+                                        buildPasswordLock(passwordInput)
+                                    }
+                                }
+                                "restart" -> {
+                                    if (initialLock.kind == "restart") initialLock else buildRestartLock()
+                                }
+                                else -> CoreLock(kind = "none")
+                            }
+                        } catch (t: Throwable) {
+                            localError = t.message ?: "Invalid lock configuration"
+                            saving = false
+                            return@launch
+                        }
+
+                        onSave(
+                            initial.copy(
+                                name = trimmedName,
+                                mode = mode,
+                                webRules = webRules,
+                                appRules = appRules,
+                                allowance = allowance,
+                                breaks = breaks,
+                            ),
+                            nextLock,
+                        ) { err ->
+                            localError = err
+                            saving = false
+                        }
+                    }
                 },
             ) {
-                Text("Save")
+                Text(if (saving) "Saving..." else "Save")
             }
         },
         dismissButton = {

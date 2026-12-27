@@ -115,7 +115,7 @@ class MainActivity : ComponentActivity() {
                 blocks = bundle.managedBlocks
                 hasWebRules = bundle.hasWebRules
                 hasAppRules = bundle.hasAppRules
-                if (bundle.hasAppRules && !vpnSnapshot.running) {
+                if (prefs.appBlockingDesiredEnabled && bundle.hasAppRules && !vpnSnapshot.running) {
                     ensureAppEnforcementRunning()
                 }
             }
@@ -159,34 +159,26 @@ class MainActivity : ComponentActivity() {
                                 health = health,
                                 clockStatus = clockStatus,
                                 onStartVpn = { requestAndStartVpn() },
-                                onStopVpn = { stopVpnService(app) },
+                                onStopVpn = {
+                                    scope.launch { stopVpnService(app) }
+                                },
                                 onHealthAction = { issue -> handleHealthAction(issue) },
                                 onManageBlocks = { currentTab = NavTab.BLOCKS },
                             )
                             NavTab.BLOCKS -> BlocksScreen(
                                 blocks = blocks,
                                 onCreateBlock = { settings, lock ->
-                                    app.repository.createBlock(settings, lock).also {
-                                        refreshToken += 1
-                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
-                                    }
+                                    app.repository.createBlock(settings, lock).also { refreshToken += 1 }
                                 },
                                 onUpdateBlock = { id, settings, lock, proof ->
-                                    app.repository.updateBlock(id, settings, lock, proof).also {
-                                        refreshToken += 1
-                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
-                                    }
+                                    app.repository.updateBlock(id, settings, lock, proof).also { refreshToken += 1 }
                                 },
                                 onDeleteBlock = { id, proof ->
-                                    app.repository.deleteBlock(id, proof).also {
-                                        refreshToken += 1
-                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
-                                    }
+                                    app.repository.deleteBlock(id, proof).also { refreshToken += 1 }
                                 },
                                 onResetBreak = { id ->
                                     app.repository.resetBreakAnchor(id)
                                     refreshToken += 1
-                                    BastionVpnService.requestPolicyRefresh(this@MainActivity)
                                 },
                                 buildTimerLock = { secs -> app.repository.buildTimerLock(secs) },
                                 buildRandomTextLock = { len -> app.repository.buildRandomTextLock(len) },
@@ -198,10 +190,7 @@ class MainActivity : ComponentActivity() {
                                 blocks = blocks,
                                 nowEpochSecs = nowEpochSecs,
                                 onUpdateBlock = { id, settings, lock, proof ->
-                                    app.repository.updateBlock(id, settings, lock, proof).also {
-                                        refreshToken += 1
-                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
-                                    }
+                                    app.repository.updateBlock(id, settings, lock, proof).also { refreshToken += 1 }
                                 },
                             )
                             NavTab.TESTER -> TesterScreen(
@@ -216,7 +205,6 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         app.repository.updatePreferences(transform)
                                         refreshToken += 1
-                                        BastionVpnService.requestPolicyRefresh(this@MainActivity)
                                     }
                                 },
                                 onOpenNetworkSettings = { openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS) },
@@ -227,6 +215,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_PROMPT_VPN, false)) {
+            requestAndStartVpn()
         }
     }
 
@@ -245,17 +241,15 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun stopVpnService(app: BastionApplication) {
+    private suspend fun stopVpnService(app: BastionApplication) {
         startService(Intent(this, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP })
         startService(
             Intent(this, BastionEnforcementService::class.java).apply {
                 action = BastionEnforcementService.ACTION_STOP
             },
         )
-        kotlinx.coroutines.runBlocking {
-            app.repository.updatePreferences {
-                it.copy(vpnDesiredEnabled = false, appBlockingDesiredEnabled = false)
-            }
+        app.repository.updatePreferences {
+            it.copy(vpnDesiredEnabled = false, appBlockingDesiredEnabled = false)
         }
     }
 

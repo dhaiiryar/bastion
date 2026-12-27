@@ -381,7 +381,8 @@ impl RelayState {
         let smol_now = self.smol_now();
 
         if let Some(session) = self.tcp_sessions.get_mut(&key) {
-            if !session.closed {
+            let smol_closed = self.sockets.get::<tcp::Socket>(session.handle).state() == TcpState::Closed;
+            if !session.closed && !smol_closed {
                 session.last_active = Instant::now();
                 self.device.rx_queue.push_back(packet);
                 let _ = self.iface.poll(smol_now, &mut self.device, &mut self.sockets);
@@ -536,12 +537,20 @@ impl RelayState {
 
     fn pump_udp_sessions(&mut self, now: Instant, tun_packets: &mut Vec<Vec<u8>>) {
         let mut remove_udp = Vec::new();
-        let mut udp_buf = [0u8; 4096];
+        let mut udp_buf = [0u8; 2048];
         for (key, session) in &mut self.udp_sessions {
+            let max_payload = match session.meta.src_ip {
+                IpAddr::V4(_) => TUN_MTU - 28,
+                IpAddr::V6(_) => TUN_MTU - 48,
+            };
             for _ in 0..MAX_UDP_RECV_PER_TICK {
                 match session.socket.recv(&mut udp_buf) {
                     Ok(n) => {
                         session.last_active = now;
+                        if n > max_payload {
+                            self.counters.dropped_other += 1;
+                            continue;
+                        }
                         if let Ok(pkt) = build_udp_reply_packet(session.meta, &udp_buf[..n]) {
                             tun_packets.push(pkt);
                         }

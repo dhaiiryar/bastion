@@ -176,6 +176,13 @@ object CidrRouting {
     fun contains(parent: CidrPrefix, child: CidrPrefix): Boolean =
         parent.bitWidth == child.bitWidth && parent.start <= child.start && parent.end >= child.end
 
+    fun isValidIpLiteral(raw: String): Boolean = try {
+        CidrPrefix.parseIpLiteral(raw)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
     fun matchesAny(ip: String, routes: List<CidrPrefix>): Boolean {
         val host = CidrPrefix.hostRoute(ip) ?: return false
         return routes.any { contains(it, host) }

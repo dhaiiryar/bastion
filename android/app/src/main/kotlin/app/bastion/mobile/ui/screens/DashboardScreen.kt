@@ -254,7 +254,6 @@ fun DashboardScreen(
                                 text = "${formatDurationShort(al.usedSecs)} used of ${formatDurationShort(al.limitSecs)} (${formatDurationShort(al.remainingSecs)} left)",
                                 color = p.textSecondary,
                                 fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
                             )
                         }
                     }
@@ -265,8 +264,6 @@ fun DashboardScreen(
         // System guardrail note
         SurfaceCard {
             MetricPair("Clock guard", if (clockStatus.tamperDetected) "Anchored" else "Verified")
-            MetricPair("Boot count", clockStatus.bootCount.toString(), monospace = true)
-            MetricPair("Private DNS mode", health.privateDnsMode, monospace = true)
             Text(
                 text = "Personal profile only. Android isolates Work Profiles and Private Space; install Bastion inside them if needed.",
                 color = p.textMuted,

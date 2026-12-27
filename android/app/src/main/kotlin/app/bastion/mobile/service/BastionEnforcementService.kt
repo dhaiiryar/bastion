@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Fallback `specialUse` foreground service running `UsageStatsManager` app blocking,
@@ -14,15 +15,15 @@ class BastionEnforcementService : Service() {
     companion object {
         const val ACTION_START = "app.bastion.mobile.START_ENFORCEMENT"
         const val ACTION_STOP = "app.bastion.mobile.STOP_ENFORCEMENT"
+        val running = AtomicBoolean(false)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            if (!BastionVpnState.running.get()) {
-                EnforcementCoordinator.stop(this)
-            }
+            running.set(false)
+            EnforcementCoordinator.stopIfIdle(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -41,14 +42,14 @@ class BastionEnforcementService : Service() {
         } else {
             startForeground(NotificationHelper.NOTIF_ID_ENFORCEMENT, notification)
         }
+        running.set(true)
         EnforcementCoordinator.ensureStarted(this)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        if (!BastionVpnState.running.get()) {
-            EnforcementCoordinator.stop(this)
-        }
+        running.set(false)
+        EnforcementCoordinator.stopIfIdle(this)
         super.onDestroy()
     }
 }

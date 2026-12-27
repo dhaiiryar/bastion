@@ -59,5 +59,10 @@ class CidrRoutingTest {
         assertTrue(CidrRouting.matchesAny("192.168.1.50", plan.ipv4Routes))
         assertTrue(CidrRouting.matchesAny("4.2.2.1", plan.ipv4Routes))
         assertTrue(CidrRouting.matchesAny("fe80::2", plan.ipv6Routes))
+
+        assertTrue(CidrRouting.isValidIpLiteral("9.9.9.9"))
+        assertTrue(CidrRouting.isValidIpLiteral("2620:fe::fe"))
+        assertFalse(CidrRouting.isValidIpLiteral("dns.example.com"))
+        assertFalse(CidrRouting.isValidIpLiteral(""))
     }
 }

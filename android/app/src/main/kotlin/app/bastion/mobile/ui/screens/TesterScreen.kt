@@ -171,12 +171,6 @@ fun TesterScreen(
                         color = p.textPrimary,
                         fontSize = 13.sp,
                     )
-                    Text(
-                        text = res.matchedBlockIds.joinToString(", "),
-                        color = p.textMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
                 }
             }
         }

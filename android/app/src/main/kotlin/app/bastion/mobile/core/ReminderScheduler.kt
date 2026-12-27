@@ -30,6 +30,7 @@ object ReminderPlanner {
         leadMinutes: Int,
         nowEpochSecs: Long,
         tzId: String,
+        firedKeys: Set<Pair<String, Long>> = emptySet(),
         nextStartFn: (scheduleJson: String, nowSecs: Long, tz: String, leadSecs: ULong) -> Long? =
             { json, now, tz, lead -> scheduleNextStartWithin(json, now, tz, lead) },
     ): ScheduledReminder? {
@@ -37,22 +38,37 @@ object ReminderPlanner {
             return null
         }
         val leadSecs = leadMinutes.toLong() * 60L
+        val horizonEnd = nowEpochSecs + ONE_WEEK_SECS
         var earliest: ScheduledReminder? = null
         val json = Json { encodeDefaults = true }
         for (managed in blocks) {
             if (!managed.enabled || managed.block.settings.schedule.kind == "always") continue
             val schedJson = json.encodeToString(managed.block.settings.schedule)
-            val startSecs = try {
-                nextStartFn(schedJson, nowEpochSecs, tzId, ONE_WEEK_SECS.toULong())
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            val fireAt = (startSecs - leadSecs).coerceAtLeast(nowEpochSecs + 1L)
-            if (startSecs <= nowEpochSecs) continue
+            var scanFrom = nowEpochSecs
+            var startSecs: Long? = null
+            // Skip occurrences that already fired so alarms never loop every second inside the lead window.
+            repeat(16) {
+                val remaining = horizonEnd - scanFrom
+                if (remaining <= 0L) return@repeat
+                val found = try {
+                    nextStartFn(schedJson, scanFrom, tzId, remaining.toULong())
+                } catch (_: Throwable) {
+                    null
+                } ?: return@repeat
+                if (found <= scanFrom) return@repeat
+                if ((managed.id to found) in firedKeys) {
+                    scanFrom = found
+                } else {
+                    startSecs = found
+                    return@repeat
+                }
+            }
+            val unfiredStart = startSecs ?: continue
+            val fireAt = (unfiredStart - leadSecs).coerceAtLeast(nowEpochSecs + 1L)
             val candidate = ScheduledReminder(
                 blockId = managed.id,
                 blockName = managed.name,
-                startEpochSecs = startSecs,
+                startEpochSecs = unfiredStart,
                 fireAtEpochSecs = fireAt,
                 leadMinutes = leadMinutes,
             )
