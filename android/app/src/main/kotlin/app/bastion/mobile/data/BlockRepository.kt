@@ -10,6 +10,7 @@ import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.ReminderPlanner
 import app.bastion.mobile.core.ReminderScheduler
+import app.bastion.mobile.core.ScheduledReminder
 import app.bastion.mobile.core.UsageBucketSample
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -63,13 +64,15 @@ class BlockRepository(
     private val db: BastionDatabase,
     private val clockGuardProvider: suspend () -> ClockGuard,
     private val onPolicyChanged: () -> Unit = {},
+    private val reminderScheduler: (ScheduledReminder?) -> Boolean = { ReminderScheduler.scheduleNext(context, it) },
 ) {
     constructor(
         context: Context,
         db: BastionDatabase,
         clockGuard: ClockGuard,
         onPolicyChanged: () -> Unit = {},
-    ) : this(context, db, { clockGuard }, onPolicyChanged)
+        reminderScheduler: (ScheduledReminder?) -> Boolean = { ReminderScheduler.scheduleNext(context, it) },
+    ) : this(context, db, { clockGuard }, onPolicyChanged, reminderScheduler)
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -468,7 +471,7 @@ class BlockRepository(
             tzId = bundle.tzId,
             firedKeys = firedKeys,
         )
-        return ReminderScheduler.scheduleNext(context, next)
+        return reminderScheduler(next)
     }
 
     suspend fun tryClaimReminderFire(blockId: String, startEpochSecs: Long): Boolean = withContext(Dispatchers.IO) {

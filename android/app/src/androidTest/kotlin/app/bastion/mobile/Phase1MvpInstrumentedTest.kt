@@ -15,6 +15,7 @@ import app.bastion.mobile.core.CoreBlockSettings
 import app.bastion.mobile.core.CoreRefillPeriod
 import app.bastion.mobile.core.CoreSchedule
 import app.bastion.mobile.core.CoreTimeSlot
+import app.bastion.mobile.core.ScheduledReminder
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
 import app.bastion.mobile.data.MutationResult
@@ -70,8 +71,14 @@ class Phase1MvpInstrumentedTest {
         val mondayTenUtc = 1_797_242_400L
         val clock = MutableClock(wall = mondayTenUtc, elapsed = 100L, boot = 42)
         val guard1 = ClockGuard(clock, null)
+        // Capture scheduled reminders instead of arming past RTC_WAKEUP alarms on AlarmManager.
+        val scheduledReminders = mutableListOf<ScheduledReminder?>()
+        val fakeScheduler: (ScheduledReminder?) -> Boolean = { reminder ->
+            scheduledReminders.add(reminder)
+            false
+        }
         val db1 = Room.databaseBuilder(context, BastionDatabase::class.java, dbFile.path).build()
-        val repo1 = BlockRepository(context, db1, guard1)
+        val repo1 = BlockRepository(context, db1, guard1, reminderScheduler = fakeScheduler)
 
         // Persist theme preferences, password-locked block with allowance, and fired warning/reminder.
         repo1.updatePreferences { it.copy(themeId = "basalt_brass", reminderLeadMinutes = 12) }
@@ -99,6 +106,7 @@ class Phase1MvpInstrumentedTest {
         assertEquals(listOf(300L), repo1.claimDueAllowanceWarnings(socialPreWarn, prefs1))
         assertTrue(repo1.tryClaimReminderFire("b1", mondayTenUtc + 1000L))
         assertFalse(repo1.tryClaimReminderFire("b1", mondayTenUtc + 1000L))
+        assertTrue(scheduledReminders.any { it != null && it.blockName == "Social" && it.leadMinutes == 12 })
         db1.close()
 
         // Reopen database fresh and verify all rows survived offline.
@@ -113,7 +121,7 @@ class Phase1MvpInstrumentedTest {
                 persistedAnchor.highWaterWallSecs,
             ),
         )
-        val repo2 = BlockRepository(context, db2, guard2)
+        val repo2 = BlockRepository(context, db2, guard2, reminderScheduler = fakeScheduler)
         val prefs = repo2.getPreferences()
         assertEquals("basalt_brass", prefs.themeId)
         assertEquals(12, prefs.reminderLeadMinutes)
@@ -135,6 +143,7 @@ class Phase1MvpInstrumentedTest {
         assertTrue(repo2.deleteBlock(saved.id, FfiProof.None) is MutationResult.Rejected)
         assertTrue(repo2.deleteBlock(saved.id, FfiProof.Password("wrong")) is MutationResult.Rejected)
         assertEquals(MutationResult.Success, repo2.deleteBlock(saved.id, FfiProof.Password("secret-pass")))
+        assertNull(scheduledReminders.last())
 
         // RandomText lock enforces exact challenge match.
         assertEquals(
@@ -168,7 +177,7 @@ class Phase1MvpInstrumentedTest {
         // Timer lock + ClockGuard forward wall-clock tamper clamping.
         val db3 = Room.databaseBuilder(context, BastionDatabase::class.java, dbFile.path).build()
         val guard3 = ClockGuard(clock, null)
-        val repo3 = BlockRepository(context, db3, guard3)
+        val repo3 = BlockRepository(context, db3, guard3, reminderScheduler = fakeScheduler)
         assertEquals(
             MutationResult.Success,
             repo3.createBlock(CoreBlockSettings(name = "Timer", webRules = listOf("news.com")), repo3.buildTimerLock(600L)),
@@ -191,7 +200,7 @@ class Phase1MvpInstrumentedTest {
         assertTrue(repo3.deleteBlock(restartBlock.id, FfiProof.None) is MutationResult.Rejected)
         clock.boot = 43
         val guard4 = ClockGuard(clock, null)
-        val repo4 = BlockRepository(context, db3, guard4)
+        val repo4 = BlockRepository(context, db3, guard4, reminderScheduler = fakeScheduler)
         assertEquals(MutationResult.Success, repo4.deleteBlock(restartBlock.id, FfiProof.None))
 
         db3.close()
