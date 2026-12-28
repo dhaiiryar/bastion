@@ -126,7 +126,7 @@ fun PageHeader(title: String, subtitle: String? = null, trailing: @Composable ((
 }
 
 @Composable
-fun MetricPair(label: String, value: String, monospace: Boolean = false) {
+fun MetricPair(label: String, value: String, monospace: Boolean = false, valueColor: Color? = null) {
     val p = LocalBastionPalette.current
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -141,7 +141,7 @@ fun MetricPair(label: String, value: String, monospace: Boolean = false) {
         )
         Text(
             text = value,
-            color = p.textPrimary,
+            color = valueColor ?: p.textPrimary,
             fontSize = 13.sp,
             fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
         )

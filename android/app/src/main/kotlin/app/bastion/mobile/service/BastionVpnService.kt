@@ -117,6 +117,47 @@ object BastionVpnState {
     }
 }
 
+internal fun forwardDnsOnce(
+    isActive: () -> Boolean,
+    upstreamAddress: InetAddress,
+    port: Int,
+    dnsQuery: ByteArray,
+    timeoutMs: Int,
+    protectSocket: (DatagramSocket) -> Boolean,
+    wrapAndWrite: (response: ByteArray) -> Boolean,
+    onForwarded: () -> Unit,
+    onError: (String) -> Unit,
+    maxPacketBytes: Int = 4096,
+    socketFactory: () -> DatagramSocket = { DatagramSocket() },
+) {
+    if (!isActive()) return
+    try {
+        socketFactory().use { socket ->
+            socket.soTimeout = timeoutMs
+            if (!protectSocket(socket)) {
+                if (isActive()) {
+                    onError("VpnService.protect() returned false for DNS")
+                }
+                return
+            }
+            socket.connect(upstreamAddress, port)
+            socket.send(DatagramPacket(dnsQuery, dnsQuery.size))
+
+            val recvBuf = ByteArray(maxPacketBytes)
+            val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
+            socket.receive(recvPacket)
+            val response = recvBuf.copyOf(recvPacket.length)
+            if (isActive() && wrapAndWrite(response) && isActive()) {
+                onForwarded()
+            }
+        }
+    } catch (t: Throwable) {
+        if (isActive()) {
+            onError("upstream DNS: ${t::class.java.simpleName}: ${t.message}")
+        }
+    }
+}
+
 /**
  * Local `VpnService` running Bastion's full-route DNS/DoT/DoH/TCP-DNS sinkhole plus
  * userspace IPv4/IPv6 TCP and UDP relay over protected sockets.
@@ -634,46 +675,44 @@ class BastionVpnService : VpnService() {
         output: FileOutputStream,
         request: DnsForwardRequest,
     ) {
-        if (!session.active.get()) return
-        try {
-            val upstreamAddress = upstreamAddressRef.get() ?: CidrPrefix.parseIpLiteral(DEFAULT_UPSTREAM_DNS)
-            val port = upstreamPortRef.get()
-            DatagramSocket().use { socket ->
-                socket.soTimeout = UPSTREAM_TIMEOUT_MS
-                if (!protect(socket)) {
-                    BastionVpnState.upstreamErrors.incrementAndGet()
-                    if (session.active.get() && activeSession.get() === session) {
-                        BastionVpnState.lastError.set("VpnService.protect() returned false for DNS")
-                    }
-                    return
-                }
-                socket.connect(upstreamAddress, port)
-                socket.send(DatagramPacket(request.dnsQuery, request.dnsQuery.size))
-
-                val recvBuf = ByteArray(MAX_PACKET_BYTES)
-                val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
-                socket.receive(recvPacket)
-                val response = recvBuf.copyOf(recvPacket.length)
+        val isActive = { session.active.get() && activeSession.get() === session }
+        val upstreamAddress = upstreamAddressRef.get() ?: CidrPrefix.parseIpLiteral(DEFAULT_UPSTREAM_DNS)
+        val port = upstreamPortRef.get()
+        forwardDnsOnce(
+            isActive = isActive,
+            upstreamAddress = upstreamAddress,
+            port = port,
+            dnsQuery = request.dnsQuery,
+            timeoutMs = UPSTREAM_TIMEOUT_MS,
+            protectSocket = { socket -> protect(socket) },
+            wrapAndWrite = { response ->
                 val wrapped = buildTunDnsReply(request.requestPacket, response)
                 writePacket(session, output, wrapped)
-            }
-        } catch (t: Throwable) {
-            if (session.active.get() && activeSession.get() === session) {
+            },
+            onForwarded = {
+                session.relay.recordForwardedDns()
+                if (isActive()) {
+                    BastionVpnState.counters.set(session.relay.counters())
+                }
+            },
+            onError = { message ->
                 BastionVpnState.upstreamErrors.incrementAndGet()
-                BastionVpnState.lastError.set("upstream DNS: ${t::class.java.simpleName}: ${t.message}")
-            }
-        }
+                BastionVpnState.lastError.set(message)
+            },
+        )
     }
 
-    private fun writePacket(session: TunnelSession, output: FileOutputStream, packet: ByteArray) {
+    private fun writePacket(session: TunnelSession, output: FileOutputStream, packet: ByteArray): Boolean {
         synchronized(session.writeLock) {
-            if (!session.active.get()) return
-            try {
+            if (!session.active.get()) return false
+            return try {
                 output.write(packet)
+                true
             } catch (e: IOException) {
                 if (session.active.get() && activeSession.get() === session) {
                     BastionVpnState.lastError.set("TUN write: ${e.message}")
                 }
+                false
             }
         }
     }
