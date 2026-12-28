@@ -305,7 +305,7 @@ impl RelayState {
                     out.tun_packets.push(res.packet);
                 }
                 TunPacketAction::ForwardDns => {
-                    self.counters.forwarded_dns += 1;
+                    // Incremented via record_forwarded_dns() only after an upstream reply is received and written.
                     out.dns_forwards.push(DnsForwardRequest { request_packet: packet, dns_query: res.dns_query });
                 }
                 TunPacketAction::Drop => match res.reason.as_str() {
@@ -743,6 +743,11 @@ impl TunRelayEngine {
         guard.counters()
     }
 
+    pub fn record_forwarded_dns(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.counters.forwarded_dns += 1;
+    }
+
     pub fn shutdown(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.shutdown();
@@ -856,8 +861,11 @@ mod tests {
         assert_eq!(c.dropped_dot, 1);
         assert_eq!(c.dropped_doh, 1);
         assert_eq!(c.blocked_dns, 1);
-        assert_eq!(c.forwarded_dns, 1);
+        assert_eq!(c.forwarded_dns, 0);
         assert_eq!(c.last_blocked_domain.as_deref(), Some("www.blocked.test"));
+
+        relay.record_forwarded_dns();
+        assert_eq!(relay.counters().forwarded_dns, 1);
     }
 
     #[test]

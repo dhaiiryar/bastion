@@ -201,6 +201,12 @@ fun DashboardScreen(
         SurfaceCard {
             MetricPair("DNS blocked locally", vpnSnapshot.blockedDns.toString(), monospace = true)
             MetricPair("DNS forwarded", vpnSnapshot.forwardedDns.toString(), monospace = true)
+            MetricPair(
+                "Upstream DNS errors",
+                vpnSnapshot.upstreamErrors.toString(),
+                monospace = true,
+                valueColor = if (vpnSnapshot.upstreamErrors > 0L) p.danger else null,
+            )
             MetricPair("DoT / DoQ drops", vpnSnapshot.droppedDot.toString(), monospace = true)
             MetricPair("DoH drops", vpnSnapshot.droppedDoh.toString(), monospace = true)
             MetricPair("Direct TCP/53 drops", vpnSnapshot.droppedTcpDns.toString(), monospace = true)
