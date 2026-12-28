@@ -80,6 +80,10 @@ object NotificationHelper {
         postSimple(context, CHANNEL_ALERTS, notifId, title, body)
     }
 
+    fun cancelAlert(context: Context, notifId: Int) {
+        context.getSystemService(NotificationManager::class.java)?.cancel(notifId)
+    }
+
     fun postBlockedAppAlert(
         context: Context,
         notifId: Int,
