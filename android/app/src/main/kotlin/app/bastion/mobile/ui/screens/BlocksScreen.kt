@@ -2,7 +2,6 @@ package app.bastion.mobile.ui.screens
 
 import android.content.Intent
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,10 +46,13 @@ import app.bastion.mobile.core.CoreRefillPeriod
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.formatCountdownClock
 import app.bastion.mobile.core.formatDurationShort
+import app.bastion.mobile.core.pluralize
+import app.bastion.mobile.core.sentenceCaseMessage
 import app.bastion.mobile.core.summarizeSchedule
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
+import app.bastion.mobile.ui.components.ScrollableChipRow
 import app.bastion.mobile.ui.components.StatusDot
 import app.bastion.mobile.ui.components.SurfaceCard
 import app.bastion.mobile.ui.theme.LocalBastionPalette
@@ -165,13 +167,13 @@ fun BlocksScreen(
                         )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    ScrollableChipRow(fadeColor = p.bgSurface, horizontalSpacing = 6.dp) {
                         PillBadge(
                             text = if (settings.mode == "allowlist") "Allowlist" else "Blocklist",
                             color = if (settings.mode == "allowlist") p.warn else p.textSecondary,
                         )
                         PillBadge(text = "${settings.webRules.size} web", color = p.textSecondary)
-                        PillBadge(text = "${settings.appRules.size} apps", color = p.textSecondary)
+                        PillBadge(text = pluralize(settings.appRules.size, "app"), color = p.textSecondary)
                         if (managed.lockedNow || managed.block.lock.kind != "none") {
                             PillBadge(text = managed.block.lock.label(), color = if (managed.lockedNow) p.accent else p.idle)
                         }
@@ -377,6 +379,7 @@ private fun BlockEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = p.bgElevated,
         title = { Text(title) },
         text = {
             Column(
@@ -453,7 +456,7 @@ private fun BlockEditorDialog(
                     )
                 }
                 if (allowanceEnabled && mode != "allowlist") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    ScrollableChipRow(fadeColor = p.bgElevated, horizontalSpacing = 6.dp) {
                         listOf(
                             "daily" to "Daily",
                             "weekly" to "Weekly",
@@ -511,7 +514,7 @@ private fun BlockEditorDialog(
 
                 HorizontalDivider(color = p.border)
                 Text("Change lock", color = p.textSecondary, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                ScrollableChipRow(fadeColor = p.bgElevated, horizontalSpacing = 6.dp) {
                     listOf(
                         "none" to "None",
                         "until" to "Timer",
@@ -723,7 +726,7 @@ private fun UnlockProofDialog(
         title = { Text("Protected block") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(error, color = p.danger, fontSize = 13.sp)
+                Text(sentenceCaseMessage(error), color = p.danger, fontSize = 13.sp)
                 when (lock.kind) {
                     "random_text" -> {
                         Text("Type this challenge exactly to proceed:", color = p.textSecondary, fontSize = 12.sp)
