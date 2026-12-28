@@ -6,8 +6,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.VpnStartTrigger
+import app.bastion.mobile.core.VpnStartupPolicy
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -15,6 +18,10 @@ import kotlinx.coroutines.runBlocking
  * package upgrade, clock/timezone changes, or exact-alarm permission changes.
  */
 class BootReceiver : BroadcastReceiver() {
+    companion object {
+        private const val TAG = "BastionBootReceiver"
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         val intentAction = intent.action ?: return
         val interesting = setOf(
@@ -29,51 +36,125 @@ class BootReceiver : BroadcastReceiver() {
         val app = context.applicationContext as BastionApplication
         val pending = goAsync()
         Thread {
+            var vpnDesired: Boolean? = null
             try {
                 runBlocking {
-                    app.awaitClockGuard().effectiveNowSecs()
-                    app.repository.persistClockAnchor()
-                    app.repository.rescheduleReminders()
+                    try {
+                        app.awaitClockGuard().effectiveNowSecs()
+                        app.repository.persistClockAnchor()
+                        app.repository.rescheduleReminders()
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Reminder reschedule failed during $intentAction", t)
+                    }
                     val prefs = app.repository.getPreferences()
+                    vpnDesired = prefs.vpnDesiredEnabled
                     if (intentAction == Intent.ACTION_BOOT_COMPLETED || intentAction == Intent.ACTION_MY_PACKAGE_REPLACED) {
-                        if (
-                            prefs.vpnDesiredEnabled &&
-                            PermissionHealthInspector.hasVpnConsent(app) &&
-                            !PermissionHealthInspector.isOtherVpnActive(app, false)
-                        ) {
+                        val isPackageReplaced = intentAction == Intent.ACTION_MY_PACKAGE_REPLACED
+                        val trigger = if (isPackageReplaced) {
+                            VpnStartTrigger.PACKAGE_REPLACED
+                        } else {
+                            VpnStartTrigger.BOOT
+                        }
+                        val plan = VpnStartupPolicy.evaluateBootStart(
+                            vpnDesiredEnabled = prefs.vpnDesiredEnabled,
+                            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+                            hasVpnConsent = PermissionHealthInspector.hasVpnConsent(app),
+                            otherVpnActive = PermissionHealthInspector.isOtherVpnActive(app, false),
+                            isPackageReplaced = isPackageReplaced,
+                        )
+                        if (plan.startVpn) {
                             safeStartForeground(
-                                app,
-                                Intent(app, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_START },
-                            )
-                        } else if (prefs.appBlockingDesiredEnabled) {
-                            safeStartForeground(
-                                app,
-                                Intent(app, BastionEnforcementService::class.java).apply {
-                                    action = BastionEnforcementService.ACTION_START
+                                app = app,
+                                intent = Intent(app, BastionVpnService::class.java).apply {
+                                    action = BastionVpnService.ACTION_START
+                                    putExtra(BastionVpnService.EXTRA_START_TRIGGER, trigger.name)
                                 },
+                                trigger = trigger,
+                                persistVpnFailure = true,
                             )
+                        } else {
+                            if (plan.failureMessage != null && plan.alertTitle != null) {
+                                Log.w(TAG, "Skipping VPN auto-start on $intentAction: ${plan.logReason}")
+                                recordFailureSafely(app, plan.failureMessage)
+                                NotificationHelper.postAlert(
+                                    app,
+                                    NotificationHelper.NOTIF_ID_BOOT_FALLBACK,
+                                    plan.alertTitle,
+                                    plan.failureMessage,
+                                )
+                            }
+                            if (plan.startAppEnforcement) {
+                                safeStartForeground(
+                                    app = app,
+                                    intent = Intent(app, BastionEnforcementService::class.java).apply {
+                                        action = BastionEnforcementService.ACTION_START
+                                    },
+                                    trigger = trigger,
+                                    persistVpnFailure = false,
+                                )
+                            }
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.e(TAG, "BootReceiver failed for $intentAction", t)
+                if (
+                    (intentAction == Intent.ACTION_BOOT_COMPLETED || intentAction == Intent.ACTION_MY_PACKAGE_REPLACED) &&
+                    vpnDesired != false
+                ) {
+                    val trigger = if (intentAction == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                        VpnStartTrigger.PACKAGE_REPLACED
+                    } else {
+                        VpnStartTrigger.BOOT
+                    }
+                    val message = VpnStartupPolicy.formatStartupFailureMessage(trigger, t)
+                    runBlocking { recordFailureSafely(app, message) }
+                    NotificationHelper.postAlert(
+                        app,
+                        NotificationHelper.NOTIF_ID_BOOT_FALLBACK,
+                        VpnStartupPolicy.startupAlertTitle(trigger),
+                        message,
+                    )
+                }
             } finally {
                 pending.finish()
             }
         }.start()
     }
 
-    private fun safeStartForeground(context: Context, intent: Intent) {
+    private suspend fun safeStartForeground(
+        app: BastionApplication,
+        intent: Intent,
+        trigger: VpnStartTrigger,
+        persistVpnFailure: Boolean,
+    ) {
         try {
-            context.startForegroundService(intent)
+            app.startForegroundService(intent)
         } catch (e: Throwable) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                NotificationHelper.postAlert(
-                    context,
-                    NotificationHelper.NOTIF_ID_BOOT_FALLBACK,
-                    "Open Bastion to resume protection",
-                    "Android paused background start after reboot. Tap to resume enforcement.",
-                )
+            Log.e(TAG, "Failed to start foreground service ${intent.action} on $trigger", e)
+            val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                val contextLabel = if (trigger == VpnStartTrigger.PACKAGE_REPLACED) "update" else "reboot"
+                "Android paused background start after $contextLabel. Open Bastion and tap Turn on VPN to resume enforcement."
+            } else {
+                VpnStartupPolicy.formatStartupFailureMessage(trigger, e)
             }
+            if (persistVpnFailure) {
+                recordFailureSafely(app, message)
+            }
+            NotificationHelper.postAlert(
+                app,
+                NotificationHelper.NOTIF_ID_BOOT_FALLBACK,
+                VpnStartupPolicy.startupAlertTitle(trigger),
+                message,
+            )
+        }
+    }
+
+    private suspend fun recordFailureSafely(app: BastionApplication, message: String) {
+        try {
+            app.repository.recordVpnStartupFailure(message, app.clockGuard.effectiveNowSecs())
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to persist VPN startup failure", t)
         }
     }
 }

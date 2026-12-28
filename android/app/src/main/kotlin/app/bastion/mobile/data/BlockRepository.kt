@@ -101,6 +101,17 @@ class BlockRepository(
         return updated
     }
 
+    suspend fun recordVpnStartupFailure(reason: String, atSecs: Long) = withContext(Dispatchers.IO) {
+        val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+        db.preferencesDao().upsert(
+            current.copy(
+                singletonId = 1,
+                lastVpnRevokedReason = reason,
+                lastVpnRevokedAtSecs = atSecs,
+            ),
+        )
+    }
+
     suspend fun persistClockAnchor() = withContext(Dispatchers.IO) {
         val guard = clockGuardProvider()
         // Evaluate drift first so persisted high-water mark reflects the latest reading.

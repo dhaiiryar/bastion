@@ -1,0 +1,145 @@
+package app.bastion.mobile.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VpnStartupPolicyTest {
+    @Test
+    fun startTriggerParsingAndAutoStartClassification() {
+        assertEquals(VpnStartTrigger.EXPLICIT, VpnStartTrigger.fromExtra(null))
+        assertEquals(VpnStartTrigger.EXPLICIT, VpnStartTrigger.fromExtra("unknown"))
+        assertEquals(VpnStartTrigger.BOOT, VpnStartTrigger.fromExtra("BOOT"))
+        assertEquals(VpnStartTrigger.PACKAGE_REPLACED, VpnStartTrigger.fromExtra("PACKAGE_REPLACED"))
+        assertEquals(VpnStartTrigger.SYSTEM_RESTART, VpnStartTrigger.fromExtra("SYSTEM_RESTART"))
+        assertEquals(VpnStartTrigger.REBUILD, VpnStartTrigger.fromExtra("REBUILD"))
+
+        assertTrue(VpnStartTrigger.BOOT.isAutoStart)
+        assertTrue(VpnStartTrigger.PACKAGE_REPLACED.isAutoStart)
+        assertTrue(VpnStartTrigger.SYSTEM_RESTART.isAutoStart)
+        assertFalse(VpnStartTrigger.EXPLICIT.isAutoStart)
+        assertFalse(VpnStartTrigger.REBUILD.isAutoStart)
+    }
+
+    @Test
+    fun evaluateBootStartStartsVpnWhenDesiredConsentedAndNoConflict() {
+        val plan = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = true,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+        )
+        assertTrue(plan.startVpn)
+        assertFalse(plan.startAppEnforcement)
+        assertNull(plan.alertTitle)
+        assertNull(plan.failureMessage)
+    }
+
+    @Test
+    fun evaluateBootStartExplainsOtherVpnAndKeepsAppEnforcementWhenDesired() {
+        val bootPlan = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = true,
+            otherVpnActive = true,
+            isPackageReplaced = false,
+        )
+        assertFalse(bootPlan.startVpn)
+        assertTrue(bootPlan.startAppEnforcement)
+        assertEquals("other_vpn_active", bootPlan.logReason)
+        assertNotNull(bootPlan.alertTitle)
+        assertTrue(bootPlan.failureMessage!!.contains("after reboot"))
+        assertTrue(bootPlan.failureMessage!!.contains("another VPN is active"))
+
+        val updatePlan = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = false,
+            hasVpnConsent = true,
+            otherVpnActive = true,
+            isPackageReplaced = true,
+        )
+        assertFalse(updatePlan.startVpn)
+        assertFalse(updatePlan.startAppEnforcement)
+        assertTrue(updatePlan.failureMessage!!.contains("after app update"))
+    }
+
+    @Test
+    fun evaluateBootStartExplainsMissingConsent() {
+        val plan = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = false,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+        )
+        assertFalse(plan.startVpn)
+        assertTrue(plan.startAppEnforcement)
+        assertEquals("missing_vpn_consent", plan.logReason)
+        assertEquals("Open Bastion to resume protection", plan.alertTitle)
+        assertTrue(plan.failureMessage!!.contains("VPN permission is required"))
+    }
+
+    @Test
+    fun evaluateBootStartLeavesVpnOffQuietlyWhenNotDesired() {
+        val appOnly = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = false,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = false,
+            otherVpnActive = true,
+            isPackageReplaced = false,
+        )
+        assertFalse(appOnly.startVpn)
+        assertTrue(appOnly.startAppEnforcement)
+        assertNull(appOnly.alertTitle)
+        assertNull(appOnly.failureMessage)
+    }
+
+    @Test
+    fun prepareGuardsProtectOtherVpnOnlyOnAutoStartAndSurfaceConsentNeed() {
+        assertNotNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.BOOT, otherVpnActive = true))
+        assertNotNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.PACKAGE_REPLACED, otherVpnActive = true))
+        assertNotNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.SYSTEM_RESTART, otherVpnActive = true))
+        assertNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.EXPLICIT, otherVpnActive = true))
+        assertNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.REBUILD, otherVpnActive = true))
+        assertNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.BOOT, otherVpnActive = false))
+
+        assertEquals(
+            TunnelPrepareDecision.Proceed,
+            VpnStartupPolicy.evaluatePrepareResult(VpnStartTrigger.BOOT, needsUserConsent = false),
+        )
+        val abort = VpnStartupPolicy.evaluatePrepareResult(
+            VpnStartTrigger.BOOT,
+            needsUserConsent = true,
+        ) as TunnelPrepareDecision.Abort
+        assertEquals("Open Bastion to resume protection", abort.alertTitle)
+        assertTrue(abort.failureMessage.contains("after reboot"))
+        assertTrue(abort.failureMessage.contains("consent"))
+    }
+
+    @Test
+    fun failureMessageIncludesCauseAndTruncatesLongDetailsAndGatesOverrides() {
+        val msg = VpnStartupPolicy.formatStartupFailureMessage(
+            VpnStartTrigger.BOOT,
+            IllegalStateException("VpnService.Builder.establish() returned null"),
+        )
+        assertTrue(msg.contains("after reboot"))
+        assertTrue(msg.contains("IllegalStateException: VpnService.Builder.establish() returned null"))
+        assertTrue(msg.contains("Turn on VPN"))
+
+        val explicitTitle = VpnStartupPolicy.startupAlertTitle(VpnStartTrigger.EXPLICIT)
+        assertEquals("Bastion VPN could not start", explicitTitle)
+
+        val longMsg = VpnStartupPolicy.formatStartupFailureMessage(
+            VpnStartTrigger.BOOT,
+            RuntimeException("x".repeat(400)),
+        )
+        assertTrue(longMsg.length < 240)
+
+        assertTrue(VpnStartupPolicy.shouldPersistAndAlert(null))
+        assertFalse(VpnStartupPolicy.shouldPersistAndAlert("[]"))
+    }
+}
