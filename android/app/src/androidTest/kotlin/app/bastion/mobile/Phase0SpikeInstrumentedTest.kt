@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.VpnService
+import android.system.ErrnoException
+import android.system.OsConstants
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -229,6 +231,8 @@ class Phase0SpikeInstrumentedTest {
                 Intent(context, BastionVpnService::class.java).apply {
                     action = BastionVpnService.ACTION_START
                     putExtra(BastionVpnService.EXTRA_OVERRIDE_RULES, overrideBlocksJson)
+                    // Capture full IPv4/IPv6 ranges (including emulator DNS 10.0.2.3) even on devices with another LAN DNS.
+                    putExtra(BastionVpnService.EXTRA_BYPASS_LAN, false)
                     putExtra(BastionVpnService.EXTRA_UPSTREAM_HOST, "127.0.0.1")
                     putExtra(BastionVpnService.EXTRA_UPSTREAM_PORT, mockPort)
                 },
@@ -241,24 +245,36 @@ class Phase0SpikeInstrumentedTest {
             assertTrue("VPN failed to start: ${BastionVpnState.lastError.get()}", BastionVpnState.running.get())
 
             val cm = context.getSystemService(ConnectivityManager::class.java)
+            val expectedV4Dns = InetAddress.getByName(BastionVpnService.VPN_DNS_IPV4)
+            val expectedV6Dns = InetAddress.getByName(BastionVpnService.VPN_DNS_IPV6)
             var ready = false
+            var lastNetError: SecurityException? = null
             val netDeadline = System.currentTimeMillis() + 5000L
             while (System.currentTimeMillis() < netDeadline) {
-                val active = cm.activeNetwork
-                val caps = active?.let { cm.getNetworkCapabilities(it) }
-                val lp = active?.let { cm.getLinkProperties(it) }
+                val (caps, lp) = try {
+                    val active = cm.activeNetwork
+                    (active?.let { cm.getNetworkCapabilities(it) }) to (active?.let { cm.getLinkProperties(it) })
+                } catch (e: SecurityException) {
+                    // Android 11 can throw transiently while another tun0 is tearing down or switching owners.
+                    lastNetError = e
+                    null to null
+                }
                 if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
-                    lp?.dnsServers?.any { it.hostAddress == BastionVpnService.VPN_DNS_IPV4 } == true
+                    lp != null &&
+                    expectedV4Dns in lp.dnsServers &&
+                    expectedV6Dns in lp.dnsServers &&
+                    lp.routes.isNotEmpty()
                 ) {
-                    Log.i(TAG, "VPN_NET_READY iface=${lp?.interfaceName} routes=${lp?.routes?.size}")
+                    Log.i(TAG, "VPN_NET_READY iface=${lp.interfaceName} routes=${lp.routes.size}")
                     ready = true
                     break
                 }
                 Thread.sleep(50)
             }
-            assertTrue("ConnectivityManager did not activate VPN network in time", ready)
+            assertTrue("ConnectivityManager did not activate VPN network in time (lastError=$lastNetError)", ready)
 
-            val blockedV4 = sendDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x1111, "www.blocked.test", 1))
+            // Wait via unbound sockets until netd finishes NetReassign for both IPv4 and IPv6 routes into tun0.
+            val blockedV4 = awaitDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x1111, "www.blocked.test", 1))
             assertEquals("0.0.0.0", parseFirstARecord(blockedV4))
 
             val blockedWild = sendDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x1112, "sub.wild.test", 1))
@@ -267,7 +283,7 @@ class Phase0SpikeInstrumentedTest {
             val blockedKw = sendDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x1113, "topgamble.org", 1))
             assertEquals("0.0.0.0", parseFirstARecord(blockedKw))
 
-            val blockedV6 = sendDnsQuery(BastionVpnService.VPN_DNS_IPV6, 53, buildDnsQuery(0x2222, "blocked.test", 28))
+            val blockedV6 = awaitDnsQuery(BastionVpnService.VPN_DNS_IPV6, 53, buildDnsQuery(0x2222, "blocked.test", 28))
             assertEquals("::", parseFirstAaaaRecord(blockedV6))
 
             val allowedV4 = sendDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x3333, "allowed.test", 1))
@@ -322,21 +338,52 @@ class Phase0SpikeInstrumentedTest {
             assertTrue("expected >=1 DoT drop, got ${snap.droppedDot}", snap.droppedDot >= 1)
             assertTrue("expected >=1 DoH drop, got ${snap.droppedDoh}", snap.droppedDoh >= 1)
             assertTrue("expected >=1 TCP/53 drop, got ${snap.droppedTcpDns}", snap.droppedTcpDns >= 1)
-            assertTrue("expected >=2 direct IPv4 DNS drops, got ${snap.droppedDirectDnsIpv4}", snap.droppedDirectDnsIpv4 >= 2)
+            assertTrue("expected >=3 direct IPv4 DNS drops, got ${snap.droppedDirectDnsIpv4}", snap.droppedDirectDnsIpv4 >= 3)
             assertTrue("expected >=1 direct IPv6 DNS drop, got ${snap.droppedDirectDnsIpv6}", snap.droppedDirectDnsIpv6 >= 1)
         } finally {
             context.startService(
                 Intent(context, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP },
             )
+            val stopDeadline = System.currentTimeMillis() + 2000L
+            while (BastionVpnState.running.get() && System.currentTimeMillis() < stopDeadline) {
+                Thread.sleep(50)
+            }
             mockRunning.set(false)
             mockSocket.close()
             mockThread.join(1000)
         }
     }
 
-    private fun sendDnsQuery(host: String, port: Int, query: ByteArray): ByteArray {
+    private fun awaitDnsQuery(host: String, port: Int, query: ByteArray, timeoutMs: Long = 5000L): ByteArray {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastError: Throwable? = null
+        var attempts = 0
+        while (System.currentTimeMillis() < deadline) {
+            attempts += 1
+            try {
+                val reply = sendDnsQuery(host, port, query, soTimeoutMs = 250)
+                if (attempts > 1) {
+                    Log.i(TAG, "VPN_DNS_READY host=$host attempts=$attempts")
+                }
+                return reply
+            } catch (e: SocketTimeoutException) {
+                lastError = e
+            } catch (e: IOException) {
+                val cause = e.cause
+                if (cause is ErrnoException && cause.errno == OsConstants.ENETUNREACH) {
+                    lastError = e
+                } else {
+                    throw e
+                }
+            }
+            Thread.sleep(50)
+        }
+        throw AssertionError("DNS endpoint $host:$port was not reachable through tun0 within ${timeoutMs}ms after $attempts attempts", lastError)
+    }
+
+    private fun sendDnsQuery(host: String, port: Int, query: ByteArray, soTimeoutMs: Int = 2000): ByteArray {
         DatagramSocket().use { socket ->
-            socket.soTimeout = 2000
+            socket.soTimeout = soTimeoutMs
             socket.send(DatagramPacket(query, query.size, InetAddress.getByName(host), port))
             val buf = ByteArray(1500)
             val resp = DatagramPacket(buf, buf.size)
