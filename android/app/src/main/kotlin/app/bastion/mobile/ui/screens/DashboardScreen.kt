@@ -32,6 +32,7 @@ import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.formatCountdownClock
 import app.bastion.mobile.core.formatDurationShort
+import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.service.VpnRuntimeSnapshot
 import app.bastion.mobile.ui.components.BastionEmblem
 import app.bastion.mobile.ui.components.MetricPair
@@ -68,7 +69,7 @@ fun DashboardScreen(
         )
         vpnSnapshot.running && activeCount > 0 -> Quad(
             "Guarding",
-            "$activeCount active blocks enforcing",
+            "${pluralize(activeCount, "active block")} enforcing",
             "Local DNS sinkhole and foreground app checks are running.",
             p.ok,
         )

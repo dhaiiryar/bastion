@@ -1,5 +1,6 @@
 package app.bastion.mobile.ui.theme
 
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -136,6 +137,32 @@ fun paletteFor(preset: BastionThemePreset): BastionPalette = when (preset) {
 
 val LocalBastionPalette = staticCompositionLocalOf { paletteFor(BastionThemePreset.OBSIDIAN_EMBER) }
 
+internal fun colorSchemeFor(palette: BastionPalette): ColorScheme = darkColorScheme(
+    primary = palette.accent,
+    onPrimary = palette.accentFg,
+    primaryContainer = palette.accent.copy(alpha = 0.22f),
+    onPrimaryContainer = palette.textPrimary,
+    secondary = palette.accent,
+    onSecondary = palette.accentFg,
+    secondaryContainer = palette.bgElevated,
+    onSecondaryContainer = palette.accent,
+    background = palette.bgBase,
+    onBackground = palette.textPrimary,
+    surface = palette.bgSurface,
+    onSurface = palette.textPrimary,
+    surfaceVariant = palette.bgElevated,
+    onSurfaceVariant = palette.textSecondary,
+    surfaceContainerLowest = palette.bgBase,
+    surfaceContainerLow = palette.bgNav,
+    surfaceContainer = palette.bgSurface,
+    surfaceContainerHigh = palette.bgElevated,
+    surfaceContainerHighest = palette.bgHover,
+    outline = palette.borderStrong,
+    outlineVariant = palette.border,
+    error = palette.danger,
+    onError = Color.White,
+)
+
 @Composable
 fun BastionTheme(
     preset: BastionThemePreset,
@@ -148,31 +175,7 @@ fun BastionTheme(
         density = baseDensity.density,
         fontScale = baseDensity.fontScale * uiScale.factor,
     )
-    val colorScheme = darkColorScheme(
-        primary = palette.accent,
-        onPrimary = palette.accentFg,
-        primaryContainer = palette.accent.copy(alpha = 0.22f),
-        onPrimaryContainer = palette.textPrimary,
-        secondary = palette.ok,
-        onSecondary = palette.bgBase,
-        secondaryContainer = palette.bgElevated,
-        onSecondaryContainer = palette.accent,
-        background = palette.bgBase,
-        onBackground = palette.textPrimary,
-        surface = palette.bgSurface,
-        onSurface = palette.textPrimary,
-        surfaceVariant = palette.bgElevated,
-        onSurfaceVariant = palette.textSecondary,
-        surfaceContainerLowest = palette.bgBase,
-        surfaceContainerLow = palette.bgNav,
-        surfaceContainer = palette.bgSurface,
-        surfaceContainerHigh = palette.bgElevated,
-        surfaceContainerHighest = palette.bgHover,
-        outline = palette.borderStrong,
-        outlineVariant = palette.border,
-        error = palette.danger,
-        onError = Color.White,
-    )
+    val colorScheme = colorSchemeFor(palette)
     CompositionLocalProvider(
         LocalBastionPalette provides palette,
         LocalDensity provides scaledDensity,

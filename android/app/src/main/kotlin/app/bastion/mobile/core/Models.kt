@@ -156,6 +156,12 @@ fun formatCountdownClock(totalSecs: Long): String {
     return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
 
+fun pluralize(count: Int, singular: String, plural: String = "${singular}s"): String =
+    "$count ${if (count == 1) singular else plural}"
+
+fun sentenceCaseMessage(message: String): String =
+    message.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+
 fun summarizeSchedule(schedule: CoreSchedule): String = when {
     schedule.kind == "always" -> "Always active"
     schedule.slots.isNullOrEmpty() -> "No time slots"

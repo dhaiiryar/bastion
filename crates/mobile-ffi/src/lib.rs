@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use bastion_core::stats::{BreakConfig, BreakPhase};
 use bastion_core::{
-    AppIdentity, AppRule, Block, BlockSettings, Context, Lock, PolicyError, Proof, Schedule, WebRule, check_change,
-    evaluate, evaluate_break, format_local_date, format_local_week_key, normalize_app_target, normalize_site_target,
+    AppIdentity, AppRule, Block, BlockSettings, Context, Lock, PolicyError, Proof, Protection, Schedule, WebRule,
+    check_change, evaluate, evaluate_break, format_local_date, format_local_week_key, normalize_app_target,
+    normalize_site_target,
 };
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -141,21 +142,29 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<String, MobileFfiError> {
     serde_json::to_string(value).map_err(|e| MobileFfiError::Serialization { detail: e.to_string() })
 }
 
+fn format_mobile_protection(protection: &Protection) -> String {
+    match protection {
+        Protection::Restart => "the block is locked until the device restarts".to_owned(),
+        other => other.to_string(),
+    }
+}
+
 fn map_policy_error(err: PolicyError) -> MobileFfiError {
-    let detail = err.to_string();
     match err {
         PolicyError::IdMismatch => MobileFfiError::PolicyIdMismatch,
         PolicyError::Invalid { source } => MobileFfiError::Validation { detail: source.to_string() },
-        PolicyError::Rejected { weakening, protection } => MobileFfiError::PolicyRejected {
-            weakening: weakening.to_string(),
-            protection: protection.to_string(),
-            detail,
-        },
-        PolicyError::InvalidProof { weakening, protection } => MobileFfiError::PolicyInvalidProof {
-            weakening: weakening.to_string(),
-            protection: protection.to_string(),
-            detail,
-        },
+        PolicyError::Rejected { weakening, protection } => {
+            let weakening = weakening.to_string();
+            let protection = format_mobile_protection(&protection);
+            let detail = format!("{weakening} is not allowed: {protection}");
+            MobileFfiError::PolicyRejected { weakening, protection, detail }
+        }
+        PolicyError::InvalidProof { weakening, protection } => {
+            let weakening = weakening.to_string();
+            let protection = format_mobile_protection(&protection);
+            let detail = format!("{weakening} is not allowed: the supplied proof is wrong ({protection})");
+            MobileFfiError::PolicyInvalidProof { weakening, protection, detail }
+        }
     }
 }
 
@@ -666,7 +675,29 @@ mod tests {
 
         let restart = create_restart_lock_json("42".into()).unwrap();
         assert!(is_lock_engaged(restart.clone(), now, Some("UTC".into()), "42".into()).unwrap());
-        assert!(!is_lock_engaged(restart, now, Some("UTC".into()), "43".into()).unwrap());
+        assert!(!is_lock_engaged(restart.clone(), now, Some("UTC".into()), "43".into()).unwrap());
+
+        let mut restart_settings = BlockSettings::new("restart-block");
+        restart_settings.web_rules = vec!["restart.example".parse().unwrap()];
+        let mut restart_block = Block::new(uuid::Uuid::from_u128(8), restart_settings);
+        restart_block.lock = serde_json::from_str(&restart).unwrap();
+        let restart_err = check_block_change(
+            serde_json::to_string(&restart_block).unwrap(),
+            None,
+            now,
+            Some("UTC".into()),
+            "42".into(),
+            FfiProof::None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            restart_err,
+            MobileFfiError::PolicyRejected {
+                weakening: "deleting the block".to_owned(),
+                protection: "the block is locked until the device restarts".to_owned(),
+                detail: "deleting the block is not allowed: the block is locked until the device restarts".to_owned(),
+            }
+        );
 
         assert!(matches!(create_password_lock_json("pw".into(), b"short".to_vec()), Err(MobileFfiError::Lock { .. })));
         let pw_lock_json = create_password_lock_json("correct horse".into(), TEST_SALT.to_vec()).unwrap();

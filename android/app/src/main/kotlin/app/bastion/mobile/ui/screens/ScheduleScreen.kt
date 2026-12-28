@@ -24,6 +24,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -40,9 +42,14 @@ import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.CoreSchedule
 import app.bastion.mobile.core.CoreTimeSlot
 import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.pluralize
+import app.bastion.mobile.core.sentenceCaseMessage
 import app.bastion.mobile.data.MutationResult
+import app.bastion.mobile.ui.components.HorizontalScrollFadeOverlay
+import app.bastion.mobile.ui.components.HorizontalScrollIndicator
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
+import app.bastion.mobile.ui.components.ScrollableChipRow
 import app.bastion.mobile.ui.components.SectionLabel
 import app.bastion.mobile.ui.components.SurfaceCard
 import app.bastion.mobile.ui.theme.LocalBastionPalette
@@ -92,11 +99,9 @@ fun ScheduleScreen(
             return@Column
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ScrollableChipRow(
+            fadeColor = p.bgBase,
+            horizontalSpacing = 8.dp,
         ) {
             blocks.forEach { block ->
                 FilterChip(
@@ -139,7 +144,7 @@ fun ScheduleScreen(
                 ) {
                     Text(selected.name, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     PillBadge(
-                        text = if (schedule.kind == "always") "Always" else "${schedule.slots?.size ?: 0} slots",
+                        text = if (schedule.kind == "always") "Always" else pluralize(schedule.slots?.size ?: 0, "slot"),
                         color = if (schedule.kind == "always") p.ok else p.accent,
                     )
                 }
@@ -189,6 +194,8 @@ fun ScheduleScreen(
             SectionLabel("7 x 24 grid (tap an hour to toggle)")
             SurfaceCard(padding = 12.dp) {
                 val activeCells = remember(schedule) { buildActiveHourSet(schedule) }
+                val gridScrollState = rememberScrollState()
+                val density = LocalDensity.current.density
                 if (hasNonHourAligned) {
                     Text(
                         text = "Contains sub-hour or overnight slots. Edit slots below to keep exact minute boundaries.",
@@ -196,64 +203,112 @@ fun ScheduleScreen(
                         fontSize = 12.sp,
                     )
                 }
-                Column(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Box(modifier = Modifier.width(34.dp))
-                        for (h in 0 until 24) {
-                            Text(
-                                text = if (h % 3 == 0) "%02d".format(h) else "",
-                                color = p.textMuted,
-                                fontSize = 9.sp,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.width(20.dp),
-                            )
-                        }
-                    }
-                    CoreTimeSlot.WEEKDAYS.forEachIndexed { dayIdx, _ ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = CoreTimeSlot.WEEKDAY_LABELS[dayIdx],
-                                color = p.textSecondary,
-                                fontSize = 11.sp,
-                                modifier = Modifier.width(34.dp),
-                            )
-                            for (h in 0 until 24) {
-                                val cellOn = (dayIdx to h) in activeCells
-                                Box(
-                                    modifier = Modifier
-                                        .width(20.dp)
-                                        .height(22.dp)
-                                        .background(
-                                            if (cellOn) p.accent else p.bgElevated,
-                                            RoundedCornerShape(3.dp),
-                                        )
-                                        .border(
-                                            0.5.dp,
-                                            if (cellOn) p.accent.copy(alpha = 0.7f) else p.border,
-                                            RoundedCornerShape(3.dp),
-                                        )
-                                        .clickable(enabled = !hasNonHourAligned) {
-                                            val updated = toggleHourInSchedule(activeCells, dayIdx, h)
-                                            scope.launch {
-                                                val nextSettings = selected.block.settings.copy(schedule = updated)
-                                                handleMutation(
-                                                    onUpdateBlock(selected.id, nextSettings, selected.block.lock, FfiProof.None),
-                                                    onOk = { statusMessage = "Updated ${CoreTimeSlot.WEEKDAY_LABELS[dayIdx]} %02d:00.".format(h) },
-                                                    onErr = { errorMessage = it },
-                                                )
-                                            }
-                                        },
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Box(modifier = Modifier.width(34.dp).height(20.dp))
+                        CoreTimeSlot.WEEKDAY_LABELS.forEach { dayLabel ->
+                            Box(
+                                modifier = Modifier.width(34.dp).height(22.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = dayLabel,
+                                    color = p.textSecondary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
+                    Box(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.horizontalScroll(gridScrollState),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.height(20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.Bottom,
+                            ) {
+                                for (h in 0 until 24) {
+                                    Text(
+                                        text = if (h % 3 == 0) "%02d".format(h) else "",
+                                        color = p.textMuted,
+                                        fontSize = 9.sp,
+                                        lineHeight = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.width(20.dp),
+                                    )
+                                }
+                            }
+                            CoreTimeSlot.WEEKDAYS.forEachIndexed { dayIdx, _ ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    for (h in 0 until 24) {
+                                        val cellOn = (dayIdx to h) in activeCells
+                                        Box(
+                                            modifier = Modifier
+                                                .width(20.dp)
+                                                .height(22.dp)
+                                                .background(
+                                                    if (cellOn) p.accent else p.bgElevated,
+                                                    RoundedCornerShape(3.dp),
+                                                )
+                                                .border(
+                                                    0.5.dp,
+                                                    if (cellOn) p.accent.copy(alpha = 0.7f) else p.border,
+                                                    RoundedCornerShape(3.dp),
+                                                )
+                                                .clickable(enabled = !hasNonHourAligned) {
+                                                    val updated = toggleHourInSchedule(activeCells, dayIdx, h)
+                                                    scope.launch {
+                                                        val nextSettings = selected.block.settings.copy(schedule = updated)
+                                                        handleMutation(
+                                                            onUpdateBlock(selected.id, nextSettings, selected.block.lock, FfiProof.None),
+                                                            onOk = { statusMessage = "Updated ${CoreTimeSlot.WEEKDAY_LABELS[dayIdx]} %02d:00.".format(h) },
+                                                            onErr = { errorMessage = it },
+                                                        )
+                                                    }
+                                                },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalScrollFadeOverlay(
+                            scrollState = gridScrollState,
+                            fadeColor = p.bgSurface,
+                        )
+                    }
                 }
+                val visibleHours by remember(gridScrollState, density) {
+                    derivedStateOf {
+                        visibleHourRange(
+                            scrollValuePx = gridScrollState.value,
+                            viewportWidthPx = gridScrollState.viewportSize,
+                            cellWidthPx = 20f * density,
+                            gapPx = 2f * density,
+                        )
+                    }
+                }
+                HorizontalScrollIndicator(
+                    scrollState = gridScrollState,
+                    leadingText = visibleHours?.let { "%02d–%02d of 00–23".format(it.first, it.last) },
+                    hintText = when {
+                        gridScrollState.canScrollBackward && gridScrollState.canScrollForward -> "← Swipe →"
+                        gridScrollState.canScrollForward -> "Swipe →"
+                        gridScrollState.canScrollBackward -> "← Swipe"
+                        else -> ""
+                    },
+                )
                 Text(
                     text = "Midnight-wrapping slots (for example fri 22:00-06:00) highlight both days.",
                     color = p.textMuted,
@@ -376,9 +431,35 @@ fun ScheduleScreen(
 private fun handleMutation(result: MutationResult, onOk: () -> Unit, onErr: (String) -> Unit) {
     when (result) {
         MutationResult.Success -> onOk()
-        is MutationResult.Rejected -> onErr(result.message)
-        is MutationResult.Error -> onErr(result.message)
+        is MutationResult.Rejected -> onErr(sentenceCaseMessage(result.message))
+        is MutationResult.Error -> onErr(sentenceCaseMessage(result.message))
     }
+}
+
+/** Returns hours whose cell is at least half visible inside the current scroll viewport. */
+internal fun visibleHourRange(
+    scrollValuePx: Int,
+    viewportWidthPx: Int,
+    cellWidthPx: Float,
+    gapPx: Float,
+    totalHours: Int = 24,
+): IntRange? {
+    if (viewportWidthPx <= 0 || cellWidthPx <= 0f || totalHours <= 0) return null
+    val step = cellWidthPx + gapPx
+    val viewStart = scrollValuePx.toFloat()
+    val viewEnd = viewStart + viewportWidthPx.toFloat()
+    var first: Int? = null
+    var last: Int? = null
+    for (h in 0 until totalHours) {
+        val cellStart = h * step
+        val cellEnd = cellStart + cellWidthPx
+        val visiblePx = minOf(cellEnd, viewEnd) - maxOf(cellStart, viewStart)
+        if (visiblePx >= cellWidthPx * 0.5f) {
+            if (first == null) first = h
+            last = h
+        }
+    }
+    return if (first != null && last != null) first..last else null
 }
 
 private fun hasSubHourOrOvernightSlots(schedule: CoreSchedule): Boolean {
