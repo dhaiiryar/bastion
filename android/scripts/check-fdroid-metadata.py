@@ -18,6 +18,7 @@ ICON_MAX_BYTES = 1024 * 1024
 EXPECTED_CARGO_NDK_VERSION = "4.1.2"
 PROPRIETARY_SDK_PATTERNS = (
     "com.google.android.gms",
+    "com.google.gms",
     "play-services",
     "com.google.firebase",
     "firebase",
@@ -117,18 +118,33 @@ def check_fastlane(repo_root: pathlib.Path, version_code: int) -> None:
         raise SystemExit(f"Missing Fastlane screenshots directory: {screenshots_dir}")
 
 
-def check_proprietary_sdks(gradle_path: pathlib.Path) -> None:
-    text = strip_kotlin_comments(gradle_path.read_text(encoding="utf-8")).lower()
-    hits = [pat for pat in PROPRIETARY_SDK_PATTERNS if pat in text]
-    if hits:
-        raise SystemExit(f"{gradle_path}: forbidden proprietary SDK reference(s): {', '.join(hits)}")
+def check_proprietary_sdks(repo_root: pathlib.Path, app_gradle_path: pathlib.Path) -> None:
+    gradle_files = (
+        app_gradle_path,
+        repo_root / "android/build.gradle.kts",
+        repo_root / "android/settings.gradle.kts",
+    )
+    for gradle_file in gradle_files:
+        if not gradle_file.is_file():
+            raise SystemExit(f"Missing Gradle file: {gradle_file}")
+        cleaned = strip_kotlin_comments(gradle_file.read_text(encoding="utf-8"))
+        lowered = cleaned.lower()
+        hits = [pat for pat in PROPRIETARY_SDK_PATTERNS if pat in lowered]
+        if hits:
+            raise SystemExit(
+                f"{gradle_file}: forbidden proprietary SDK reference(s): {', '.join(hits)}"
+            )
+
+    app_cleaned = strip_kotlin_comments(app_gradle_path.read_text(encoding="utf-8"))
     for required in (
         "includeInApk = false",
         "includeInBundle = false",
         "useLegacyPackaging = false",
     ):
-        if required not in strip_kotlin_comments(gradle_path.read_text(encoding="utf-8")):
-            raise SystemExit(f"{gradle_path}: missing required reproducibility setting '{required}'")
+        if required not in app_cleaned:
+            raise SystemExit(
+                f"{app_gradle_path}: missing required reproducibility setting '{required}'"
+            )
 
 
 def check_fdroid_recipe(
@@ -163,13 +179,20 @@ def check_fdroid_recipe(
             f"pinned cargo-ndk {EXPECTED_CARGO_NDK_VERSION} --locked",
         ),
         (r"cargo fetch --locked", "cargo fetch --locked"),
+        (
+            r"\./gradlew\s+--no-daemon\s+:app:assembleRelease\s+--dry-run",
+            "Gradle dependency prefetch in prebuild",
+        ),
         (r"CARGO_NET_OFFLINE=true", "CARGO_NET_OFFLINE=true"),
         (r"unset\s+BASTION_KEYSTORE_PATH\s+BASTION_KEYSTORE_PASSWORD\s+BASTION_KEY_ALIAS\s+BASTION_KEY_PASSWORD", "unset BASTION_KEYSTORE_*"),
         (r"--remap-path-prefix=\$\{REPO_ROOT\}=/workspace", "repo root path remap"),
         (r"--remap-path-prefix=\$\{CARGO_HOME_DIR\}=/cargo", "CARGO_HOME path remap"),
         (r"--remap-path-prefix=\$\{RUSTUP_HOME_DIR\}=/rustup", "RUSTUP_HOME path remap"),
         (r"--remap-path-prefix=\$\{RUSTC_SYSROOT\}=/rustc-sysroot", "rustc sysroot path remap"),
-        (r"gradle\s+--no-daemon\s+--offline\s+:app:assembleRelease", "offline Gradle assembleRelease"),
+        (
+            r"\./gradlew\s+--no-daemon\s+--offline\s+:app:assembleRelease",
+            "offline Gradle wrapper assembleRelease",
+        ),
         (r"build-native\.sh", "build-native.sh invocation"),
         (r"check-elf-alignment\.sh", "check-elf-alignment.sh verification"),
     ]
@@ -198,7 +221,23 @@ def check_docs(repo_root: pathlib.Path) -> None:
         if token not in text:
             raise SystemExit(f"{doc_path}: missing required documentation item '{token}'")
 
-    # Ensure no placeholder or real adi-registration.properties file was fabricated prematurely.
+    # If adi-registration.properties exists, reject empty or placeholder content without blocking real tokens.
+    adi_path = repo_root / "android/app/src/main/assets/adi-registration.properties"
+    if adi_path.exists():
+        adi_text = adi_path.read_text(encoding="utf-8").strip()
+        if not adi_text:
+            raise SystemExit(f"{adi_path}: file is empty; omit until Google issues a real token")
+        placeholder_match = re.search(
+            r"(?i)(<[^>]+>|(?:^|[^a-z0-9])(placeholder|todo|replace_me|example|changeme|dummy|fake)(?:$|[^a-z0-9]))",
+            adi_text,
+        )
+        if placeholder_match:
+            token = placeholder_match.group(2) or placeholder_match.group(1)
+            raise SystemExit(
+                f"{adi_path}: contains placeholder token '{token}'; "
+                "do not commit fabricated content"
+            )
+
     for link_match in re.finditer(r"\[[^\]]+\]\(([^)#]+)\)", text):
         rel = link_match.group(1)
         if rel.startswith(("http://", "https://", "mailto:")):
@@ -230,7 +269,7 @@ def main() -> int:
         repo_root / "android/gradle/wrapper/gradle-wrapper.properties"
     )
 
-    check_proprietary_sdks(gradle_path)
+    check_proprietary_sdks(repo_root, gradle_path)
     check_fastlane(repo_root, version_code)
     check_fdroid_recipe(
         repo_root / "packaging/fdroid/app.bastion.mobile.yml",

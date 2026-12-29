@@ -485,6 +485,8 @@ class TestFdroidMetadata(unittest.TestCase):
         rel_paths = [
             "rust-toolchain.toml",
             "android/app/build.gradle.kts",
+            "android/build.gradle.kts",
+            "android/settings.gradle.kts",
             "android/gradle/wrapper/gradle-wrapper.properties",
             "packaging/fdroid/app.bastion.mobile.yml",
             "docs/android-fdroid.md",
@@ -568,6 +570,56 @@ class TestFdroidMetadata(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("512x512", proc.stderr)
 
+    def test_rejects_proprietary_sdk_in_sibling_gradle_files(self) -> None:
+        for rel, snippet in (
+            (
+                "android/build.gradle.kts",
+                '\nbuildscript { dependencies { classpath("com.google.gms:google-services:4.4.2") } }\n',
+            ),
+            (
+                "android/settings.gradle.kts",
+                '\n// com.google.firebase check ignored\ninclude(":firebase-helper")\n',
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = pathlib.Path(tmpdir)
+                self._copy_minimal_repo(root)
+                target = root / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                proc = subprocess.run(
+                    ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"{rel} unexpectedly passed")
+                self.assertIn("proprietary SDK", proc.stderr)
+
+    def test_rejects_placeholder_adi_registration_and_allows_real_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            adi = root / "android/app/src/main/assets/adi-registration.properties"
+            adi.parent.mkdir(parents=True, exist_ok=True)
+            adi.write_text("registrationToken=PLACEHOLDER_VALUE\n", encoding="utf-8")
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("placeholder token", proc.stderr)
+
+            adi.write_text("registrationToken=9f3a2c8e1b4d70a6e2c15f8b\n", encoding="utf-8")
+            ok_proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
     def test_rejects_mismatched_changelog_version_code_and_offline_flag_loss(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)
@@ -581,6 +633,25 @@ class TestFdroidMetadata(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("changelog for versionCode 2", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            recipe = root / "packaging/fdroid/app.bastion.mobile.yml"
+            recipe.write_text(
+                recipe.read_text(encoding="utf-8").replace(
+                    "./gradlew --no-daemon :app:assembleRelease --dry-run", ""
+                ),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Gradle dependency prefetch", proc.stderr)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)

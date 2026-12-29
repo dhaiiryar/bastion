@@ -32,7 +32,7 @@ It stays aligned with the repository's reproducibility pins:
 | --- | --- | --- |
 | License | `GPL-3.0-only` | `Cargo.toml`, `LICENSE` |
 | Rust toolchain | `1.99.1` (`aarch64-linux-android`, `x86_64-linux-android`) | `rust-toolchain.toml` |
-| `cargo-ndk` | `4.1.2` (`--locked`) | Verified in GitHub Actions Android CI |
+| `cargo-ndk` | `4.1.2` (`--locked`) | Resolved in Android CI run `52565081437` (`.github/workflows/ci.yml` and `.github/workflows/release.yml` currently install unpinned `tool: cargo-ndk`) |
 | Android NDK | `29.0.14206865` (16 KB ELF alignment default) | `android/app/build.gradle.kts` |
 | Gradle | `9.3.1` (AGP `9.1.1`) | `android/gradle/wrapper/gradle-wrapper.properties` |
 | APK metadata block | `includeInApk = false`, `includeInBundle = false` | `android/app/build.gradle.kts` |
@@ -43,7 +43,7 @@ It stays aligned with the repository's reproducibility pins:
 
 The recipe splits network-enabled preparation (`prebuild`) from isolated compilation (`build`):
 
-1. `prebuild` installs Rust `1.99.1`, installs `cargo-ndk` `4.1.2` with `--locked`, and runs `cargo fetch --locked` for both the host (`uniffi-bindgen`) and both Android ABIs (`aarch64-linux-android`, `x86_64-linux-android`).
+1. `prebuild` installs Rust `1.99.1`, installs `cargo-ndk` `4.1.2` with `--locked`, runs `cargo fetch --locked` for both the host (`uniffi-bindgen`) and both Android ABIs (`aarch64-linux-android`, `x86_64-linux-android`), and runs `./gradlew --no-daemon :app:assembleRelease --dry-run` to prefetch the pinned Gradle `9.3.1` wrapper and Maven dependencies.
 2. `build` exports `ANDROID_NDK_HOME=$$NDK$$`, `CARGO_NET_OFFLINE=true`, `CARGO_INCREMENTAL=0`, and `SOURCE_DATE_EPOCH` from the tagged commit timestamp.
 3. `build` unsets all four `BASTION_KEYSTORE_*` / `BASTION_KEY_*` environment variables so no signing secrets can affect the output.
 4. `build` sets `CARGO_ENCODED_RUSTFLAGS` (ASCII `0x1f`-delimited) with the same `--remap-path-prefix` mappings used in `android/scripts/build-native.sh`:
@@ -51,7 +51,7 @@ The recipe splits network-enabled preparation (`prebuild`) from isolated compila
    - `CARGO_HOME` -> `/cargo`
    - `RUSTUP_HOME` -> `/rustup`
    - `rustc` sysroot -> `/rustc-sysroot`
-5. `build` runs `android/scripts/build-native.sh`, checks 16 KB ELF alignment on `app/src/main/jniLibs`, runs `gradle --no-daemon --offline :app:assembleRelease`, and re-checks 16 KB ELF alignment on `app/build/outputs/apk/release/app-release-unsigned.apk`.
+5. `build` runs `android/scripts/build-native.sh`, checks 16 KB ELF alignment on `app/src/main/jniLibs`, runs `./gradlew --no-daemon --offline :app:assembleRelease`, and re-checks 16 KB ELF alignment on `app/build/outputs/apk/release/app-release-unsigned.apk`.
 
 For reproducible upstream-signed verification (`Binaries:` in `fdroiddata`), wait until `v0.2.0` ships with the permanent release keystore (see [docs/android-release.md](android-release.md)) and confirm byte-for-byte parity using `fdroid build --test` or `diffoscope` before proposing `fdroiddata` inclusion.
 Before submitting externally, update `commit`, `versionName`, `versionCode`, `CurrentVersion`, and `CurrentVersionCode` in `packaging/fdroid/app.bastion.mobile.yml` from the current `main` draft (`0.1.0-mvp`, `versionCode = 2`) to the first tagged Android release (`v0.2.0`+).

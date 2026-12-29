@@ -54,11 +54,14 @@ Builds:
       - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1 -t aarch64-linux-android -t x86_64-linux-android
       - export PATH="$HOME/.cargo/bin:$PATH"
       - rustc --version
-      # Install exact cargo-ndk version verified in GitHub Actions Android CI (4.1.2).
+      # Pin cargo-ndk to 4.1.2 (the version resolved in GitHub Actions Android CI run 52565081437;
+      # ci.yml and release.yml currently install unpinned tool: cargo-ndk via taiki-e/install-action@v2).
       - cargo install cargo-ndk --version 4.1.2 --locked
       # Pre-fetch locked crates for host (uniffi-bindgen) and both Android ABIs while network is available.
       - cargo fetch --locked --manifest-path ../Cargo.toml
       - cargo fetch --locked --manifest-path ../Cargo.toml --target aarch64-linux-android --target x86_64-linux-android
+      # Pre-fetch Gradle wrapper (9.3.1), plugins, KSP, and Maven dependencies while network is available.
+      - ./gradlew --no-daemon :app:assembleRelease --dry-run
     build:
       - export PATH="$HOME/.cargo/bin:$PATH"
       # Match android/app/build.gradle.kts ndkVersion = "29.0.14206865".
@@ -71,6 +74,7 @@ Builds:
       # Ensure no signing secrets leak into the unsigned F-Droid source build.
       - unset BASTION_KEYSTORE_PATH BASTION_KEYSTORE_PASSWORD BASTION_KEY_ALIAS BASTION_KEY_PASSWORD
       # Match android/scripts/build-native.sh --remap-path-prefix rules using ASCII 0x1f separator.
+      # (build-native.sh appends these same flags defensively; repeated identical prefixes are benign.)
       - export REPO_ROOT="$(cd .. && pwd)"
       - export CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
       - export RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -78,8 +82,9 @@ Builds:
       - export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' "--remap-path-prefix=${REPO_ROOT}=/workspace" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" "--remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup" "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot")"
       - ../android/scripts/build-native.sh
       - ../android/scripts/check-elf-alignment.sh app/src/main/jniLibs
-      # Build unsigned release APK offline using Gradle 9.3.1 (dependenciesInfo disabled in build.gradle.kts).
-      - gradle --no-daemon --offline :app:assembleRelease
+      # Build unsigned release APK offline using the pinned Gradle 9.3.1 wrapper
+      # (dependenciesInfo disabled in build.gradle.kts; maintainers may adapt to fdroidserver `gradle: yes`).
+      - ./gradlew --no-daemon --offline :app:assembleRelease
       - ../android/scripts/check-elf-alignment.sh app/build/outputs/apk/release/app-release-unsigned.apk
     ndk: "29.0.14206865"
     output: app/build/outputs/apk/release/app-release-unsigned.apk
