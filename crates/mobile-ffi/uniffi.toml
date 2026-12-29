@@ -1,0 +1,6 @@
+# Android minSdk is 26, which lacks java.lang.ref.Cleaner (API 33) and
+# Reference.reachabilityFence (API 28). Java 8 compatibility mode generates the
+# JNA cleaner and a volatile reachability fence, keeping the bindings usable on
+# API 26-27 and free of Android Lint NewApi errors.
+[bindings.kotlin]
+java_8_compatible = true

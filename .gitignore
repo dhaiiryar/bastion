@@ -2,3 +2,5 @@
 /dist
 /docs/allowance-improvements.md
 /docs/manual-test-plan.md
+__pycache__/
+*.pyc

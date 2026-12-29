@@ -1,5 +1,6 @@
 package app.bastion.mobile.service
 
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -162,6 +163,9 @@ class BastionTileService : TileService() {
         }
     }
 
+    // API 34+ must use the PendingIntent overload; the deprecated Intent overload only runs on
+    // API < 34 where it is still the supported form.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openMainActivity(promptVpn: Boolean) {
         val launch = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
