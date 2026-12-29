@@ -260,6 +260,109 @@ impl DaemonState {
         None
     }
 
+    fn apply_synced_block_upserts(
+        &mut self,
+        upserts: Vec<Block>,
+        now: Timestamp,
+        local: jiff::civil::DateTime,
+    ) -> Result<bool, ApiError> {
+        if upserts.is_empty() {
+            return Ok(false);
+        }
+        let mut batch = crate::store::BlockMutationBatch::default();
+        let mut effective_blocks: HashMap<BlockId, Block> = self.blocks.clone();
+        let mut planned_break_anchors = self.break_anchors.clone();
+        let mut planned_sessions = self.allowance_sessions.clone();
+        let mut daily_usage_deltas: Vec<(BlockId, u32)> = Vec::new();
+        let today = format_local_date(local);
+        let week_key = format_local_week_key(local);
+
+        for block in upserts {
+            let id = block.id;
+            let prev_block = effective_blocks.get(&id).cloned();
+
+            // Carry over accumulated usage when switching refill periods so syncing cannot reset usage.
+            if let Some(current) = &prev_block
+                && let (Some(old_allowance), Some(new_allowance)) =
+                    (current.settings.allowance, block.settings.allowance)
+                && old_allowance.refill_period != new_allowance.refill_period
+                && (new_allowance.refill_period != RefillPeriod::PerBlockSession || block.is_active(local))
+            {
+                let old_used = self.allowance_used_for(current, now, local);
+                if new_allowance.refill_period == RefillPeriod::PerBlockSession
+                    && block.is_active(local)
+                    && !planned_sessions.contains_key(&id)
+                {
+                    batch.allowance_session_upserts.push((id, now));
+                    planned_sessions.insert(id, now);
+                }
+                if old_used > 0 {
+                    let new_used = self.allowance_used_for(&block, now, local);
+                    if new_used < old_used {
+                        let delta = old_used - new_used;
+                        match new_allowance.refill_period {
+                            RefillPeriod::Daily => {
+                                batch.allowance_usage_adds.push((id, today.clone(), delta));
+                                daily_usage_deltas.push((id, delta));
+                            }
+                            RefillPeriod::Weekly => {
+                                batch.allowance_usage_adds.push((id, week_key.clone(), delta));
+                            }
+                            RefillPeriod::RollingWindow { .. } => {
+                                batch.rolling_allowance_events.push((id, now, delta));
+                            }
+                            RefillPeriod::PerBlockSession => {
+                                let started_at = planned_sessions.get(&id).copied().unwrap_or(now);
+                                batch.allowance_usage_adds.push((id, format_session_key(started_at), delta));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let prev_breaks = prev_block.as_ref().and_then(|b| b.settings.breaks);
+            if block.settings.breaks.is_some() {
+                if prev_breaks != block.settings.breaks || !planned_break_anchors.contains_key(&id) {
+                    batch.break_anchor_upserts.push((id, now));
+                    planned_break_anchors.insert(id, now);
+                }
+            } else if planned_break_anchors.remove(&id).is_some() {
+                batch.break_anchor_deletes.push(id);
+            }
+
+            let needs_session =
+                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                    && block.is_active(local);
+            if needs_session {
+                if let std::collections::hash_map::Entry::Vacant(e) = planned_sessions.entry(id) {
+                    batch.allowance_session_upserts.push((id, now));
+                    e.insert(now);
+                }
+            } else if planned_sessions.remove(&id).is_some() {
+                batch.allowance_session_deletes.push(id);
+            }
+
+            effective_blocks.insert(id, block.clone());
+            batch.upserts.push(block);
+        }
+
+        self.store
+            .apply_block_mutations(&batch)
+            .map_err(|e| ApiError::Internal { message: format!("failed to persist synced blocks: {e}") })?;
+        self.blocks = effective_blocks;
+        self.break_anchors = planned_break_anchors;
+        self.allowance_sessions = planned_sessions;
+        if self.allowance_date == today {
+            for (id, delta) in daily_usage_deltas {
+                let entry = self.allowance_usage.entry(id).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        }
+        self.bump_sync_revision();
+        Ok(true)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "explicitly carries authenticated session metadata and pairing flag")]
     pub fn apply_incoming_sync_payload(
         &mut self,
         peer_id: Uuid,
@@ -267,57 +370,60 @@ impl DaemonState {
         sas: &str,
         peer_addr: &str,
         matched_psk: Option<[u8; PSK_LEN]>,
+        used_pairing_psk: bool,
         remote: &SyncPayload,
     ) -> Result<(SyncPayload, bool), ApiError> {
         let now = self.clock.effective_now();
         let local = self.clock.effective_local();
+        let existing_peer = self.sync_peers.get(&peer_id).cloned();
+
+        // Consume a single-use pairing offer atomically here so racing handshakes cannot both pair.
+        let psk_b64 = if let Some(ref peer) = existing_peer {
+            peer.psk_b64.clone()
+        } else if used_pairing_psk {
+            let Some(psk) = matched_psk else {
+                return Err(ApiError::InvalidInput { message: "missing pairing key for incoming peer".to_owned() });
+            };
+            let matches_active = self.active_pairing.as_ref().is_some_and(|offer| {
+                !offer.is_expired(now.as_second()) && offer.psk_bytes().is_ok_and(|active_psk| active_psk == psk)
+            });
+            if !matches_active {
+                return Err(ApiError::InvalidInput { message: "pairing offer was already used or expired".to_owned() });
+            }
+            self.active_pairing = None;
+            base64url_encode(&psk)
+        } else {
+            return Err(ApiError::InvalidInput { message: "unknown peer and no active pairing offer".to_owned() });
+        };
+
         let existing: Vec<Block> = self.blocks.values().cloned().collect();
         let merge = {
             let ctx = Context { now, local, boot_id: &self.boot_id };
             merge_blocks_strictest_lock_wins(&existing, &remote.envelope, &ctx)
         };
-        let mutated = !merge.upserts.is_empty();
-        if mutated {
-            let mut batch = crate::store::BlockMutationBatch::default();
-            batch.upserts.clone_from(&merge.upserts);
-            self.store
-                .apply_block_mutations(&batch)
-                .map_err(|e| ApiError::Internal { message: format!("failed to persist synced blocks: {e}") })?;
-            for block in merge.upserts {
-                self.blocks.insert(block.id, block);
-            }
-            self.bump_sync_revision();
-        }
+        let mutated = self.apply_synced_block_upserts(merge.upserts, now, local)?;
 
-        let used_pairing = !self.sync_peers.contains_key(&peer_id);
-        let entry = self.sync_peers.get(&peer_id).cloned();
-        let psk_b64 = if let Some(ref existing_peer) = entry {
-            existing_peer.psk_b64.clone()
-        } else if let Some(psk) = matched_psk {
-            base64url_encode(&psk)
-        } else {
-            return Err(ApiError::InvalidInput { message: "missing pairing key for incoming peer".to_owned() });
+        let auth_name = {
+            let candidate = remote.device_name.trim();
+            if candidate.is_empty() { peer_name.to_owned() } else { candidate.to_owned() }
         };
         let updated_peer = PairedPeer {
             peer_id,
-            peer_name: peer_name.to_owned(),
-            endpoint: entry.as_ref().map_or_else(|| peer_addr.to_owned(), |p| p.endpoint.clone()),
+            peer_name: auth_name,
+            endpoint: existing_peer.as_ref().map_or_else(|| peer_addr.to_owned(), |p| p.endpoint.clone()),
             psk_b64,
             last_sas: sas.to_owned(),
-            last_known_remote_revision: entry
+            last_known_remote_revision: existing_peer
                 .as_ref()
                 .map_or(remote.revision, |p| p.last_known_remote_revision.max(remote.revision)),
             last_local_revision_sent: self.sync_config.local_revision,
             last_synced_at: Some(now),
-            created_at: entry.as_ref().map_or(now, |p| p.created_at),
+            created_at: existing_peer.as_ref().map_or(now, |p| p.created_at),
         };
         self.store
             .upsert_sync_peer(&updated_peer)
             .map_err(|e| ApiError::Internal { message: format!("failed to save sync peer: {e}") })?;
         self.sync_peers.insert(peer_id, updated_peer);
-        if used_pairing {
-            self.active_pairing = None;
-        }
 
         let reply = SyncPayload {
             device_id: self.sync_config.device_id,
@@ -345,23 +451,16 @@ impl DaemonState {
             let ctx = Context { now, local, boot_id: &self.boot_id };
             merge_blocks_strictest_lock_wins(&existing, &remote.envelope, &ctx)
         };
-        let mutated = !merge.upserts.is_empty();
-        if mutated {
-            let mut batch = crate::store::BlockMutationBatch::default();
-            batch.upserts.clone_from(&merge.upserts);
-            self.store
-                .apply_block_mutations(&batch)
-                .map_err(|e| ApiError::Internal { message: format!("failed to persist synced blocks: {e}") })?;
-            for block in merge.upserts {
-                self.blocks.insert(block.id, block);
-            }
-            self.bump_sync_revision();
-        }
+        let mutated = self.apply_synced_block_upserts(merge.upserts, now, local)?;
 
+        let auth_name = {
+            let candidate = remote.device_name.trim();
+            if candidate.is_empty() { peer_name.to_owned() } else { candidate.to_owned() }
+        };
         let existing_peer = self.sync_peers.get(&peer_id).cloned();
         let updated_peer = PairedPeer {
             peer_id,
-            peer_name: peer_name.to_owned(),
+            peer_name: auth_name.clone(),
             endpoint: endpoint.to_owned(),
             psk_b64: base64url_encode(&psk),
             last_sas: sas.to_owned(),
@@ -381,7 +480,7 @@ impl DaemonState {
         Ok((
             SyncRunResult {
                 peer_id,
-                peer_name: peer_name.to_owned(),
+                peer_name: auth_name,
                 endpoint: endpoint.to_owned(),
                 sas: sas.to_owned(),
                 remote_revision: remote.revision,
@@ -1048,12 +1147,19 @@ impl DaemonState {
         endpoint: Option<String>,
         ttl_secs: Option<i64>,
     ) -> Result<Response, ApiError> {
+        if !self.sync_config.enabled {
+            return Err(ApiError::InvalidInput {
+                message: "enable encrypted LAN sync before creating a pairing code".to_owned(),
+            });
+        }
         let endpoints = if let Some(ep) = endpoint.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
             validate_endpoint(&ep).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
             vec![ep]
         } else {
             let addr = self.sync_config.listen_addr.trim().to_owned();
-            if validate_endpoint(&addr).is_ok() { vec![addr] } else { Vec::new() }
+            // Do not advertise wildcard bind addresses (0.0.0.0 or [::]) inside pairing URIs.
+            let is_unspecified = addr.parse::<std::net::SocketAddr>().is_ok_and(|sa| sa.ip().is_unspecified());
+            if !is_unspecified && validate_endpoint(&addr).is_ok() { vec![addr] } else { Vec::new() }
         };
         let ttl = ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS).clamp(30, 3600);
         let offer = PairingOffer::generate(

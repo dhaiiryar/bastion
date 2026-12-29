@@ -234,7 +234,11 @@ class BlockRepository(
             db.preferencesDao().upsert(currentPrefs.copy(singletonId = 1, syncLocalRevision = nextRevision))
 
             val existingPeer = db.syncPeerDao().getById(result.peerId)
-            val remoteRev = result.remoteRevision.toLong().coerceAtLeast(0L)
+            val remoteRev = if (result.remoteRevision > Long.MAX_VALUE.toULong()) {
+                Long.MAX_VALUE
+            } else {
+                result.remoteRevision.toLong()
+            }
             db.syncPeerDao().upsert(
                 SyncPeerEntity(
                     peerId = result.peerId,

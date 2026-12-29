@@ -1111,11 +1111,14 @@ pub enum Message {
 pub struct SyncUiState {
     pub status: Option<SyncStatus>,
     pub listen_addr_input: String,
+    pub listen_addr_dirty: bool,
     pub device_name_input: String,
+    pub device_name_dirty: bool,
     pub pairing_uri_input: String,
     pub endpoint_override_input: String,
     pub active_pairing_uri: Option<String>,
     pub busy: bool,
+    pub pending_status_note: Option<String>,
     pub status_message: Option<String>,
     pub error: Option<String>,
 }
@@ -1125,11 +1128,14 @@ impl Default for SyncUiState {
         Self {
             status: None,
             listen_addr_input: "127.0.0.1:45821".to_owned(),
+            listen_addr_dirty: false,
             device_name_input: String::new(),
+            device_name_dirty: false,
             pairing_uri_input: String::new(),
             endpoint_override_input: String::new(),
             active_pairing_uri: None,
             busy: false,
+            pending_status_note: None,
             status_message: None,
             error: None,
         }
@@ -1684,12 +1690,20 @@ impl BastionApp {
             }
             Message::SyncStatusLoaded(result) => {
                 self.sync_ui.busy = false;
+                let note = self.sync_ui.pending_status_note.take();
                 match result {
                     Ok(status) => {
-                        self.sync_ui.listen_addr_input.clone_from(&status.listen_addr);
-                        self.sync_ui.device_name_input.clone_from(&status.device_name);
+                        if !self.sync_ui.listen_addr_dirty {
+                            self.sync_ui.listen_addr_input.clone_from(&status.listen_addr);
+                        }
+                        if !self.sync_ui.device_name_dirty {
+                            self.sync_ui.device_name_input.clone_from(&status.device_name);
+                        }
                         self.sync_ui.active_pairing_uri.clone_from(&status.active_pairing_uri);
                         self.sync_ui.error.clone_from(&status.last_sync_error);
+                        if note.is_some() {
+                            self.sync_ui.status_message = note;
+                        }
                         self.sync_ui.status = Some(status);
                     }
                     Err(err) => {
@@ -1702,11 +1716,18 @@ impl BastionApp {
                 self.sync_ui.busy = true;
                 self.sync_ui.error = None;
                 self.sync_ui.status_message = None;
+                self.sync_ui.pending_status_note = Some(if enabled {
+                    "Encrypted LAN sync enabled.".to_owned()
+                } else {
+                    "Encrypted LAN sync turned off.".to_owned()
+                });
                 let socket = self.socket_path.clone();
                 let listen = (!self.sync_ui.listen_addr_input.trim().is_empty())
                     .then(|| self.sync_ui.listen_addr_input.trim().to_owned());
                 let name = (!self.sync_ui.device_name_input.trim().is_empty())
                     .then(|| self.sync_ui.device_name_input.trim().to_owned());
+                self.sync_ui.listen_addr_dirty = false;
+                self.sync_ui.device_name_dirty = false;
                 Task::perform(
                     async move { ipc_client::configure_sync(&socket, enabled, listen, name).await },
                     Message::SyncStatusLoaded,
@@ -1714,11 +1735,13 @@ impl BastionApp {
             }
             Message::SyncListenAddrChanged(addr) => {
                 self.sync_ui.listen_addr_input = addr;
+                self.sync_ui.listen_addr_dirty = true;
                 self.sync_ui.error = None;
                 Task::none()
             }
             Message::SyncDeviceNameChanged(name) => {
                 self.sync_ui.device_name_input = name;
+                self.sync_ui.device_name_dirty = true;
                 self.sync_ui.error = None;
                 Task::none()
             }
@@ -1726,11 +1749,14 @@ impl BastionApp {
                 let enabled = self.sync_ui.status.as_ref().is_some_and(|s| s.enabled);
                 self.sync_ui.busy = true;
                 self.sync_ui.error = None;
-                self.sync_ui.status_message = Some("Saved LAN sync settings.".to_owned());
+                self.sync_ui.status_message = None;
+                self.sync_ui.pending_status_note = Some("Saved LAN sync settings.".to_owned());
                 let socket = self.socket_path.clone();
                 let listen = Some(self.sync_ui.listen_addr_input.trim().to_owned());
                 let name = (!self.sync_ui.device_name_input.trim().is_empty())
                     .then(|| self.sync_ui.device_name_input.trim().to_owned());
+                self.sync_ui.listen_addr_dirty = false;
+                self.sync_ui.device_name_dirty = false;
                 Task::perform(
                     async move { ipc_client::configure_sync(&socket, enabled, listen, name).await },
                     Message::SyncStatusLoaded,
@@ -1795,17 +1821,16 @@ impl BastionApp {
                 self.sync_ui.error = None;
                 self.sync_ui.status_message = None;
                 let socket = self.socket_path.clone();
-                let endpoint = (!self.sync_ui.endpoint_override_input.trim().is_empty())
-                    .then(|| self.sync_ui.endpoint_override_input.trim().to_owned());
                 Task::perform(
-                    async move { ipc_client::sync_with_peer(&socket, Some(peer_id), endpoint).await },
+                    async move { ipc_client::sync_with_peer(&socket, Some(peer_id), None).await },
                     Message::SyncRunCompleted,
                 )
             }
             Message::SyncRemovePeerPressed(peer_id) => {
                 self.sync_ui.busy = true;
                 self.sync_ui.error = None;
-                self.sync_ui.status_message = Some("Removed paired device.".to_owned());
+                self.sync_ui.status_message = None;
+                self.sync_ui.pending_status_note = Some("Removed paired device.".to_owned());
                 let socket = self.socket_path.clone();
                 Task::perform(
                     async move { ipc_client::remove_sync_peer(&socket, peer_id).await },
@@ -5082,5 +5107,41 @@ mod tests {
         });
         assert!(app.transfer.preview.is_none());
         assert!(app.transfer.import_json_cache.is_none());
+    }
+
+    #[test]
+    fn sync_ui_preserves_unsaved_edits_and_waits_for_ok_before_success_text() {
+        let mut app = test_app();
+        let _ = app.update(Message::SyncListenAddrChanged("192.168.1.20:45821".to_owned()));
+        let _ = app.update(Message::SyncDeviceNameChanged("My Laptop".to_owned()));
+
+        let status = SyncStatus {
+            enabled: true,
+            listening: true,
+            listen_addr: "127.0.0.1:45821".to_owned(),
+            device_id: Uuid::from_u128(1),
+            device_name: "Old Name".to_owned(),
+            local_revision: 1,
+            active_pairing_uri: None,
+            active_pairing_expires_at: None,
+            last_sync_error: None,
+            peers: Vec::new(),
+        };
+        let _ = app.update(Message::SyncStatusLoaded(Ok(status.clone())));
+        assert_eq!(app.sync_ui.listen_addr_input, "192.168.1.20:45821");
+        assert_eq!(app.sync_ui.device_name_input, "My Laptop");
+
+        let _ = app.update(Message::SyncSaveConfigPressed);
+        assert!(app.sync_ui.status_message.is_none(), "must not show success before IPC completes");
+        assert_eq!(app.sync_ui.pending_status_note.as_deref(), Some("Saved LAN sync settings."));
+
+        let _ = app.update(Message::SyncStatusLoaded(Err("connection failed".to_owned())));
+        assert!(app.sync_ui.status_message.is_none());
+        assert_eq!(app.sync_ui.error.as_deref(), Some("connection failed"));
+
+        let _ = app.update(Message::SyncRemovePeerPressed(Uuid::from_u128(2)));
+        assert!(app.sync_ui.status_message.is_none());
+        let _ = app.update(Message::SyncStatusLoaded(Ok(status)));
+        assert_eq!(app.sync_ui.status_message.as_deref(), Some("Removed paired device."));
     }
 }

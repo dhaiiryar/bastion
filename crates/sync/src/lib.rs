@@ -126,6 +126,15 @@ mod tests {
         let (bad_hello, _) = responder_accept(server_id, "Desktop", hs_bad.client_hello(), &wrong_psk).unwrap();
         assert!(matches!(hs_bad.finish(&bad_hello, &psk, Some(server_id)), Err(SyncError::AuthenticationFailed(_))));
 
+        // Tampered server device_name must fail transcript verification.
+        let hs_name = InitiatorHandshake::start(client_id, "Phone").unwrap();
+        let (mut forged_hello, _) = responder_accept(server_id, "Desktop", hs_name.client_hello(), &psk).unwrap();
+        forged_hello.device_name = "Evil Relay".to_owned();
+        assert!(matches!(
+            hs_name.finish(&forged_hello, &psk, Some(server_id)),
+            Err(SyncError::AuthenticationFailed(_))
+        ));
+
         // Matching PSK yields identical 6-digit SAS and bidirectional AEAD session.
         let (finish, mut client_session) = hs.finish(&server_hello, &psk, Some(server_id)).unwrap();
         let mut server_session = pending.verify_finish(&finish).unwrap();
@@ -172,10 +181,28 @@ mod tests {
         // Truncated frame rejected.
         assert!(matches!(server.open(&frame0[..5]), Err(SyncError::InvalidFrame(_))));
 
-        // Tampered header byte (AAD mismatch) rejected.
+        // Tampered header byte (version AAD mismatch) rejected.
         let mut bad_hdr = frame0.clone();
         bad_hdr[0] ^= 0x02;
         assert!(matches!(server.open(&bad_hdr), Err(SyncError::UnsupportedVersion { .. })));
+
+        // Tampered direction byte (AAD mismatch) rejected.
+        let mut bad_dir = frame0.clone();
+        bad_dir[1] = DIR_RESPONDER_TO_INITIATOR;
+        assert!(matches!(server.open(&bad_dir), Err(SyncError::InvalidFrame(_))));
+
+        // Tampered sequence byte (AAD/nonce mismatch) rejected.
+        let mut bad_seq = frame0.clone();
+        bad_seq[9] ^= 0x01;
+        assert!(matches!(server.open(&bad_seq), Err(SyncError::ReplayOrOutOfOrder { expected: 0, got: 1 })));
+
+        // Oversized frame rejected by seal, open, and read_raw_frame.
+        let too_big = vec![0u8; MAX_WIRE_FRAME_BYTES + 1];
+        assert!(matches!(client.seal(&too_big), Err(SyncError::FrameTooLarge)));
+        assert!(matches!(server.open(&too_big), Err(SyncError::FrameTooLarge)));
+        let oversized_len = u32::try_from(MAX_WIRE_FRAME_BYTES + 1).unwrap().to_be_bytes();
+        let mut cursor = std::io::Cursor::new(oversized_len);
+        assert!(matches!(read_raw_frame(&mut cursor, MAX_WIRE_FRAME_BYTES), Err(SyncError::FrameTooLarge)));
 
         // Tampered ciphertext byte rejected.
         let mut bad_ct = frame0.clone();
@@ -274,5 +301,32 @@ mod tests {
         let offline_err =
             sync_as_initiator(&addr, phone_id, "Phone", &psk, Some(desktop_id), 5, &phone_payload).unwrap_err();
         assert!(matches!(offline_err, SyncError::Unreachable(_)));
+
+        // Initiator-side stale revision rejection (server returns revision 2 < expected 5).
+        let listener_init_stale = TcpListener::bind("127.0.0.1:0").unwrap();
+        let init_stale_addr = listener_init_stale.local_addr().unwrap().to_string();
+        let init_stale_handle = thread::spawn(move || {
+            let (mut stream, _) = listener_init_stale.accept().unwrap();
+            let _ = handle_responder_stream(
+                &mut stream,
+                desktop_id,
+                "Desktop",
+                |_| Some((psk, 0, false)),
+                |_, remote| {
+                    Ok(SyncPayload {
+                        device_id: desktop_id,
+                        device_name: "Desktop".to_owned(),
+                        revision: 2,
+                        acked_peer_revision: remote.revision,
+                        envelope: build_sync_envelope(&[], now(), ExportSource::Desktop),
+                    })
+                },
+            );
+        });
+        let init_stale_err =
+            sync_as_initiator(&init_stale_addr, phone_id, "Phone", &psk, Some(desktop_id), 5, &phone_payload)
+                .unwrap_err();
+        init_stale_handle.join().unwrap();
+        assert!(matches!(init_stale_err, SyncError::StaleRevision { min_expected: 5, got: 2 }));
     }
 }

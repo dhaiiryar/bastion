@@ -2645,6 +2645,10 @@ async fn encrypted_lan_sync_two_daemons_lock_merge_and_offline_reconnect() {
     };
     assert!(!default_a.enabled);
     assert!(!default_a.listening);
+    // Creating a pairing offer while sync is disabled must fail.
+    let disabled_pair =
+        client_a.call(&Request::CreateSyncPairing { endpoint: None, ttl_secs: Some(300) }).await.unwrap();
+    assert!(matches!(disabled_pair, Response::Error { .. }));
 
     // Enable opt-in listener on daemon A.
     let Response::SyncStatus(cfg_a) = client_a
@@ -2785,6 +2789,56 @@ async fn encrypted_lan_sync_two_daemons_lock_merge_and_offline_reconnect() {
     assert!(run_b2.remote_revision >= run_b.remote_revision);
     let synced_offline = expect_block(client_a2.call(&Request::GetBlock { id: offline_block.id }).await.unwrap());
     assert_eq!(synced_offline.settings.name, "Offline Note");
+
+    // Live TCP tampered/unauthenticated packet probe must not alter blocks, revision, or last_sync_error.
+    let Response::SyncStatus(before_probe) = client_a2.call(&Request::GetSyncStatus).await.unwrap() else {
+        panic!("expected SyncStatus");
+    };
+    let mut raw_stream = std::net::TcpStream::connect(&listen_a).unwrap();
+    let garbage = b"\x00\x00\x00\x05hello";
+    std::io::Write::write_all(&mut raw_stream, garbage).unwrap();
+    drop(raw_stream);
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    let Response::SyncStatus(after_probe) = client_a2.call(&Request::GetSyncStatus).await.unwrap() else {
+        panic!("expected SyncStatus");
+    };
+    assert_eq!(after_probe.local_revision, before_probe.local_revision);
+    assert_eq!(after_probe.last_sync_error, before_probe.last_sync_error);
+
+    // Syncing a stricter refill_period (Daily -> Weekly) must carry over consumed allowance usage.
+    let mut allow_a = BlockSettings::new("Metered");
+    allow_a.web_rules = vec!["news.example".parse().unwrap()];
+    allow_a.allowance =
+        Some(DailyAllowance { daily_limit_secs: 1800, count_background: false, refill_period: RefillPeriod::Daily });
+    let metered_a =
+        expect_block(client_a2.call(&Request::CreateBlock { settings: allow_a, lock: None }).await.unwrap());
+    let Response::UsageRecorded { .. } = client_a2
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "news.example".to_owned(),
+            url: None,
+            duration_secs: 180,
+            background: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected UsageRecorded");
+    };
+    let mut allow_b = BlockSettings::new("Metered");
+    allow_b.web_rules = vec!["news.example".parse().unwrap()];
+    allow_b.allowance =
+        Some(DailyAllowance { daily_limit_secs: 900, count_background: false, refill_period: RefillPeriod::Weekly });
+    let _ = expect_block(client_b.call(&Request::CreateBlock { settings: allow_b, lock: None }).await.unwrap());
+    let Response::SyncCompleted(_) =
+        client_b.call(&Request::SyncWithPeer { peer_id: Some(run_b.peer_id), endpoint: None }).await.unwrap()
+    else {
+        panic!("expected SyncCompleted for allowance carryover");
+    };
+    let metered_after = expect_block(client_a2.call(&Request::GetBlock { id: metered_a.id }).await.unwrap());
+    let allowance_after = metered_after.allowance_status.expect("expected allowance status");
+    assert_eq!(allowance_after.refill_period, RefillPeriod::Weekly);
+    assert_eq!(allowance_after.used_secs, 180, "syncing stricter refill_period must preserve consumed usage");
 
     drop(client_a2);
     drop(client_b);

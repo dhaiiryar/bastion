@@ -479,11 +479,9 @@ fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
     let s = &app.sync_ui;
     let enabled = s.status.as_ref().is_some_and(|st| st.enabled);
     let state_label = match &s.status {
-        Some(st) if st.enabled && st.listening => {
-            format!("Listening on {} · rev {}", st.listen_addr, st.local_revision)
-        }
-        Some(st) if st.enabled => format!("Enabled (not listening) · rev {}", st.local_revision),
-        Some(st) => format!("Off · rev {}", st.local_revision),
+        Some(st) if st.enabled && st.listening => format!("Listening on {}", st.listen_addr),
+        Some(st) if st.enabled => "Enabled (starting listener)".to_owned(),
+        Some(_) => "Off".to_owned(),
         None => "Status not loaded".to_owned(),
     };
 
@@ -534,7 +532,7 @@ fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
             button(text("Create pairing code").size(12).font(theme::FONT_MEDIUM))
                 .padding([6, 12])
                 .style(theme::secondary_button_style(p))
-                .on_press_maybe((!s.busy).then_some(Message::SyncCreatePairingPressed)),
+                .on_press_maybe((enabled && !s.busy).then_some(Message::SyncCreatePairingPressed)),
         ]
         .align_y(Alignment::Center),
     ]
@@ -589,9 +587,7 @@ fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
             let peer_row = row![
                 column![
                     text(&peer.peer_name).size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
-                    text(format!("{} · code {sas} · remote rev {}", peer.endpoint, peer.last_known_remote_revision))
-                        .size(11)
-                        .color(p.text_muted),
+                    text(format!("{} · code {sas}", peer.endpoint)).size(11).color(p.text_muted),
                 ]
                 .spacing(2)
                 .width(Length::Fill),

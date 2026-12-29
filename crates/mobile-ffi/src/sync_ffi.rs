@@ -251,9 +251,13 @@ fn execute_sync_exchange(
     let ctx = Context { now, local: local_dt, boot_id: &boot_id };
     let merge = merge_blocks_strictest_lock_wins(&local_blocks, &exchange.remote_payload.envelope, &ctx);
 
+    let authenticated_name = {
+        let candidate = exchange.remote_payload.device_name.trim();
+        if candidate.is_empty() { exchange.peer_name } else { candidate.to_owned() }
+    };
     Ok(FfiSyncResult {
         peer_id: exchange.peer_id.to_string(),
-        peer_name: exchange.peer_name,
+        peer_name: authenticated_name,
         endpoint: endpoint.trim().to_owned(),
         psk_b64: bastion_sync::base64url_encode(&psk),
         sas: exchange.sas,

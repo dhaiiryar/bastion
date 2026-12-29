@@ -11,7 +11,7 @@ use bastion_sync::{
     validate_endpoint,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -20,6 +20,8 @@ use crate::state::DaemonState;
 
 /// Default loopback listen address when LAN sync is first enabled without an explicit address.
 pub const DEFAULT_SYNC_LISTEN_ADDR: &str = "127.0.0.1:45821";
+/// Caps concurrent incoming sync handshakes so LAN floods cannot exhaust blocking threads.
+const MAX_CONCURRENT_INCOMING_SYNCS: usize = 4;
 
 /// Watches daemon sync configuration and runs the opt-in TCP LAN listener only while enabled.
 #[expect(clippy::too_many_lines, reason = "manages opt-in TCP listener bind, rebind, shutdown, and accept loop")]
@@ -33,6 +35,7 @@ pub(crate) fn spawn_sync_listener_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut active_listener: Option<(SocketAddr, TcpListener)> = None;
+        let accept_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_SYNCS));
 
         loop {
             let (enabled, addr_str) = {
@@ -122,11 +125,16 @@ pub(crate) fn spawn_sync_listener_loop(
                 accept = listener.accept() => {
                     match accept {
                         Ok((stream, peer_addr)) => {
+                            let Ok(permit) = Arc::clone(&accept_limit).try_acquire_owned() else {
+                                debug!(peer_addr = %peer_addr, "dropped incoming LAN sync: handler limit reached");
+                                continue;
+                            };
                             let state = Arc::clone(&state);
                             let enforcers = enforcers.clone();
                             let apply_lock = Arc::clone(&apply_lock);
                             let schedule_notify = Arc::clone(&schedule_notify);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_incoming_sync(stream, peer_addr, state, enforcers, apply_lock, schedule_notify).await;
                             });
                         }
@@ -176,6 +184,8 @@ async fn handle_incoming_sync(
             (cfg.device_id, cfg.device_name.clone())
         };
         let matched_psk = std::cell::Cell::new(None);
+        let used_pairing = std::cell::Cell::new(false);
+        let authenticated = std::cell::Cell::new(false);
         let mut mutated = false;
         let res = handle_responder_stream(
             &mut s,
@@ -184,12 +194,14 @@ async fn handle_incoming_sync(
             |peer_id| {
                 let guard = state_for_blocking.lock().expect("daemon state mutex poisoned");
                 let found = guard.lookup_sync_psk(peer_id);
-                if let Some((psk, _, _)) = found {
+                if let Some((psk, _, is_pairing)) = found {
                     matched_psk.set(Some(psk));
+                    used_pairing.set(is_pairing);
                 }
                 found
             },
             |session, remote| {
+                authenticated.set(true);
                 let mut guard = state_for_blocking.lock().expect("daemon state mutex poisoned");
                 let (reply, changed) = guard
                     .apply_incoming_sync_payload(
@@ -198,6 +210,7 @@ async fn handle_incoming_sync(
                         session.sas(),
                         &peer_addr.to_string(),
                         matched_psk.get(),
+                        used_pairing.get(),
                         remote,
                     )
                     .map_err(|e| bastion_sync::SyncError::Serialization(e.to_string()))?;
@@ -205,12 +218,12 @@ async fn handle_incoming_sync(
                 Ok(reply)
             },
         );
-        (res, mutated)
+        (res, mutated, authenticated.get())
     })
     .await;
 
     match outcome {
-        Ok((Ok(res), mutated)) => {
+        Ok((Ok(res), mutated, _)) => {
             info!(
                 peer_id = %res.peer_id,
                 peer_name = %res.peer_name,
@@ -227,9 +240,12 @@ async fn handle_incoming_sync(
                 schedule_notify.notify_one();
             }
         }
-        Ok((Err(err), _)) => {
-            debug!(peer_addr = %peer_addr, error = %err, "rejected incoming LAN sync");
-            state.lock().expect("daemon state mutex poisoned").set_last_sync_error(Some(err.to_string()));
+        Ok((Err(err), _, was_authenticated)) => {
+            debug!(peer_addr = %peer_addr, authenticated = was_authenticated, error = %err, "rejected incoming LAN sync");
+            // Keep real sync errors intact when random unauthenticated LAN hosts fail pre-auth.
+            if was_authenticated {
+                state.lock().expect("daemon state mutex poisoned").set_last_sync_error(Some(err.to_string()));
+            }
         }
         Err(err) => {
             warn!(error = %err, "incoming sync task panicked");

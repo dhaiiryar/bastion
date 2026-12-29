@@ -298,9 +298,11 @@ impl InitiatorHandshake {
         let transcript = compute_transcript(
             SYNC_PROTOCOL_VERSION,
             self.device_id,
+            &self.hello.device_name,
             &self.eph_pub,
             &self.nonce,
             server_hello.device_id,
+            &server_hello.device_name,
             &server_pub,
             &server_nonce,
         );
@@ -378,12 +380,15 @@ pub fn responder_accept(
     let mut nonce = [0u8; 16];
     rng.fill(&mut nonce).map_err(|_| SyncError::Crypto("failed to generate handshake nonce".to_owned()))?;
 
+    let server_name = device_name.into().trim().to_owned();
     let transcript = compute_transcript(
         SYNC_PROTOCOL_VERSION,
         client_hello.device_id,
+        &client_hello.device_name,
         &client_pub,
         &client_nonce,
         device_id,
+        &server_name,
         &eph_pub,
         &nonce,
     );
@@ -396,7 +401,7 @@ pub fn responder_accept(
     let server_hello = ServerHello {
         version: SYNC_PROTOCOL_VERSION,
         device_id,
-        device_name: device_name.into().trim().to_owned(),
+        device_name: server_name,
         eph_pub_b64: base64url_encode(&eph_pub),
         nonce_b64: base64url_encode(&nonce),
         auth_tag_b64: base64url_encode(server_tag.as_ref()),
@@ -463,22 +468,33 @@ fn expand_bytes<const N: usize>(
     Ok(out)
 }
 
+#[expect(clippy::too_many_arguments, reason = "binds full handshake transcript including both device names")]
 fn compute_transcript(
     version: u32,
     client_id: Uuid,
+    client_name: &str,
     client_pub: &[u8],
     client_nonce: &[u8; 16],
     server_id: Uuid,
+    server_name: &str,
     server_pub: &[u8],
     server_nonce: &[u8; 16],
 ) -> [u8; 32] {
-    let mut data = Vec::with_capacity(32 + 4 + 16 + 32 + 16 + 16 + 32 + 16);
+    let client_name_bytes = client_name.as_bytes();
+    let server_name_bytes = server_name.as_bytes();
+    let mut data = Vec::with_capacity(
+        32 + 4 + 16 + 4 + client_name_bytes.len() + 32 + 16 + 16 + 4 + server_name_bytes.len() + 32 + 16,
+    );
     data.extend_from_slice(b"bastion-sync-v1-transcript");
     data.extend_from_slice(&version.to_be_bytes());
     data.extend_from_slice(client_id.as_bytes());
+    data.extend_from_slice(&(u32::try_from(client_name_bytes.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    data.extend_from_slice(client_name_bytes);
     data.extend_from_slice(client_pub);
     data.extend_from_slice(client_nonce);
     data.extend_from_slice(server_id.as_bytes());
+    data.extend_from_slice(&(u32::try_from(server_name_bytes.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    data.extend_from_slice(server_name_bytes);
     data.extend_from_slice(server_pub);
     data.extend_from_slice(server_nonce);
     let d = digest(&SHA256, &data);
