@@ -119,4 +119,61 @@ class UiAndTileLogicTest {
             TileStateLogic.reconcileTransition(stopping, vpnRunning = false, lastError = null, nowElapsedMs = 500L),
         )
     }
+
+    @Test
+    fun partitionAndMergeAppRulesPreserveNonAndroidRulesVerbatim() {
+        val digest = "0".repeat(64)
+        val input = listOf(
+            "steam",
+            "android:com.twitter.android",
+            "/usr/bin/discord",
+            "C:\\Games\\game.exe",
+            "flatpak:com.valvesoftware.Steam",
+            "snap:steam",
+            "appimage:/opt/Steam.AppImage",
+            "desktop:steam.desktop",
+            "sha256:$digest",
+            "Android:steam",
+            "android:com.Example.App",
+        )
+        val partitioned = partitionAppRules(input)
+        assertEquals(setOf("com.twitter.android", "com.Example.App"), partitioned.androidPackages)
+        assertEquals(
+            listOf(
+                "steam",
+                "/usr/bin/discord",
+                "C:\\Games\\game.exe",
+                "flatpak:com.valvesoftware.Steam",
+                "snap:steam",
+                "appimage:/opt/Steam.AppImage",
+                "desktop:steam.desktop",
+                "sha256:$digest",
+                "Android:steam",
+            ),
+            partitioned.otherRules,
+        )
+
+        val expectedTail = partitioned.otherRules
+        assertEquals(
+            listOf("android:com.Example.App", "android:com.twitter.android") + expectedTail,
+            partitioned.mergeWith(partitioned.androidPackages),
+        )
+        assertEquals(
+            listOf("android:com.instagram.android", "android:com.twitter.android") + expectedTail,
+            partitioned.mergeWith(setOf("com.twitter.android", "com.instagram.android")),
+        )
+        assertEquals(expectedTail, partitioned.mergeWith(emptySet()))
+
+        val androidOnly = partitionAppRules(listOf("android:com.z.app", "android:com.a.app"))
+        assertEquals(emptyList<String>(), androidOnly.otherRules)
+        assertEquals(
+            listOf("android:com.a.app", "android:com.z.app"),
+            androidOnly.mergeWith(androidOnly.androidPackages),
+        )
+
+        val empty = partitionAppRules(emptyList())
+        assertEquals(emptySet<String>(), empty.androidPackages)
+        assertEquals(emptyList<String>(), empty.otherRules)
+        assertEquals(emptyList<String>(), empty.mergeWith(emptySet()))
+    }
 }

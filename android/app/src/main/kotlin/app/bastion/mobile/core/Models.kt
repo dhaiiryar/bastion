@@ -229,4 +229,29 @@ data class ImportPlanDto(
     val actions: List<ImportItemActionDto> = emptyList(),
 )
 
+const val ANDROID_APP_RULE_PREFIX = "android:"
+
+/** Splits block app rules into editable Android packages and read-only non-Android rules. */
+data class PartitionedAppRules(
+    val androidPackages: Set<String>,
+    val otherRules: List<String>,
+) {
+    /** Recombines selected Android packages with preserved non-Android rules verbatim. */
+    fun mergeWith(selectedPackages: Set<String>): List<String> =
+        selectedPackages.sorted().map { "$ANDROID_APP_RULE_PREFIX$it" } + otherRules
+}
+
+fun partitionAppRules(appRules: List<String>): PartitionedAppRules {
+    val androidPackages = mutableSetOf<String>()
+    val otherRules = mutableListOf<String>()
+    for (rule in appRules) {
+        if (rule.startsWith(ANDROID_APP_RULE_PREFIX)) {
+            androidPackages.add(rule.removePrefix(ANDROID_APP_RULE_PREFIX))
+        } else {
+            otherRules.add(rule)
+        }
+    }
+    return PartitionedAppRules(androidPackages = androidPackages, otherRules = otherRules)
+}
+
 const val MAX_IMPORT_JSON_BYTES = 5 * 1024 * 1024

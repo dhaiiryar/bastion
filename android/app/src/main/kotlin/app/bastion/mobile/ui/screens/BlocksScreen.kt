@@ -46,6 +46,7 @@ import app.bastion.mobile.core.CoreRefillPeriod
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.formatCountdownClock
 import app.bastion.mobile.core.formatDurationShort
+import app.bastion.mobile.core.partitionAppRules
 import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.core.sentenceCaseMessage
 import app.bastion.mobile.core.summarizeSchedule
@@ -354,9 +355,8 @@ private fun BlockEditorDialog(
     var name by remember { mutableStateOf(initial.name) }
     var mode by remember { mutableStateOf(initial.mode) }
     var webText by remember { mutableStateOf(initial.webRules.joinToString("\n")) }
-    var appPackages by remember {
-        mutableStateOf(initial.appRules.map { it.removePrefix("android:") }.toSet())
-    }
+    val initialAppRules = remember(initial.appRules) { partitionAppRules(initial.appRules) }
+    var appPackages by remember(initial.appRules) { mutableStateOf(initialAppRules.androidPackages) }
     var showAppPicker by remember { mutableStateOf(false) }
 
     var allowanceEnabled by remember { mutableStateOf(initial.allowance != null) }
@@ -435,11 +435,26 @@ private fun BlockEditorDialog(
                 }
                 if (appPackages.isNotEmpty()) {
                     Text(
-                        text = appPackages.joinToString(", "),
+                        text = appPackages.sorted().joinToString(", "),
                         color = p.textMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                     )
+                }
+                if (initialAppRules.otherRules.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Other app rules kept unchanged (${initialAppRules.otherRules.size})",
+                            color = p.textSecondary,
+                            fontSize = 12.sp,
+                        )
+                        Text(
+                            text = initialAppRules.otherRules.joinToString(", "),
+                            color = p.textMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = p.border)
@@ -572,7 +587,7 @@ private fun BlockEditorDialog(
                         return@Button
                     }
                     val webRules = webText.lines().map { it.trim() }.filter { it.isNotEmpty() }
-                    val appRules = appPackages.sorted().map { "android:$it" }
+                    val appRules = initialAppRules.mergeWith(appPackages)
                     val allowance = if (allowanceEnabled && mode != "allowlist") {
                         val mins = allowanceMins.toLongOrNull() ?: 0L
                         if (mins <= 0L) {
