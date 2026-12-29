@@ -773,7 +773,7 @@ mod tests {
         );
 
         // NMH manifests on disk and their HKLM NativeMessagingHosts registry pointers are installed.
-        let chrome_nmh = dir.path().join("NativeMessagingHosts/chrome/com.bastion.nmh.json");
+        let chrome_nmh = dir.path().join("NativeMessagingHosts").join("chrome").join("com.bastion.nmh.json");
         assert!(chrome_nmh.exists());
         let nmh_json: Value = serde_json::from_str(&fs::read_to_string(&chrome_nmh).expect("read nmh")).expect("json");
         assert_eq!(nmh_json["name"], DEFAULT_NMH_HOST_NAME);
@@ -912,8 +912,8 @@ mod tests {
         enforcer.apply(true).expect("apply detected");
         assert_eq!(enforcer.status().managed_browsers, vec![BrowserKind::Chrome, BrowserKind::Firefox]);
 
-        let chrome_nmh = dir.path().join("NativeMessagingHosts/chrome/com.bastion.nmh.json");
-        let ff_nmh = dir.path().join("NativeMessagingHosts/firefox/com.bastion.nmh.json");
+        let chrome_nmh = dir.path().join("NativeMessagingHosts").join("chrome").join("com.bastion.nmh.json");
+        let ff_nmh = dir.path().join("NativeMessagingHosts").join("firefox").join("com.bastion.nmh.json");
         assert_eq!(enforcer.managed_paths(), vec![chrome_nmh.clone(), ff_nmh.clone()]);
 
         // Intact NMH manifests and registration need no repair.
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn write_json_atomically_overwrites_readonly_nmh_manifest() {
         let dir = TempDir::new().expect("tempdir");
-        let nmh_path = dir.path().join("NativeMessagingHosts/chrome/com.bastion.nmh.json");
+        let nmh_path = dir.path().join("NativeMessagingHosts").join("chrome").join("com.bastion.nmh.json");
         write_json_atomically(&nmh_path, &json!({"version": 1})).expect("initial write");
 
         let mut perms = fs::metadata(&nmh_path).expect("metadata").permissions();

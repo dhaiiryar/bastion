@@ -11,7 +11,6 @@ URL:            https://github.com/dhaiiryar/bastion
 Requires:       systemd
 Requires:       nftables
 Requires:       pam
-BuildRequires:  systemd-rpm-macros
 
 %if 0%{!?_bastion_prebuilt_dir:1}
 Source0:        %{name}-v%{version}.tar.gz

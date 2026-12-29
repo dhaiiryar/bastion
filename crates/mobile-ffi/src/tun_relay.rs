@@ -16,7 +16,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +47,18 @@ const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_UDP_RECV_PER_TICK: usize = 16;
 const TUN_MTU: usize = 1500;
+
+#[cfg(unix)]
+fn socket_fd<S: AsRawFd>(socket: &S) -> i32 {
+    socket.as_raw_fd()
+}
+
+// Android's `VpnService.protect` takes an i32 Unix fd; Windows builds only compile this
+// Android-facing crate for workspace checks, where a socket handle must be narrowed.
+#[cfg(windows)]
+fn socket_fd<S: AsRawSocket>(socket: &S) -> i32 {
+    i32::try_from(socket.as_raw_socket()).unwrap_or(-1)
+}
 
 /// Host-side callback that invokes `VpnService.protect(fd)` before a socket connects.
 #[uniffi::export(with_foreign)]
@@ -356,7 +371,7 @@ impl RelayState {
             self.counters.dropped_other += 1;
             return;
         }
-        if !self.protect_socket(socket.as_raw_fd()) {
+        if !self.protect_socket(socket_fd(&socket)) {
             self.counters.protect_failures += 1;
             self.counters.last_error = Some("VpnService.protect() returned false for UDP relay".to_owned());
             return;
@@ -421,7 +436,7 @@ impl RelayState {
             }
             return;
         }
-        if !self.protect_socket(sock.as_raw_fd()) {
+        if !self.protect_socket(socket_fd(&sock)) {
             self.counters.protect_failures += 1;
             self.counters.last_error = Some("VpnService.protect() returned false for TCP relay".to_owned());
             if let Some(rst) = build_tcp_rst_for_packet(parsed) {
@@ -484,14 +499,14 @@ impl RelayState {
     }
 
     fn protect_socket(&self, fd: i32) -> bool {
-        if self.protector.protect_fd(fd) {
-            return true;
-        }
         #[cfg(test)]
-        if self.allow_protect_failure {
-            return true;
+        {
+            self.protector.protect_fd(fd) || self.allow_protect_failure
         }
-        false
+        #[cfg(not(test))]
+        {
+            self.protector.protect_fd(fd)
+        }
     }
 
     fn reap_oldest_tcp_session(&mut self) {
