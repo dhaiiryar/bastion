@@ -1,6 +1,7 @@
 package app.bastion.mobile.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
@@ -10,6 +11,7 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,10 +41,13 @@ import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.HealthIssue
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.VpnDisclosureGate
+import app.bastion.mobile.core.VpnDisclosureState
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.service.BastionEnforcementService
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
+import app.bastion.mobile.ui.components.VpnDisclosureDialog
 import app.bastion.mobile.ui.screens.BlocksScreen
 import app.bastion.mobile.ui.screens.DashboardScreen
 import app.bastion.mobile.ui.screens.ScheduleScreen
@@ -66,7 +71,19 @@ private enum class NavTab(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PROMPT_VPN = "prompt_vpn"
+        private const val KEY_VPN_DISCLOSURE_VISIBLE = "vpn_disclosure_visible"
+        private const val KEY_VPN_DISCLOSURE_OTHER_ACTIVE = "vpn_disclosure_other_active"
+
+        @VisibleForTesting
+        internal var vpnPrepareLauncherForTest: ((Activity) -> Unit)? = null
     }
+
+    private var vpnDisclosureState by mutableStateOf(VpnDisclosureState())
+    private val vpnDisclosureGate = VpnDisclosureGate(
+        isOtherVpnActive = { PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get()) },
+        prepareAndStartVpn = { invokeVpnPrepareAndStart() },
+        onStateChanged = { vpnDisclosureState = it },
+    )
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -82,6 +99,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            vpnDisclosureGate.restore(
+                visible = savedInstanceState.getBoolean(KEY_VPN_DISCLOSURE_VISIBLE, false),
+                otherVpnActive = savedInstanceState.getBoolean(KEY_VPN_DISCLOSURE_OTHER_ACTIVE, false),
+            )
+        }
         if (intent?.getBooleanExtra(EXTRA_PROMPT_VPN, false) == true) {
             intent.removeExtra(EXTRA_PROMPT_VPN)
             requestAndStartVpn(fromExplicitAction = false)
@@ -231,8 +254,21 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                if (vpnDisclosureState.visible) {
+                    VpnDisclosureDialog(
+                        otherVpnActive = vpnDisclosureState.otherVpnActive,
+                        onAccept = { vpnDisclosureGate.accept() },
+                        onDecline = { vpnDisclosureGate.decline() },
+                    )
+                }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_VPN_DISCLOSURE_VISIBLE, vpnDisclosureGate.state.visible)
+        outState.putBoolean(KEY_VPN_DISCLOSURE_OTHER_ACTIVE, vpnDisclosureGate.state.otherVpnActive)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -245,7 +281,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestAndStartVpn(fromExplicitAction: Boolean) {
-        if (!fromExplicitAction && PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get())) {
+        vpnDisclosureGate.request(fromExplicitAction)
+    }
+
+    private fun invokeVpnPrepareAndStart() {
+        val testLauncher = vpnPrepareLauncherForTest
+        if (testLauncher != null) {
+            testLauncher(this)
             return
         }
         val prepare = VpnService.prepare(this)
