@@ -29,14 +29,14 @@ None of this data leaves your device or is sent to the developer.
 
 - **`VpnService` (local DNS sinkhole and relay):** When you turn on protection, Bastion creates a local loopback VPN interface on your device to evaluate DNS queries against your rules and drop known encrypted-DNS bypass paths (DoT/DoQ, 12 IPv4 and 12 IPv6 public DoH resolver addresses on port 443, and direct port-53 bypass queries).
   Bastion does **not** route traffic to a Bastion remote VPN server and does **not** log, store, upload, or monetize your browsing history or traffic payloads.
-  Non-blocked DNS queries are forwarded straight to your active network's DNS resolver (or an IP address you explicitly configure), and allowed TCP/UDP traffic travels directly to its destination.
+  Non-blocked DNS queries are forwarded straight to your active network's DNS resolver (or an IP address you explicitly configure, falling back to `1.1.1.1` when the active network reports no DNS server), and allowed TCP/UDP traffic travels directly to its destination.
   Your network provider or chosen DNS resolver receives those normal lookups according to their own policies.
 - **Usage access (`PACKAGE_USAGE_STATS`):** When granted by you in Android Settings, Bastion reads foreground app events on-device to show a block screen for blocked apps and update usage allowances for apps in your enabled blocks.
 - **Notifications (`POST_NOTIFICATIONS`) and Alarms & reminders (`SCHEDULE_EXACT_ALARM`):** Used for persistent foreground service status, block-start reminders, allowance warnings, Pomodoro transitions, blocked-app notices, and revocation alerts.
   If exact alarms are disabled, Bastion falls back automatically to inexact alarms.
 - **Package visibility (`<queries>`):** Bastion queries only launchable apps (so you can select apps to block) and home launchers (so home screens stay exempt from blocking).
   It does not request `QUERY_ALL_PACKAGES`.
-- **Foreground services (`specialUse`):** Keeps local DNS filtering and app-allowance monitoring active with an ongoing notification until you stop protection.
+- **Foreground services (`specialUse`):** Keeps local DNS filtering and app-allowance monitoring active with an ongoing notification until you stop protection (standalone `BastionEnforcementService` without VPN is declared in the manifest but has no reachable UI trigger on the current build).
 - **Boot and time change receivers (`RECEIVE_BOOT_COMPLETED`):** Reschedules reminders and checks whether to resume user-enabled protection after a reboot, app update, or clock/timezone change.
 
 *(Conditional — include this bullet only if a build enables the optional `AccessibilityService` feature.)*
