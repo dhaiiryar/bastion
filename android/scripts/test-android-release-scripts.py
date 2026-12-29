@@ -18,6 +18,7 @@ CHECK_VERSION = REPO_ROOT / "android/scripts/check-version.py"
 CHECK_ELF = REPO_ROOT / "android/scripts/check-elf-alignment.sh"
 PREPARE_SIGNING = REPO_ROOT / "android/scripts/prepare-signing.sh"
 BUILD_NATIVE = REPO_ROOT / "android/scripts/build-native.sh"
+CHECK_FDROID = REPO_ROOT / "android/scripts/check-fdroid-metadata.py"
 
 
 def make_elf64_so(p_align: int) -> bytes:
@@ -477,6 +478,126 @@ class TestStaticRepoContracts(unittest.TestCase):
             "BASTION_KEY_PASSWORD",
         ):
             self.assertIn(secret_name, release)
+
+
+class TestFdroidMetadata(unittest.TestCase):
+    def _copy_minimal_repo(self, dest: pathlib.Path) -> None:
+        rel_paths = [
+            "rust-toolchain.toml",
+            "android/app/build.gradle.kts",
+            "android/gradle/wrapper/gradle-wrapper.properties",
+            "packaging/fdroid/app.bastion.mobile.yml",
+            "docs/android-fdroid.md",
+            "docs/android-release.md",
+            "README.md",
+            "fastlane/metadata/android/en-US/title.txt",
+            "fastlane/metadata/android/en-US/short_description.txt",
+            "fastlane/metadata/android/en-US/full_description.txt",
+            "fastlane/metadata/android/en-US/changelogs/2.txt",
+            "fastlane/metadata/android/en-US/images/icon.png",
+            "fastlane/metadata/android/en-US/images/phoneScreenshots/.gitkeep",
+        ]
+        for rel in rel_paths:
+            src = REPO_ROOT / rel
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(src.read_bytes())
+
+    def test_repo_fdroid_metadata_passes(self) -> None:
+        proc = subprocess.run(
+            ["python3", str(CHECK_FDROID), "--repo-root", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PASS:", proc.stdout)
+
+    def test_rejects_proprietary_sdk_in_gradle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            gradle = root / "android/app/build.gradle.kts"
+            gradle.write_text(
+                gradle.read_text(encoding="utf-8")
+                + '\ndependencies { implementation("com.google.firebase:firebase-analytics:22.0.0") }\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("proprietary SDK", proc.stderr)
+
+    def test_rejects_over_limit_fastlane_title_and_wrong_icon_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            (root / "fastlane/metadata/android/en-US/title.txt").write_text(
+                "A" * 31 + "\n", encoding="utf-8"
+            )
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("exceeds 30 chars", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            bad_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + struct.pack(">I", 13)
+                + b"IHDR"
+                + struct.pack(">II", 256, 256)
+                + b"\x08\x06\x00\x00\x00"
+            )
+            (root / "fastlane/metadata/android/en-US/images/icon.png").write_bytes(bad_png)
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("512x512", proc.stderr)
+
+    def test_rejects_mismatched_changelog_version_code_and_offline_flag_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            (root / "fastlane/metadata/android/en-US/changelogs/2.txt").unlink()
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("changelog for versionCode 2", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            self._copy_minimal_repo(root)
+            recipe = root / "packaging/fdroid/app.bastion.mobile.yml"
+            recipe.write_text(
+                recipe.read_text(encoding="utf-8").replace("CARGO_NET_OFFLINE=true", ""),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CARGO_NET_OFFLINE=true", proc.stderr)
 
 
 if __name__ == "__main__":

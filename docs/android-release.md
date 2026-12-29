@@ -93,7 +93,7 @@ Choose one enrollment path before your first public Play upload:
    This keeps the signing certificate identical across GitHub direct APKs and Google Play installs so users can switch channels without losing local rules or schedules.
    You can then either keep using `bastion-release.jks` as the Upload Key or enroll a separate Upload Key strictly for Play Console uploads.
 
-For future Play-verified third-party distribution (such as F-Droid), keep the Play Console `adi-registration.properties` verification file and F-Droid signing certificate fingerprint in sync with your release docs.
+For F-Droid packaging, Fastlane metadata, the GPL-3.0-only dependency audit, and Google's 2027 Android Developer Verification `adi-registration.properties` placement and fingerprint steps, see [docs/android-fdroid.md](android-fdroid.md).
 
 ## Direct-APK rollout checklist
 

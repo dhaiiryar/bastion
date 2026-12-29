@@ -212,6 +212,7 @@ Run the self-contained packaging test suite (requires no root privileges or netw
 ## Android releases
 
 For Android build reproducibility pins (`rust-toolchain.toml`, `ndkVersion`, `dependenciesInfo`, `--remap-path-prefix`, and 16 KB ELF alignment checks), GitHub Actions signing secrets, Google Play Upload Key enrollment, and the direct-APK rollout checklist, see [docs/android-release.md](docs/android-release.md).
+For F-Droid metadata, the draft `fdroiddata` recipe, the GPL-3.0-only dependency audit, and `adi-registration.properties` setup, see [docs/android-fdroid.md](docs/android-fdroid.md).
 
 ## Contributing & Community
 
