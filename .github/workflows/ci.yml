@@ -144,7 +144,7 @@ jobs:
           NDK_PATH="$SDK_ROOT/ndk/$PINNED_NDK"
           if [[ ! -d "$NDK_PATH" ]]; then
             echo "Installing pinned NDK $PINNED_NDK..."
-            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$PINNED_NDK"
+            { yes || true; } | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$PINNED_NDK"
           fi
           echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
 

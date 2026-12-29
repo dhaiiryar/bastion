@@ -219,6 +219,36 @@ class TestElfAlignment(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("no .so libraries", proc.stderr)
 
+    def test_empty_apk_fails_even_when_valid_jnilibs_dir_is_also_passed(self) -> None:
+        apk = self.tmp / "empty.apk"
+        with zipfile.ZipFile(apk, "w") as zf:
+            zf.writestr("AndroidManifest.xml", b"stub")
+        jni_dir = self.tmp / "jniLibs/arm64-v8a"
+        jni_dir.mkdir(parents=True)
+        (jni_dir / "libgood.so").write_bytes(make_elf64_so(0x4000))
+        proc = subprocess.run(
+            [str(CHECK_ELF), str(apk), str(self.tmp / "jniLibs")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("no .so libraries", proc.stderr)
+
+    def test_corrupt_apk_fails_even_when_valid_jnilibs_dir_is_also_passed(self) -> None:
+        apk = self.tmp / "corrupt.apk"
+        apk.write_bytes(b"not a valid zip archive")
+        jni_dir = self.tmp / "jniLibs/arm64-v8a"
+        jni_dir.mkdir(parents=True)
+        (jni_dir / "libgood.so").write_bytes(make_elf64_so(0x4000))
+        proc = subprocess.run(
+            [str(CHECK_ELF), str(apk), str(self.tmp / "jniLibs")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
 
 class TestPrepareSigning(unittest.TestCase):
     def setUp(self) -> None:
@@ -416,6 +446,8 @@ class TestStaticRepoContracts(unittest.TestCase):
         ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("dtolnay/rust-toolchain@stable", ci)
         self.assertIn(f"toolchain: {pinned_rust}", ci)
+        self.assertNotIn('yes | "$SDK_ROOT', ci)
+        self.assertIn('{ yes || true; } | "$SDK_ROOT', ci)
         self.assertIn("android:", ci)
         self.assertIn("testDebugUnitTest", ci)
         self.assertIn("lintDebug", ci)
@@ -428,6 +460,8 @@ class TestStaticRepoContracts(unittest.TestCase):
         release = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("dtolnay/rust-toolchain@stable", release)
         self.assertIn(f"toolchain: {pinned_rust}", release)
+        self.assertNotIn('yes | "$SDK_ROOT', release)
+        self.assertIn('{ yes || true; } | "$SDK_ROOT', release)
         self.assertIn("fetch-depth: 0", release)
         self.assertIn("check-version.py", release)
         self.assertIn("build-android:", release)

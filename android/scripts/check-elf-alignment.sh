@@ -68,9 +68,10 @@ for input in "$@"; do
     done < <(find "$input" -type f -name '*.so' -print0 | sort -z)
   elif [[ "$input" == *.apk || "$input" == *.aab ]]; then
     archive_index=$((archive_index + 1))
+    extracted="$(extract_archive_sos "$input" "$archive_index")"
     while IFS= read -r line; do
       [[ -n "$line" ]] && SO_ENTRIES+=("$line")
-    done < <(extract_archive_sos "$input" "$archive_index")
+    done <<< "$extracted"
   else
     SO_ENTRIES+=("${input}"$'\t'"${input}")
   fi
