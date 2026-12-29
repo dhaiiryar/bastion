@@ -1,0 +1,95 @@
+# Draft F-Droid (fdroiddata) metadata recipe for Bastion Android.
+# Do NOT submit externally to gitlab.com/fdroid/fdroiddata without separate owner approval.
+#
+# Current values reflect main (versionCode 2, versionName 0.1.0-mvp, commit 2dfae2d).
+# Before submitting upstream, bump commit/versionName/versionCode/CurrentVersion/CurrentVersionCode
+# to the first tagged Android release (for example v0.2.0) and verify with `fdroid build --test`
+# and `fdroid lint`.
+
+Categories:
+  - System
+  - Time
+License: GPL-3.0-only
+AuthorName: Dhairya
+WebSite: https://github.com/dhaiiryar/bastion
+SourceCode: https://github.com/dhaiiryar/bastion
+IssueTracker: https://github.com/dhaiiryar/bastion/issues
+Changelog: https://github.com/dhaiiryar/bastion/blob/main/CHANGELOG.md
+
+AutoName: Bastion
+Summary: On-device website and app blocker with local DNS filtering and focus locks
+Description: |-
+  Bastion is an open-source, offline-first website and app blocker built to
+  help you stay focused without sending browsing data to remote servers.
+
+  Features include a local VpnService DNS sinkhole with DoT/DoH bypass
+  dropping, UsageStatsManager foreground app blocking and time allowances,
+  weekly schedules across time zones and DST, Pomodoro cycles, block-start
+  reminders, commitment locks, versioned JSON block export and import with
+  lock-weakening protection, an offline rule tester, and a Quick Settings
+  tile.
+
+  All data stays on-device with Android cloud backup disabled. There are no
+  accounts, ads, analytics SDKs, or Bastion-operated remote servers.
+
+RepoType: git
+Repo: https://github.com/dhaiiryar/bastion.git
+
+Builds:
+  # Draft build block aligned with android/app/build.gradle.kts on main.
+  # Replace commit, versionName, and versionCode when tagging v0.2.0+.
+  - versionName: 0.1.0-mvp
+    versionCode: 2
+    commit: 2dfae2d8471ea36da66401874562a64595f3775d
+    subdir: android
+    # Matches gradle/wrapper/gradle-wrapper.properties (Gradle 9.3.1, AGP 9.1.1).
+    # Keep release build unsigned until reproducible upstream signing (Binaries:) is enabled.
+    sudo:
+      - apt-get update
+      - apt-get install -y ca-certificates clang curl gcc git libc-dev make python3
+    prebuild:
+      # Install exact Rust toolchain pinned in ../rust-toolchain.toml (1.99.1).
+      # When submitting to fdroiddata, maintainers may replace this curl bootstrap with
+      # an explicit `srclibs: - rustup@<tag>` entry.
+      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.1 -t aarch64-linux-android -t x86_64-linux-android
+      - export PATH="$HOME/.cargo/bin:$PATH"
+      - rustc --version
+      # Pin cargo-ndk to 4.1.2 (the version resolved in GitHub Actions Android CI run 52565081437;
+      # ci.yml and release.yml currently install unpinned tool: cargo-ndk via taiki-e/install-action@v2).
+      - cargo install cargo-ndk --version 4.1.2 --locked
+      # Pre-fetch locked crates for host (uniffi-bindgen) and both Android ABIs while network is available.
+      - cargo fetch --locked --manifest-path ../Cargo.toml
+      - cargo fetch --locked --manifest-path ../Cargo.toml --target aarch64-linux-android --target x86_64-linux-android
+    build:
+      - export PATH="$HOME/.cargo/bin:$PATH"
+      # Match android/app/build.gradle.kts ndkVersion = "29.0.14206865".
+      - export ANDROID_NDK_HOME="$$NDK$$"
+      # Enforce offline, deterministic Rust compilation.
+      - export CARGO_NET_OFFLINE=true
+      - export CARGO_INCREMENTAL=0
+      - export CARGO_TERM_COLOR=always
+      - export SOURCE_DATE_EPOCH="$(git -C .. log -1 --format=%ct)"
+      # Ensure no signing secrets leak into the unsigned F-Droid source build.
+      - unset BASTION_KEYSTORE_PATH BASTION_KEYSTORE_PASSWORD BASTION_KEY_ALIAS BASTION_KEY_PASSWORD
+      # Match android/scripts/build-native.sh --remap-path-prefix rules using ASCII 0x1f separator.
+      # (build-native.sh appends these same flags defensively; repeated identical prefixes are benign.)
+      - export REPO_ROOT="$(cd .. && pwd)"
+      - export CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+      - export RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
+      - export RUSTC_SYSROOT="$(rustc --print sysroot)"
+      - export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' "--remap-path-prefix=${REPO_ROOT}=/workspace" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" "--remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup" "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot")"
+      - ../android/scripts/build-native.sh
+      - ../android/scripts/check-elf-alignment.sh app/src/main/jniLibs
+      # Build unsigned release APK using the pinned Gradle 9.3.1 wrapper (dependenciesInfo disabled).
+      # Omit --offline so Gradle resolves task-time Maven/KSP artifacts and AGP transforms matching
+      # fdroidserver `gradle: yes` handling; Rust stays strictly offline via CARGO_NET_OFFLINE=true.
+      - ./gradlew --no-daemon :app:assembleRelease
+      - ../android/scripts/check-elf-alignment.sh app/build/outputs/apk/release/app-release-unsigned.apk
+    ndk: "29.0.14206865"
+    output: app/build/outputs/apk/release/app-release-unsigned.apk
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags
+UpdateCheckData: android/app/build.gradle.kts|versionCode\s*=\s*(\d+)|.|versionName\s*=\s*"([^"]+)"
+CurrentVersion: 0.1.0-mvp
+CurrentVersionCode: 2

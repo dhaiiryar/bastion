@@ -1,0 +1,7 @@
+Initial Android MVP release (API 36).
+• Local VpnService DNS sinkhole with DoT/DoH bypass dropping
+• Foreground app blocking and time allowances via UsageStatsManager
+• Weekly schedules, Pomodoro cycles, block-start reminders, and locks
+• Versioned JSON block export and import with lock protection
+• Offline rule tester, Quick Settings tile, and three themes
+• On-device storage only

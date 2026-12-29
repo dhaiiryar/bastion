@@ -1,0 +1,31 @@
+Bastion is an open-source, offline-first website and app blocker built to help you stay focused without sending your browsing data to remote servers.
+
+HOW IT WORKS ON YOUR PHONE
+• Local website blocking (VpnService): Filters exact domains, wildcards, host keywords, and allowlists inside an on-device local DNS sinkhole. Known public encrypted-DNS bypasses (DoT/DoQ and 12 IPv4 / 12 IPv6 DoH resolver addresses) and direct port-53 bypass queries are dropped while protection is active. No Bastion remote VPN server is used.
+• App blocking and time allowances (UsageStatsManager): Detects blocked foreground apps on-device and tracks daily, weekly, rolling, or session budgets only for apps included in your enabled blocks.
+• Schedules, breaks, and reminders: Supports weekly schedules across time zones and DST, Pomodoro focus/break cycles, and block-start reminders (1–1,440 minutes ahead) using optional exact alarms with automatic inexact fallback.
+• Commitment locks and rule tester: Protect unlocked settings with timers, random text challenges, passwords (Argon2id), or device-restart locks. Test rules before enabling them.
+• JSON backup and desktop sharing: Export and import versioned block rules through Android's document picker. Password hashes and device boot IDs are omitted by default, and imports never weaken or unlock active locked blocks.
+• Three desktop-matched themes: Obsidian & Ember, Cold Steel, and Basalt & Brass, plus a Quick Settings toggle.
+
+PRIVACY & TRANSPARENCY
+• On-device only: No user accounts, no cloud sync, no ads, no analytics SDKs, and no developer servers.
+• Local storage: Rules, locks, and allowance buckets stay inside local storage with Android cloud backup disabled.
+• Non-blocked DNS queries go straight to your network's DNS server (or an IP address you choose, falling back to 1.1.1.1 if unavailable). Normal internet traffic flows directly to its destination.
+
+PERMISSIONS USED
+• VPN permission (VpnService): Required for local DNS filtering and bypass dropping.
+• Usage access (UsageStatsManager): Required to detect blocked foreground apps and track allowances.
+• Foreground service (specialUse): Keeps local filtering and allowance monitoring active with a visible ongoing notification.
+• Notifications & Alarms & reminders: Optional, for block reminders, allowance warnings, and service status.
+• Minimal app visibility: Queries launchable apps for your block picker and home launchers so you cannot lock yourself out.
+
+HONEST NON-ROOT LIMITATIONS
+On standard Android devices without device-owner management:
+• Android allows only one active VPN per profile (conflicts with WireGuard, Tailscale, or AdGuard).
+• System Private DNS (port 853) and unlisted DoH resolvers can bypass DNS filtering.
+• Work Profiles and Private Space are isolated; install Bastion separately inside them if needed.
+• Force Stop, uninstalling, booting into Safe Mode, or clearing app data restores access and resets locks.
+• Raw ICMP/ICMPv6 ping is dropped inside the local relay.
+
+Open source under GPL-3.0-only.
