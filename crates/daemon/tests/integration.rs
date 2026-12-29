@@ -2543,3 +2543,76 @@ async fn export_and_import_strip_secrets_preview_and_enforce_locks() {
     drop(client);
     daemon.stop_gracefully().await;
 }
+
+#[tokio::test]
+async fn import_carries_over_allowance_usage_on_stricter_refill_period() {
+    use bastion_core::{DuplicateStrategy, ExportSource, ImportMode};
+
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("bastiond.sock");
+    let db = tmp.path().join("state.db");
+    let hosts_file = tmp.path().join("hosts");
+    std::fs::write(&hosts_file, "").unwrap();
+
+    let daemon = DaemonProcess::spawn_with_args(
+        &socket,
+        &db,
+        Some("boot-export-carryover"),
+        ["--web-enforcer", "hosts", "--hosts-file", hosts_file.to_str().unwrap(), "--window-tracker", "none"],
+    )
+    .await;
+    let mut client = Client::connect(&socket).await.unwrap();
+
+    let mut settings = BlockSettings::new("DailyLimit");
+    settings.web_rules = vec!["youtube.com".parse().unwrap()];
+    settings.allowance =
+        Some(DailyAllowance { daily_limit_secs: 600, count_background: false, refill_period: RefillPeriod::Daily });
+    let created = expect_block(client.call(&Request::CreateBlock { settings, lock: None }).await.unwrap());
+
+    let Response::UsageRecorded { .. } = client
+        .call(&Request::ReportUsage {
+            kind: UsageKind::Site,
+            target: "youtube.com".to_owned(),
+            url: None,
+            duration_secs: 180,
+            background: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected UsageRecorded");
+    };
+
+    let Response::ExportedBlocks { mut envelope } =
+        client.call(&Request::ExportBlocks { source: Some(ExportSource::Desktop) }).await.unwrap()
+    else {
+        panic!("expected ExportedBlocks");
+    };
+    let entry = envelope.blocks.iter_mut().find(|b| b.id == created.id).unwrap();
+    entry.settings.allowance =
+        Some(DailyAllowance { daily_limit_secs: 600, count_background: false, refill_period: RefillPeriod::Weekly });
+    let import_json = serde_json::to_string(&envelope).unwrap();
+
+    let Response::ImportApplied { preview } = client
+        .call(&Request::ImportBlocks {
+            json: import_json,
+            mode: ImportMode::Merge,
+            duplicate_strategy: DuplicateStrategy::Update,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected ImportApplied");
+    };
+    assert_eq!(preview.update_count, 1);
+
+    let Response::Block(after) = client.call(&Request::GetBlock { id: created.id }).await.unwrap() else {
+        panic!("expected Block");
+    };
+    let status = after.allowance_status.expect("expected allowance status");
+    assert_eq!(status.refill_period, RefillPeriod::Weekly);
+    assert_eq!(status.used_secs, 180, "accumulated usage must carry over across refill period change");
+
+    drop(client);
+    daemon.stop_gracefully().await;
+}

@@ -1084,7 +1084,7 @@ pub enum Message {
     TransferImportModeSelected(ImportMode),
     TransferDuplicateSelected(DuplicateStrategy),
     TransferPreviewPressed,
-    TransferPreviewCompleted { raw_json: String, result: Result<ImportPreview, String> },
+    TransferPreviewCompleted { seq: u64, raw_json: String, result: Result<ImportPreview, String> },
     TransferApplyPressed,
     TransferApplyCompleted(Result<ImportPreview, String>),
     TransferCancelPreview,
@@ -1102,6 +1102,7 @@ pub struct TransferState {
     pub duplicate_strategy: DuplicateStrategy,
     pub import_json_cache: Option<String>,
     pub preview: Option<ImportPreview>,
+    pub preview_seq: u64,
     pub busy: bool,
     pub status_message: Option<String>,
     pub error: Option<String>,
@@ -1116,6 +1117,7 @@ impl Default for TransferState {
             duplicate_strategy: DuplicateStrategy::Skip,
             import_json_cache: None,
             preview: None,
+            preview_seq: 0,
             busy: false,
             status_message: None,
             error: None,
@@ -1648,6 +1650,7 @@ impl BastionApp {
                 }
             }
             Message::TransferImportPathChanged(path) => {
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
                 self.transfer.import_path = path;
                 self.transfer.import_json_cache = None;
                 self.transfer.preview = None;
@@ -1669,6 +1672,8 @@ impl BastionApp {
                     self.transfer.error = Some("Enter a JSON export file path to import.".to_owned());
                     return Task::none();
                 }
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+                let seq = self.transfer.preview_seq;
                 self.transfer.busy = true;
                 self.transfer.error = None;
                 self.transfer.status_message = None;
@@ -1689,13 +1694,18 @@ impl BastionApp {
                             .map_err(|e| (raw_json.clone(), e))?;
                         Ok((raw_json, preview))
                     },
-                    |res| match res {
-                        Ok((raw_json, preview)) => Message::TransferPreviewCompleted { raw_json, result: Ok(preview) },
-                        Err((raw_json, err)) => Message::TransferPreviewCompleted { raw_json, result: Err(err) },
+                    move |res| match res {
+                        Ok((raw_json, preview)) => {
+                            Message::TransferPreviewCompleted { seq, raw_json, result: Ok(preview) }
+                        }
+                        Err((raw_json, err)) => Message::TransferPreviewCompleted { seq, raw_json, result: Err(err) },
                     },
                 )
             }
-            Message::TransferPreviewCompleted { raw_json, result } => {
+            Message::TransferPreviewCompleted { seq, raw_json, result } => {
+                if seq != self.transfer.preview_seq {
+                    return Task::none();
+                }
                 self.transfer.busy = false;
                 match result {
                     Ok(preview) => {
@@ -1721,6 +1731,7 @@ impl BastionApp {
                         Some("Import is blocked by lock protection; resolve rejected blocks first.".to_owned());
                     return Task::none();
                 }
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
                 self.transfer.busy = true;
                 self.transfer.error = None;
                 let socket = self.socket_path.clone();
@@ -1755,6 +1766,7 @@ impl BastionApp {
                 }
             }
             Message::TransferCancelPreview => {
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
                 self.transfer.preview = None;
                 self.transfer.import_json_cache = None;
                 self.transfer.error = None;
@@ -1766,8 +1778,11 @@ impl BastionApp {
 
     fn rerun_transfer_preview_if_loaded(&mut self) -> Task<Message> {
         let Some(raw_json) = self.transfer.import_json_cache.clone() else {
+            self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
             return Task::none();
         };
+        self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+        let seq = self.transfer.preview_seq;
         self.transfer.busy = true;
         self.transfer.error = None;
         let socket = self.socket_path.clone();
@@ -1778,7 +1793,7 @@ impl BastionApp {
                 let result = ipc_client::preview_import_blocks(&socket, raw_json.clone(), mode, strategy).await;
                 (raw_json, result)
             },
-            |(raw_json, result)| Message::TransferPreviewCompleted { raw_json, result },
+            move |(raw_json, result)| Message::TransferPreviewCompleted { seq, raw_json, result },
         )
     }
 
@@ -4805,5 +4820,33 @@ mod tests {
         assert!(app.transfer.preview.is_none());
         assert!(app.transfer.import_json_cache.is_none());
         assert!(app.transfer.error.is_none());
+    }
+
+    #[test]
+    fn stale_transfer_preview_response_is_ignored_after_edit() {
+        let mut app = test_app();
+        app.transfer.preview_seq = 2;
+        let stale_preview = ImportPreview {
+            mode: ImportMode::Merge,
+            duplicate_strategy: DuplicateStrategy::Skip,
+            total_in_file: 1,
+            create_count: 1,
+            update_count: 0,
+            rename_count: 0,
+            skip_count: 0,
+            delete_count: 0,
+            rejected_count: 0,
+            can_apply: true,
+            warnings: Vec::new(),
+            items: Vec::new(),
+        };
+
+        let _ = app.update(Message::TransferPreviewCompleted {
+            seq: 1,
+            raw_json: r#"{"format":"bastion.blocks","version":1,"blocks":[]}"#.to_owned(),
+            result: Ok(stale_preview),
+        });
+        assert!(app.transfer.preview.is_none());
+        assert!(app.transfer.import_json_cache.is_none());
     }
 }

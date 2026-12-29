@@ -1473,6 +1473,7 @@ impl DaemonState {
         Ok(Response::ImportPreview(plan.preview))
     }
 
+    #[expect(clippy::too_many_lines, reason = "builds and commits atomic import batch with allowance carryover")]
     fn handle_import_blocks(
         &mut self,
         raw_json: &str,
@@ -1502,62 +1503,111 @@ impl DaemonState {
             });
         }
 
-        let mut upserts = Vec::new();
-        let mut deletes = Vec::new();
+        let mut batch = crate::store::BlockMutationBatch::default();
+        let mut effective_blocks: HashMap<BlockId, Block> = self.blocks.clone();
+        let mut planned_break_anchors = self.break_anchors.clone();
+        let mut planned_sessions = self.allowance_sessions.clone();
+        let mut daily_usage_deltas: Vec<(BlockId, u32)> = Vec::new();
+        let today = format_local_date(local);
+        let week_key = format_local_week_key(local);
+
         for action in &plan.actions {
             match action {
                 ImportItemAction::Create { block }
                 | ImportItemAction::Update { block }
-                | ImportItemAction::Rename { block } => upserts.push(block.clone()),
-                ImportItemAction::Delete { block_id } => deletes.push(*block_id),
+                | ImportItemAction::Rename { block } => {
+                    let id = block.id;
+                    let prev_block = effective_blocks.get(&id).cloned();
+
+                    // Carry over accumulated usage when switching refill periods so imports cannot reset usage.
+                    if let Some(current) = &prev_block
+                        && let (Some(old_allowance), Some(new_allowance)) =
+                            (current.settings.allowance, block.settings.allowance)
+                        && old_allowance.refill_period != new_allowance.refill_period
+                        && (new_allowance.refill_period != RefillPeriod::PerBlockSession || block.is_active(local))
+                    {
+                        let old_used = self.allowance_used_for(current, now, local);
+                        if new_allowance.refill_period == RefillPeriod::PerBlockSession
+                            && block.is_active(local)
+                            && !planned_sessions.contains_key(&id)
+                        {
+                            batch.allowance_session_upserts.push((id, now));
+                            planned_sessions.insert(id, now);
+                        }
+                        if old_used > 0 {
+                            let new_used = self.allowance_used_for(block, now, local);
+                            if new_used < old_used {
+                                let delta = old_used - new_used;
+                                match new_allowance.refill_period {
+                                    RefillPeriod::Daily => {
+                                        batch.allowance_usage_adds.push((id, today.clone(), delta));
+                                        daily_usage_deltas.push((id, delta));
+                                    }
+                                    RefillPeriod::Weekly => {
+                                        batch.allowance_usage_adds.push((id, week_key.clone(), delta));
+                                    }
+                                    RefillPeriod::RollingWindow { .. } => {
+                                        batch.rolling_allowance_events.push((id, now, delta));
+                                    }
+                                    RefillPeriod::PerBlockSession => {
+                                        let started_at = planned_sessions.get(&id).copied().unwrap_or(now);
+                                        batch.allowance_usage_adds.push((id, format_session_key(started_at), delta));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let prev_breaks = prev_block.as_ref().and_then(|b| b.settings.breaks);
+                    if block.settings.breaks.is_some() {
+                        if prev_breaks != block.settings.breaks || !planned_break_anchors.contains_key(&id) {
+                            batch.break_anchor_upserts.push((id, now));
+                            planned_break_anchors.insert(id, now);
+                        }
+                    } else if planned_break_anchors.remove(&id).is_some() {
+                        batch.break_anchor_deletes.push(id);
+                    }
+
+                    let needs_session =
+                        block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                            && block.is_active(local);
+                    if needs_session {
+                        if let std::collections::hash_map::Entry::Vacant(e) = planned_sessions.entry(id) {
+                            batch.allowance_session_upserts.push((id, now));
+                            e.insert(now);
+                        }
+                    } else if planned_sessions.remove(&id).is_some() {
+                        batch.allowance_session_deletes.push(id);
+                    }
+
+                    effective_blocks.insert(id, block.clone());
+                    batch.upserts.push(block.clone());
+                }
+                ImportItemAction::Delete { block_id } => {
+                    batch.deletes.push(*block_id);
+                    effective_blocks.remove(block_id);
+                    planned_break_anchors.remove(block_id);
+                    planned_sessions.remove(block_id);
+                }
                 ImportItemAction::Skip { .. } | ImportItemAction::Reject { .. } => {}
             }
         }
 
-        let mutated = !upserts.is_empty() || !deletes.is_empty();
+        let mutated = !batch.upserts.is_empty() || !batch.deletes.is_empty();
         if mutated {
-            self.store
-                .apply_block_mutations(&upserts, &deletes)
-                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
-        }
-
-        for id in &deletes {
-            self.blocks.remove(id);
-            self.break_anchors.remove(id);
-            self.allowance_sessions.remove(id);
-            self.challenges.retain(|_, c| c.block_id != *id);
-        }
-        for block in upserts {
-            let id = block.id;
-            let prev_breaks = self.blocks.get(&id).and_then(|b| b.settings.breaks);
-            if block.settings.breaks.is_some() {
-                if prev_breaks != block.settings.breaks || !self.break_anchors.contains_key(&id) {
-                    if let Err(err) = self.store.save_break_anchor(id, now) {
-                        warn!(error = %err, block_id = %id, "failed to save break anchor during import");
-                    }
-                    self.break_anchors.insert(id, now);
+            self.store.apply_block_mutations(&batch).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.blocks = effective_blocks;
+            self.break_anchors = planned_break_anchors;
+            self.allowance_sessions = planned_sessions;
+            if self.allowance_date == today {
+                for (id, delta) in daily_usage_deltas {
+                    let entry = self.allowance_usage.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(delta);
                 }
-            } else if self.break_anchors.remove(&id).is_some()
-                && let Err(err) = self.store.delete_break_anchor(id)
-            {
-                warn!(error = %err, block_id = %id, "failed to delete break anchor during import");
             }
-            let needs_session =
-                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
-                    && block.is_active(local);
-            if needs_session {
-                if !self.allowance_sessions.contains_key(&id) {
-                    if let Err(err) = self.store.save_allowance_session(id, now) {
-                        warn!(error = %err, block_id = %id, "failed to save allowance session during import");
-                    }
-                    self.allowance_sessions.insert(id, now);
-                }
-            } else if self.allowance_sessions.remove(&id).is_some()
-                && let Err(err) = self.store.delete_allowance_session(id)
-            {
-                warn!(error = %err, block_id = %id, "failed to delete allowance session during import");
+            for id in &batch.deletes {
+                self.challenges.retain(|_, c| c.block_id != *id);
             }
-            self.blocks.insert(id, block);
         }
 
         Ok((Response::ImportApplied { preview: plan.preview }, mutated))

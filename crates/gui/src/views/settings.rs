@@ -315,11 +315,11 @@ fn view_transfer_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
             button(text("Merge").size(12).font(theme::FONT_MEDIUM))
                 .padding([5, 10])
                 .style(theme::segmented_button_style(p, t.import_mode == ImportMode::Merge))
-                .on_press(Message::TransferImportModeSelected(ImportMode::Merge)),
+                .on_press_maybe((!t.busy).then_some(Message::TransferImportModeSelected(ImportMode::Merge))),
             button(text("Replace").size(12).font(theme::FONT_MEDIUM))
                 .padding([5, 10])
                 .style(theme::segmented_button_style(p, t.import_mode == ImportMode::Replace))
-                .on_press(Message::TransferImportModeSelected(ImportMode::Replace)),
+                .on_press_maybe((!t.busy).then_some(Message::TransferImportModeSelected(ImportMode::Replace))),
         ]
         .spacing(2),
     )
@@ -331,15 +331,15 @@ fn view_transfer_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
             button(text("Skip").size(12).font(theme::FONT_MEDIUM))
                 .padding([5, 10])
                 .style(theme::segmented_button_style(p, t.duplicate_strategy == DuplicateStrategy::Skip))
-                .on_press(Message::TransferDuplicateSelected(DuplicateStrategy::Skip)),
+                .on_press_maybe((!t.busy).then_some(Message::TransferDuplicateSelected(DuplicateStrategy::Skip))),
             button(text("Update").size(12).font(theme::FONT_MEDIUM))
                 .padding([5, 10])
                 .style(theme::segmented_button_style(p, t.duplicate_strategy == DuplicateStrategy::Update))
-                .on_press(Message::TransferDuplicateSelected(DuplicateStrategy::Update)),
+                .on_press_maybe((!t.busy).then_some(Message::TransferDuplicateSelected(DuplicateStrategy::Update))),
             button(text("Keep both").size(12).font(theme::FONT_MEDIUM))
                 .padding([5, 10])
                 .style(theme::segmented_button_style(p, t.duplicate_strategy == DuplicateStrategy::Rename))
-                .on_press(Message::TransferDuplicateSelected(DuplicateStrategy::Rename)),
+                .on_press_maybe((!t.busy).then_some(Message::TransferDuplicateSelected(DuplicateStrategy::Rename))),
         ]
         .spacing(2),
     )
@@ -380,20 +380,36 @@ fn view_transfer_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
     column![section_head, group].spacing(10).width(Length::Fill).into()
 }
 
+fn format_transfer_counts(preview: &bastion_core::ImportPreview) -> String {
+    let mut parts = Vec::new();
+    if preview.create_count > 0 {
+        parts.push(format!("{} create", preview.create_count));
+    }
+    if preview.update_count > 0 {
+        parts.push(format!("{} update", preview.update_count));
+    }
+    if preview.rename_count > 0 {
+        parts.push(format!("{} keep both", preview.rename_count));
+    }
+    if preview.skip_count > 0 {
+        parts.push(format!("{} skip", preview.skip_count));
+    }
+    if preview.delete_count > 0 {
+        parts.push(format!("{} delete", preview.delete_count));
+    }
+    if preview.rejected_count > 0 {
+        parts.push(format!("{} blocked", preview.rejected_count));
+    }
+    if parts.is_empty() { "No block changes".to_owned() } else { parts.join(" · ") }
+}
+
 fn view_transfer_preview(p: Palette, preview: &bastion_core::ImportPreview, busy: bool) -> Element<'_, Message> {
     let mut preview_col = column![
-        text(format!(
-            "Preview: {} create, {} update, {} rename, {} skip, {} delete, {} rejected",
-            preview.create_count,
-            preview.update_count,
-            preview.rename_count,
-            preview.skip_count,
-            preview.delete_count,
-            preview.rejected_count
-        ))
-        .size(12)
-        .font(theme::FONT_SEMIBOLD)
-        .color(if preview.can_apply { p.text_primary } else { p.danger }),
+        text(format_transfer_counts(preview)).size(12).font(theme::FONT_SEMIBOLD).color(if preview.can_apply {
+            p.text_primary
+        } else {
+            p.danger
+        }),
     ]
     .spacing(6);
 

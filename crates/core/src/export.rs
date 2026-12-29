@@ -289,7 +289,7 @@ pub fn plan_import(
     ctx: &Context<'_>,
     mut next_id: impl FnMut() -> BlockId,
 ) -> ImportPlan {
-    let by_id: BTreeMap<BlockId, &Block> = existing.iter().map(|b| (b.id, b)).collect();
+    let mut effective_existing: BTreeMap<BlockId, Block> = existing.iter().map(|b| (b.id, b.clone())).collect();
     let mut by_name: BTreeMap<String, Vec<BlockId>> = BTreeMap::new();
     let mut reserved_ids: BTreeSet<BlockId> = existing.iter().map(|b| b.id).collect();
     let mut used_names: BTreeSet<String> = BTreeSet::new();
@@ -317,16 +317,17 @@ pub fn plan_import(
         settings.normalize();
         let name_key = normalized_name_key(&settings.name);
 
-        let matched = if by_id.contains_key(&imported.id) {
-            Some(by_id[&imported.id])
+        let matched = if effective_existing.contains_key(&imported.id) {
+            Some(effective_existing[&imported.id].clone())
         } else {
             match by_name.get(&name_key).map(Vec::as_slice) {
-                Some([only_id]) if !retained_existing_ids.contains(only_id) => by_id.get(only_id).copied(),
+                Some([only_id]) => effective_existing.get(only_id).cloned(),
                 _ => None,
             }
         };
 
         if let Some(current) = matched {
+            let current = &current;
             match duplicate_strategy {
                 DuplicateStrategy::Skip => {
                     retained_existing_ids.insert(current.id);
@@ -356,6 +357,7 @@ pub fn plan_import(
                             }
                             update_count += 1;
                             used_names.insert(normalized_name_key(&proposed.settings.name));
+                            effective_existing.insert(current.id, proposed.clone());
                             items.push(ImportItemSummary {
                                 action: ImportActionKind::Update,
                                 block_id: Some(imported.id),
@@ -536,8 +538,8 @@ fn resolve_lock_for_update(current: &Lock, exported: &ExportedLock, ctx: &Contex
         ExportedLock::Until { end } => (Lock::Until { end: *end }, None),
         ExportedLock::RandomText { length } => (Lock::RandomText { length: *length }, None),
         ExportedLock::Restart => match current {
-            // Preserve existing restart binding when already restart-locked so updates never weaken it.
-            Lock::Restart { .. } => (current.clone(), None),
+            // Preserve existing restart binding only while engaged so expired restart locks rebind cleanly.
+            Lock::Restart { .. } if current.is_engaged(ctx) => (current.clone(), None),
             _ => (Lock::restart(ctx), Some("Restart lock bound to this device's current boot.".to_owned())),
         },
         ExportedLock::Password => match current {
@@ -937,6 +939,82 @@ mod tests {
             panic!("expected rename");
         };
         assert_eq!(r.settings.name, "social (imported)");
+    }
+
+    #[test]
+    fn duplicate_names_inside_same_import_file_match_existing_consistently() {
+        let existing = Block::new(Uuid::from_u128(1), BlockSettings::new("Social"));
+        let mut inc1 = Block::new(Uuid::from_u128(2), BlockSettings::new("social"));
+        inc1.settings.web_rules = vec!["reddit.com".parse().unwrap()];
+        let mut inc2 = Block::new(Uuid::from_u128(3), BlockSettings::new("SOCIAL"));
+        inc2.settings.web_rules = vec!["x.com".parse().unwrap()];
+        let env = export_blocks(&[inc1, inc2], Some(now()), None);
+
+        let skip = plan_import(
+            std::slice::from_ref(&existing),
+            &env,
+            ImportMode::Merge,
+            DuplicateStrategy::Skip,
+            &ctx("b"),
+            seq_ids(),
+        );
+        assert_eq!(skip.preview.skip_count, 2);
+        assert_eq!(skip.preview.create_count, 0);
+
+        let rename = plan_import(
+            std::slice::from_ref(&existing),
+            &env,
+            ImportMode::Merge,
+            DuplicateStrategy::Rename,
+            &ctx("b"),
+            seq_ids(),
+        );
+        assert_eq!(rename.preview.rename_count, 2);
+        assert_eq!(rename.preview.create_count, 0);
+        let names: Vec<&str> = rename
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                ImportItemAction::Rename { block } => Some(block.settings.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["SOCIAL (imported)", "social (imported 2)"]);
+
+        let update = plan_import(
+            std::slice::from_ref(&existing),
+            &env,
+            ImportMode::Merge,
+            DuplicateStrategy::Update,
+            &ctx("b"),
+            seq_ids(),
+        );
+        assert_eq!(update.preview.update_count, 2);
+        assert_eq!(update.preview.create_count, 0);
+    }
+
+    #[test]
+    fn expired_restart_lock_rebinds_to_current_boot_on_update() {
+        let mut existing = Block::new(Uuid::from_u128(1), BlockSettings::new("Work"));
+        existing.lock = Lock::Restart { boot_id: "old-boot".to_owned() };
+        let mut incoming = existing.clone();
+        incoming.settings.web_rules = vec!["example.com".parse().unwrap()];
+        let env = export_blocks(&[incoming], Some(now()), None);
+
+        let plan = plan_import(
+            std::slice::from_ref(&existing),
+            &env,
+            ImportMode::Merge,
+            DuplicateStrategy::Update,
+            &ctx("new-boot"),
+            seq_ids(),
+        );
+        assert!(plan.preview.can_apply);
+        assert!(plan.preview.warnings.iter().any(|w| w.contains("Restart lock bound to this device")));
+        let ImportItemAction::Update { block: updated } = &plan.actions[0] else {
+            panic!("expected update");
+        };
+        assert_eq!(updated.lock, Lock::Restart { boot_id: "new-boot".to_owned() });
     }
 
     #[test]

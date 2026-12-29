@@ -22,7 +22,12 @@ class ExportImportTest {
         val tooBig = ByteArray(1025) { 'a'.code.toByte() }
         val err = ExportImportSupport.readBoundedUtf8(ByteArrayInputStream(tooBig), 1024)
         assertTrue(err.isFailure)
-        assertTrue(err.exceptionOrNull()!!.message!!.contains("5 MiB"))
+        assertTrue(err.exceptionOrNull()!!.message!!.contains("1024 bytes"))
+
+        val invalidUtf8 = byteArrayOf(0xC3.toByte(), 0x28.toByte())
+        val utf8Err = ExportImportSupport.readBoundedUtf8(ByteArrayInputStream(invalidUtf8), 1024)
+        assertTrue(utf8Err.isFailure)
+        assertTrue(utf8Err.exceptionOrNull()!!.message!!.contains("UTF-8"))
     }
 
     @Test

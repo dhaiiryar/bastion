@@ -431,6 +431,7 @@ fun SettingsScreen(
                     ImportMode.entries.forEach { mode ->
                         FilterChip(
                             selected = importMode == mode,
+                            enabled = !transferBusy,
                             onClick = {
                                 if (importMode != mode && !transferBusy) {
                                     importMode = mode
@@ -446,6 +447,7 @@ fun SettingsScreen(
                     DuplicateStrategy.entries.forEach { strategy ->
                         FilterChip(
                             selected = duplicateStrategy == strategy,
+                            enabled = !transferBusy,
                             onClick = {
                                 if (duplicateStrategy != strategy && !transferBusy) {
                                     duplicateStrategy = strategy

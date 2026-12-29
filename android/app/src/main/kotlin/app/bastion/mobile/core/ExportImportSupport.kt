@@ -2,10 +2,19 @@ package app.bastion.mobile.core
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 
 /** Pure helpers for SAF export/import stream reading and preview formatting. */
 object ExportImportSupport {
-    /** Reads up to [maxBytes] UTF-8 bytes from [stream], failing clearly if larger. */
+    private fun formatByteLimit(maxBytes: Int): String = when {
+        maxBytes > 0 && maxBytes % (1024 * 1024) == 0 -> "${maxBytes / (1024 * 1024)} MiB"
+        maxBytes > 1024 && maxBytes % 1024 == 0 -> "${maxBytes / 1024} KiB"
+        else -> "$maxBytes bytes"
+    }
+
+    /** Reads up to [maxBytes] strict UTF-8 bytes from [stream], failing clearly if larger or invalid. */
     fun readBoundedUtf8(stream: InputStream, maxBytes: Int = MAX_IMPORT_JSON_BYTES): Result<String> = runCatching {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
@@ -15,11 +24,18 @@ object ExportImportSupport {
             if (read <= 0) break
             total += read
             if (total > maxBytes) {
-                throw IllegalArgumentException("Export file exceeds the 5 MiB size limit.")
+                throw IllegalArgumentException("Export file exceeds the ${formatByteLimit(maxBytes)} size limit.")
             }
             out.write(buf, 0, read)
         }
-        out.toString(Charsets.UTF_8.name())
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        try {
+            decoder.decode(ByteBuffer.wrap(out.toByteArray())).toString()
+        } catch (err: CharacterCodingException) {
+            throw IllegalArgumentException("Export file is not valid UTF-8.", err)
+        }
     }
 
     fun actionLabel(action: String): String = when (action) {
