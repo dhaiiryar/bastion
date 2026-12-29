@@ -13,6 +13,7 @@ members = [
     "crates/nmh",
     "crates/gui",
     "crates/pam",
+    "crates/sync",
     "crates/mobile-ffi",
 ]
 
@@ -37,6 +38,7 @@ bastion-platform-common = { path = "crates/platform-common" }
 bastion-platform-linux = { path = "crates/platform-linux" }
 bastion-platform-macos = { path = "crates/platform-macos" }
 bastion-platform-windows = { path = "crates/platform-windows" }
+bastion-sync = { path = "crates/sync" }
 
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }

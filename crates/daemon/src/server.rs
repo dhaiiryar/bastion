@@ -167,6 +167,7 @@ pub async fn serve(
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
     schedule_notify: Arc<Notify>,
+    sync_config_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     if let Some(parent) = socket_path.parent()
@@ -207,8 +208,9 @@ pub async fn serve(
                         let enforcers = enforcers.clone();
                         let apply_lock = Arc::clone(&apply_lock);
                         let schedule_notify = Arc::clone(&schedule_notify);
+                        let sync_config_notify = Arc::clone(&sync_config_notify);
                         tokio::spawn(async move {
-                            handle_stream(stream, peer_uid, state, enforcers, apply_lock, schedule_notify).await;
+                            handle_stream(stream, peer_uid, state, enforcers, apply_lock, schedule_notify, sync_config_notify).await;
                         });
                     }
                     Err(err) => {
@@ -241,6 +243,7 @@ pub async fn serve(
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
     schedule_notify: Arc<Notify>,
+    sync_config_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut server = ServerOptions::new()
@@ -262,8 +265,9 @@ pub async fn serve(
                         let enforcers = enforcers.clone();
                         let apply_lock = Arc::clone(&apply_lock);
                         let schedule_notify = Arc::clone(&schedule_notify);
+                        let sync_config_notify = Arc::clone(&sync_config_notify);
                         tokio::spawn(async move {
-                            handle_stream(connected_client, 0, state, enforcers, apply_lock, schedule_notify).await;
+                            handle_stream(connected_client, 0, state, enforcers, apply_lock, schedule_notify, sync_config_notify).await;
                         });
                     }
                     Err(err) => {
@@ -310,6 +314,7 @@ async fn should_skip_locked_window_report(
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "dispatches IPC requests including async outbound LAN sync")]
 async fn handle_stream<S>(
     stream: S,
     peer_uid: u32,
@@ -317,6 +322,7 @@ async fn handle_stream<S>(
     enforcers: Enforcers,
     apply_lock: Arc<AsyncMutex<()>>,
     schedule_notify: Arc<Notify>,
+    sync_config_notify: Arc<Notify>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -366,39 +372,75 @@ async fn handle_stream<S>(
                 )
             };
 
-        let (response, mutated) = if should_skip_locked_window_report(&request, &state, &enforcers).await {
-            (
+        let notify_sync_config = matches!(request, Request::ConfigureSync { .. });
+        let (response, mutated) = match request {
+            Request::PairSyncPeer { pairing_uri, endpoint_override } => {
+                match crate::sync_service::run_pair_and_sync(
+                    Arc::clone(&state),
+                    &enforcers,
+                    &apply_lock,
+                    &schedule_notify,
+                    pairing_uri,
+                    endpoint_override,
+                )
+                .await
+                {
+                    Ok(res) => (Response::SyncCompleted(res), false),
+                    Err(error) => (Response::Error { error }, false),
+                }
+            }
+            Request::SyncWithPeer { peer_id, endpoint } => {
+                match crate::sync_service::run_sync_with_peer(
+                    Arc::clone(&state),
+                    &enforcers,
+                    &apply_lock,
+                    &schedule_notify,
+                    peer_id,
+                    endpoint,
+                )
+                .await
+                {
+                    Ok(res) => (Response::SyncCompleted(res), false),
+                    Err(error) => (Response::Error { error }, false),
+                }
+            }
+            other if should_skip_locked_window_report(&other, &state, &enforcers).await => (
                 Response::UsageRecorded {
                     recorded_secs: 0,
                     triggered_blocks: Vec::new(),
                     allowance_remaining_secs: None,
                 },
                 false,
-            )
-        } else {
-            let state_ref = Arc::clone(&state);
-            match tokio::task::spawn_blocking(move || {
-                let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
-                guard.handle(
-                    request,
-                    peer_uid,
-                    web_status,
-                    browser_status,
-                    app_status,
-                    tamper_status,
-                    session_locker_status,
-                    window_tracker_status,
-                )
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    warn!(error = %err, "request task panicked");
-                    break;
+            ),
+            other => {
+                let state_ref = Arc::clone(&state);
+                match tokio::task::spawn_blocking(move || {
+                    let mut guard = state_ref.lock().expect("daemon state mutex poisoned");
+                    guard.handle(
+                        other,
+                        peer_uid,
+                        web_status,
+                        browser_status,
+                        app_status,
+                        tamper_status,
+                        session_locker_status,
+                        window_tracker_status,
+                    )
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        warn!(error = %err, "request task panicked");
+                        break;
+                    }
                 }
             }
         };
+
+        if notify_sync_config {
+            sync_config_notify.notify_one();
+        }
 
         if mutated {
             if let Err(err) = sync_policy(&state, &enforcers, &apply_lock).await {
@@ -693,7 +735,8 @@ mod tests {
         let (client, server) = tokio::io::duplex(8192);
         let server_state = Arc::clone(&state);
         let server_task = tokio::spawn(async move {
-            handle_stream(server, 1000, server_state, enforcers, apply_lock, schedule_notify).await;
+            handle_stream(server, 1000, server_state, enforcers, apply_lock, schedule_notify, Arc::new(Notify::new()))
+                .await;
         });
 
         let (read_half, mut write_half) = tokio::io::split(client);

@@ -63,8 +63,11 @@ import uniffi.bastion_mobile_ffi.isLockEngaged
 import uniffi.bastion_mobile_ffi.verifyLockProof
 import uniffi.bastion_mobile_ffi.localDateKey
 import uniffi.bastion_mobile_ffi.localWeekKey
+import uniffi.bastion_mobile_ffi.FfiSyncResult
 import uniffi.bastion_mobile_ffi.planImportBlocksJson
 import uniffi.bastion_mobile_ffi.previewImportBlocksJson
+import uniffi.bastion_mobile_ffi.syncPairWithPeer
+import uniffi.bastion_mobile_ffi.syncWithPairedPeer
 import uniffi.bastion_mobile_ffi.validateBlockSettingsJson
 import uniffi.bastion_mobile_ffi.webRuleMatchesDomain
 import java.security.SecureRandom
@@ -119,6 +122,139 @@ class BlockRepository(
         db.preferencesDao().observe().map { it ?: AppPreferencesEntity() }
 
     fun observeBlocks(): Flow<List<BlockEntity>> = db.blockDao().observeAll()
+
+    fun observeSyncPeers(): Flow<List<SyncPeerEntity>> = db.syncPeerDao().observeAll()
+
+    suspend fun removeSyncPeer(peerId: String) = withContext(Dispatchers.IO) {
+        db.syncPeerDao().deleteById(peerId)
+    }
+
+    private suspend fun ensureSyncDeviceId(): AppPreferencesEntity {
+        val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+        if (current.syncDeviceId.isNotBlank()) return current
+        val updated = current.copy(singletonId = 1, syncDeviceId = UUID.randomUUID().toString())
+        db.preferencesDao().upsert(updated)
+        return updated
+    }
+
+    suspend fun pairAndSyncWithDesktop(
+        pairingUri: String,
+        endpointOverride: String?,
+    ): Result<FfiSyncResult> = importMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val prefs = ensureSyncDeviceId()
+                val clockGuard = clockGuardProvider()
+                val nowSecs = clockGuard.effectiveNowSecs()
+                val tzId = TimeZone.getDefault().id
+                val bootId = clockGuard.status().bootCount.toString()
+                val localBlocks = parseStoredBlocksOrThrow(db.blockDao().getAll())
+
+                val result = syncPairWithPeer(
+                    pairingUri = pairingUri.trim(),
+                    endpointOverride = endpointOverride?.trim()?.takeIf { it.isNotEmpty() },
+                    localDeviceId = prefs.syncDeviceId,
+                    localDeviceName = prefs.syncDeviceName.ifBlank { "Bastion Android" },
+                    localRevision = prefs.syncLocalRevision.toULong(),
+                    localBlocksJson = json.encodeToString(localBlocks),
+                    nowEpochSecs = nowSecs,
+                    tzId = tzId,
+                    bootId = bootId,
+                )
+                persistSyncResult(result, nowSecs)
+                result
+            }
+        }
+    }
+
+    suspend fun syncWithPeer(
+        peerId: String,
+        endpointOverride: String?,
+    ): Result<FfiSyncResult> = importMutex.withLock {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val prefs = ensureSyncDeviceId()
+                val peer = db.syncPeerDao().getById(peerId)
+                    ?: throw IllegalStateException("Selected sync peer is no longer paired.")
+                val clockGuard = clockGuardProvider()
+                val nowSecs = clockGuard.effectiveNowSecs()
+                val tzId = TimeZone.getDefault().id
+                val bootId = clockGuard.status().bootCount.toString()
+                val localBlocks = parseStoredBlocksOrThrow(db.blockDao().getAll())
+                val endpoint = endpointOverride?.trim()?.takeIf { it.isNotEmpty() } ?: peer.endpoint
+
+                val result = syncWithPairedPeer(
+                    peerId = peer.peerId,
+                    endpoint = endpoint,
+                    pskB64 = peer.pskB64,
+                    minRemoteRevision = peer.lastKnownRemoteRevision.toULong(),
+                    localDeviceId = prefs.syncDeviceId,
+                    localDeviceName = prefs.syncDeviceName.ifBlank { "Bastion Android" },
+                    localRevision = prefs.syncLocalRevision.toULong(),
+                    localBlocksJson = json.encodeToString(localBlocks),
+                    nowEpochSecs = nowSecs,
+                    tzId = tzId,
+                    bootId = bootId,
+                )
+                persistSyncResult(result, nowSecs)
+                result
+            }
+        }
+    }
+
+    private suspend fun persistSyncResult(result: FfiSyncResult, nowSecs: Long) {
+        val upserts = json.decodeFromString<List<CoreBlock>>(result.upsertsJson)
+        var changed = false
+        db.withTransaction {
+            val existingById = db.blockDao().getAll().associateBy { it.id }
+            for (block in upserts) {
+                changed = true
+                val existing = existingById[block.id]
+                val prevBreaks = existing?.let {
+                    runCatching { json.decodeFromString<CoreBlock>(it.json).settings.breaks }.getOrNull()
+                }
+                val breakAnchor = when {
+                    block.settings.breaks == null -> null
+                    prevBreaks != block.settings.breaks || existing?.breakAnchorEpochSecs == null -> nowSecs
+                    else -> existing.breakAnchorEpochSecs
+                }
+                db.blockDao().upsert(
+                    BlockEntity(
+                        id = block.id,
+                        json = json.encodeToString(block),
+                        createdAtSecs = existing?.createdAtSecs ?: nowSecs,
+                        updatedAtSecs = nowSecs,
+                        breakAnchorEpochSecs = breakAnchor,
+                        sessionStartEpochSecs = existing?.sessionStartEpochSecs ?: nowSecs,
+                    ),
+                )
+            }
+            val currentPrefs = db.preferencesDao().get() ?: AppPreferencesEntity()
+            val nextRevision = if (changed) currentPrefs.syncLocalRevision + 1L else currentPrefs.syncLocalRevision
+            db.preferencesDao().upsert(currentPrefs.copy(singletonId = 1, syncLocalRevision = nextRevision))
+
+            val existingPeer = db.syncPeerDao().getById(result.peerId)
+            val remoteRev = result.remoteRevision.toLong().coerceAtLeast(0L)
+            db.syncPeerDao().upsert(
+                SyncPeerEntity(
+                    peerId = result.peerId,
+                    peerName = result.peerName,
+                    endpoint = result.endpoint,
+                    pskB64 = result.pskB64,
+                    lastSas = result.sas,
+                    lastKnownRemoteRevision = maxOf(existingPeer?.lastKnownRemoteRevision ?: 0L, remoteRev),
+                    lastLocalRevisionSent = nextRevision,
+                    lastSyncedAtSecs = nowSecs,
+                    createdAtSecs = existingPeer?.createdAtSecs ?: nowSecs,
+                ),
+            )
+        }
+        if (changed) {
+            persistClockAnchor()
+            rescheduleReminders()
+            onPolicyChanged()
+        }
+    }
 
     suspend fun getPreferences(): AppPreferencesEntity = withContext(Dispatchers.IO) {
         db.preferencesDao().get() ?: AppPreferencesEntity()
@@ -341,6 +477,7 @@ class BlockRepository(
                 sessionStartEpochSecs = now,
             )
             db.blockDao().upsert(entity)
+            bumpSyncRevision()
             persistClockAnchor()
             rescheduleReminders()
             onPolicyChanged()
@@ -399,6 +536,7 @@ class BlockRepository(
                         sessionStartEpochSecs = sessionStart,
                     ),
                 )
+                bumpSyncRevision()
             }
             persistClockAnchor()
             rescheduleReminders()
@@ -432,7 +570,10 @@ class BlockRepository(
                     bootId = bootId,
                     proof = proof,
                 )
-                withContext(Dispatchers.IO) { db.blockDao().deleteById(blockId) }
+                withContext(Dispatchers.IO) {
+                    db.blockDao().deleteById(blockId)
+                    bumpSyncRevision()
+                }
                 persistClockAnchor()
                 rescheduleReminders()
                 onPolicyChanged()
@@ -956,6 +1097,7 @@ class BlockRepository(
                 }
             }
             if (result.isSuccess) {
+                bumpSyncRevision()
                 persistClockAnchor()
                 rescheduleReminders()
                 onPolicyChanged()
@@ -1147,6 +1289,11 @@ class BlockRepository(
             }
             result
         }
+    }
+
+    private suspend fun bumpSyncRevision() = withContext(Dispatchers.IO) {
+        val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+        db.preferencesDao().upsert(current.copy(singletonId = 1, syncLocalRevision = current.syncLocalRevision + 1L))
     }
 
     private fun blockTargets(settings: CoreBlockSettings): Set<String> = settings.appRules.toSet()

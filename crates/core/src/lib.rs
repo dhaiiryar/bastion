@@ -12,6 +12,7 @@ pub mod policy;
 pub mod rules;
 pub mod schedule;
 pub mod stats;
+pub mod sync;
 
 pub use block::{Block, BlockId, BlockSettings, Mode, ValidationError};
 pub use engine::{EffectivePolicy, PolicySnapshot, RuntimeBlockState, evaluate};
@@ -31,3 +32,4 @@ pub use stats::{
     format_local_week_key, format_session_key, normalize_app_target, normalize_site_target, validate_date,
     validate_usage_duration,
 };
+pub use sync::{SyncMergeOutcome, build_sync_envelope, merge_blocks_strictest_lock_wins};

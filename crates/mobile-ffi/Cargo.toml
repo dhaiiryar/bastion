@@ -25,6 +25,7 @@ bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
 bastion-core.workspace = true
+bastion-sync.workspace = true
 hickory-proto.workspace = true
 jiff.workspace = true
 serde.workspace = true

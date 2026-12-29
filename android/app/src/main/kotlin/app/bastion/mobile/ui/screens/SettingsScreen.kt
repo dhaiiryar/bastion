@@ -57,6 +57,7 @@ import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.ImportPreview
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
+import app.bastion.mobile.core.SyncSupport
 import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.RestrictedSettingsStatus
 import app.bastion.mobile.core.deviceowner.DeviceOwnerApplyResult
@@ -65,6 +66,7 @@ import app.bastion.mobile.core.deviceowner.EscapeHatchDecision
 import app.bastion.mobile.core.deviceowner.LockEngagement
 import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.data.AppPreferencesEntity
+import app.bastion.mobile.data.SyncPeerEntity
 import app.bastion.mobile.service.FirefoxBridgeRuntimeSnapshot
 import app.bastion.mobile.ui.components.DeviceOwnerSection
 import app.bastion.mobile.ui.components.MetricPair
@@ -79,6 +81,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bastion_mobile_ffi.FfiProof
+import uniffi.bastion_mobile_ffi.FfiSyncResult
 import uniffi.bastion_mobile_ffi.createPasswordLockJson
 import uniffi.bastion_mobile_ffi.dohBlockedIpv4
 import uniffi.bastion_mobile_ffi.dohBlockedIpv6
@@ -121,6 +124,14 @@ fun SettingsScreen(
         Result.failure(UnsupportedOperationException("Import is unavailable."))
     },
     onBlocksImported: () -> Unit = {},
+    syncPeers: List<SyncPeerEntity> = emptyList(),
+    onPairAndSync: suspend (String, String?) -> Result<FfiSyncResult> = { _, _ ->
+        Result.failure(UnsupportedOperationException("LAN sync is unavailable."))
+    },
+    onSyncWithPeer: suspend (String, String?) -> Result<FfiSyncResult> = { _, _ ->
+        Result.failure(UnsupportedOperationException("LAN sync is unavailable."))
+    },
+    onRemoveSyncPeer: suspend (String) -> Unit = {},
     onUpdateDeviceOwnerPrefs: suspend ((AppPreferencesEntity) -> AppPreferencesEntity) -> DeviceOwnerApplyResult = {
         DeviceOwnerApplyResult(false, false, emptySet(), emptyList())
     },
@@ -153,6 +164,12 @@ fun SettingsScreen(
     var importMode by remember { mutableStateOf(ImportMode.MERGE) }
     var duplicateStrategy by remember { mutableStateOf(DuplicateStrategy.SKIP) }
     var importPreview by remember { mutableStateOf<ImportPreview?>(null) }
+
+    var syncBusy by remember { mutableStateOf(false) }
+    var syncUriInput by remember { mutableStateOf("") }
+    var syncEndpointInput by remember { mutableStateOf("") }
+    var syncStatus by remember { mutableStateOf<String?>(null) }
+    var syncError by remember { mutableStateOf<String?>(null) }
 
     var bridgePortInput by remember(prefs.firefoxBridgePort) { mutableStateOf(prefs.firefoxBridgePort.toString()) }
     var bridgePortError by remember { mutableStateOf<String?>(null) }
@@ -1019,6 +1036,179 @@ fun SettingsScreen(
             onStartLockTask = onStartLockTask,
             onStopLockTask = onStopLockTask,
         )
+
+        // Opt-in encrypted LAN sync (direct local TCP, no cloud relay)
+        SectionLabel("Encrypted LAN sync")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Enable encrypted LAN sync",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Opt-in direct sync over local Wi-Fi with no cloud servers.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = prefs.syncEnabled,
+                    onCheckedChange = { checked ->
+                        syncError = null
+                        onUpdatePrefs { it.copy(syncEnabled = checked) }
+                    },
+                )
+            }
+            if (prefs.syncEnabled) {
+                HorizontalDivider(color = p.border)
+                Text(
+                    "Paste the pairing code from Bastion desktop Settings.",
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                )
+                OutlinedTextField(
+                    value = syncUriInput,
+                    onValueChange = {
+                        syncUriInput = it
+                        syncError = null
+                    },
+                    label = { Text("Pairing URI") },
+                    placeholder = { Text("bastion-sync://v1?...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = syncEndpointInput,
+                    onValueChange = {
+                        syncEndpointInput = it
+                        syncError = null
+                    },
+                    label = { Text("Manual host:port (optional)") },
+                    placeholder = { Text("192.168.1.10:${SyncSupport.DEFAULT_PORT}") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        val uri = syncUriInput.trim()
+                        if (!SyncSupport.looksLikePairingPayload(uri)) {
+                            syncError = "Paste a valid bastion-sync://v1?... pairing URI."
+                            return@Button
+                        }
+                        val endpointOverride = syncEndpointInput.trim().takeIf { it.isNotEmpty() }
+                        if (endpointOverride != null) {
+                            val check = SyncSupport.validateEndpoint(endpointOverride)
+                            if (check.isFailure) {
+                                syncError = check.exceptionOrNull()?.message
+                                return@Button
+                            }
+                        }
+                        syncBusy = true
+                        syncStatus = null
+                        syncError = null
+                        scope.launch {
+                            onPairAndSync(uri, endpointOverride)
+                                .onSuccess { result ->
+                                    syncUriInput = ""
+                                    syncStatus = SyncSupport.formatSyncSummary(
+                                        result.peerName,
+                                        result.sas,
+                                        result.createdCount.toInt(),
+                                        result.updatedCount.toInt(),
+                                        result.preservedLockCount.toInt(),
+                                    )
+                                    onBlocksImported()
+                                }
+                                .onFailure { err ->
+                                    syncError = SyncSupport.formatErrorMessage(err)
+                                }
+                            syncBusy = false
+                        }
+                    },
+                    enabled = !syncBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (syncBusy) "Syncing..." else "Pair and sync")
+                }
+                syncStatus?.let { Text(it, color = p.ok, fontSize = 12.sp) }
+                syncError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
+
+                if (syncPeers.isNotEmpty()) {
+                    HorizontalDivider(color = p.border)
+                    Text("Paired devices", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    syncPeers.forEach { peer ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        peer.peerName,
+                                        color = p.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        "${peer.endpoint} · code ${peer.lastSas.ifBlank { "pending" }}",
+                                        color = p.textMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        syncBusy = true
+                                        syncStatus = null
+                                        syncError = null
+                                        scope.launch {
+                                            onSyncWithPeer(peer.peerId, null)
+                                                .onSuccess { result ->
+                                                    syncStatus = SyncSupport.formatSyncSummary(
+                                                        result.peerName,
+                                                        result.sas,
+                                                        result.createdCount.toInt(),
+                                                        result.updatedCount.toInt(),
+                                                        result.preservedLockCount.toInt(),
+                                                    )
+                                                    onBlocksImported()
+                                                }
+                                                .onFailure { err ->
+                                                    syncError = SyncSupport.formatErrorMessage(err)
+                                                }
+                                            syncBusy = false
+                                        }
+                                    },
+                                    enabled = !syncBusy,
+                                ) {
+                                    Text("Sync now")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            onRemoveSyncPeer(peer.peerId)
+                                            syncStatus = "Removed ${peer.peerName}."
+                                        }
+                                    },
+                                    enabled = !syncBusy,
+                                ) {
+                                    Text("Remove")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Privacy, limitations, and safe recovery
         SectionLabel("Privacy and recovery")

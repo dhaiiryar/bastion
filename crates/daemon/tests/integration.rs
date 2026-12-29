@@ -2616,3 +2616,178 @@ async fn import_carries_over_allowance_usage_on_stricter_refill_period() {
     drop(client);
     daemon.stop_gracefully().await;
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end two-daemon LAN sync, lock-conflict merge, and offline reconnect test"
+)]
+async fn encrypted_lan_sync_two_daemons_lock_merge_and_offline_reconnect() {
+    let tmp = TempDir::new().unwrap();
+    let sock_a = tmp.path().join("a.sock");
+    let db_a = tmp.path().join("a.db");
+    let sock_b = tmp.path().join("b.sock");
+    let db_b = tmp.path().join("b.db");
+
+    // Pick a free ephemeral loopback port for daemon A's opt-in LAN listener.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_a = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let daemon_a = DaemonProcess::spawn(&sock_a, &db_a, Some("boot-a")).await;
+    let daemon_b = DaemonProcess::spawn(&sock_b, &db_b, Some("boot-b")).await;
+    let mut client_a = Client::connect(&sock_a).await.unwrap();
+    let mut client_b = Client::connect(&sock_b).await.unwrap();
+
+    // Sync must be off by default on both daemons.
+    let Response::SyncStatus(default_a) = client_a.call(&Request::GetSyncStatus).await.unwrap() else {
+        panic!("expected SyncStatus");
+    };
+    assert!(!default_a.enabled);
+    assert!(!default_a.listening);
+
+    // Enable opt-in listener on daemon A.
+    let Response::SyncStatus(cfg_a) = client_a
+        .call(&Request::ConfigureSync {
+            enabled: true,
+            listen_addr: Some(listen_a.clone()),
+            device_name: Some("Desktop A".to_owned()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected SyncStatus");
+    };
+    assert!(cfg_a.enabled);
+    let mut listening = false;
+    for _ in 0..40 {
+        if let Response::SyncStatus(st) = client_a.call(&Request::GetSyncStatus).await.unwrap()
+            && st.listening
+        {
+            listening = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(listening, "daemon A LAN sync listener did not start");
+
+    // Create conflicting blocks: same name "Focus" with different rules and timer durations,
+    // plus a password-locked block on daemon A.
+    let mut s_a = BlockSettings::new("Focus");
+    s_a.web_rules = vec!["x.com".parse().unwrap()];
+    let block_a = expect_block(
+        client_a
+            .call(&Request::CreateBlock { settings: s_a, lock: Some(LockSpec::Timer { duration_secs: 10_800 }) })
+            .await
+            .unwrap(),
+    );
+    let mut s_pw = BlockSettings::new("Secret Lock");
+    s_pw.web_rules = vec!["news.ycombinator.com".parse().unwrap()];
+    let pw_a = expect_block(
+        client_a
+            .call(&Request::CreateBlock {
+                settings: s_pw,
+                lock: Some(LockSpec::Password { password: "top-secret-password".to_owned() }),
+            })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pw_a.lock, LockInfo::Password);
+
+    let mut s_b = BlockSettings::new("Focus");
+    s_b.web_rules = vec!["reddit.com".parse().unwrap()];
+    s_b.app_rules = vec!["android:com.reddit.frontpage".parse().unwrap()];
+    let block_b = expect_block(
+        client_b
+            .call(&Request::CreateBlock { settings: s_b, lock: Some(LockSpec::Timer { duration_secs: 600 }) })
+            .await
+            .unwrap(),
+    );
+    let LockInfo::Until { end: a_end } = block_a.lock else { panic!("expected timer lock on A") };
+    let LockInfo::Until { end: b_end } = block_b.lock else { panic!("expected timer lock on B") };
+    assert!(a_end > b_end);
+
+    // Generate ephemeral pairing offer on A and pair from B using manual host:port override.
+    let Response::SyncPairing { offer_uri, .. } =
+        client_a.call(&Request::CreateSyncPairing { endpoint: None, ttl_secs: Some(300) }).await.unwrap()
+    else {
+        panic!("expected SyncPairing");
+    };
+    let Response::SyncCompleted(run_b) = client_b
+        .call(&Request::PairSyncPeer { pairing_uri: offer_uri, endpoint_override: Some(listen_a.clone()) })
+        .await
+        .unwrap()
+    else {
+        panic!("expected SyncCompleted");
+    };
+    assert_eq!(run_b.sas.len(), 6);
+    assert!(run_b.created_count >= 1);
+
+    // Both daemons must record the same 6-digit SAS and strictest merged rules/locks.
+    let Response::SyncStatus(after_a) = client_a.call(&Request::GetSyncStatus).await.unwrap() else {
+        panic!("expected SyncStatus");
+    };
+    assert_eq!(after_a.peers.len(), 1);
+    assert_eq!(after_a.peers[0].last_sas, run_b.sas);
+    assert!(after_a.active_pairing_uri.is_none(), "single-use pairing offer must clear after pairing");
+
+    let focus_a = expect_block(client_a.call(&Request::GetBlock { id: block_a.id }).await.unwrap());
+    let focus_b = expect_block(client_b.call(&Request::GetBlock { id: block_b.id }).await.unwrap());
+    assert_eq!(focus_a.settings.web_rules.len(), 2);
+    assert_eq!(focus_b.settings.web_rules.len(), 2);
+    assert_eq!(focus_a.settings.app_rules.len(), 1);
+    assert_eq!(focus_b.settings.app_rules.len(), 1);
+    assert_eq!(focus_a.lock, LockInfo::Until { end: a_end });
+    assert_eq!(focus_b.lock, LockInfo::Until { end: a_end });
+
+    // Password lock remains intact on daemon A, and never leaks onto daemon B.
+    let pw_a_after = expect_block(client_a.call(&Request::GetBlock { id: pw_a.id }).await.unwrap());
+    assert_eq!(pw_a_after.lock, LockInfo::Password);
+    let pw_peer_after = expect_block(client_b.call(&Request::GetBlock { id: pw_a.id }).await.unwrap());
+    assert_eq!(pw_peer_after.lock, LockInfo::None);
+
+    // Take daemon A offline and verify sync fails cleanly without corrupting B or advancing remote rev.
+    drop(client_a);
+    daemon_a.stop_gracefully().await;
+    let offline_resp =
+        client_b.call(&Request::SyncWithPeer { peer_id: Some(run_b.peer_id), endpoint: None }).await.unwrap();
+    assert!(matches!(offline_resp, Response::Error { .. }));
+    let Response::SyncStatus(b_offline_st) = client_b.call(&Request::GetSyncStatus).await.unwrap() else {
+        panic!("expected SyncStatus");
+    };
+    assert_eq!(b_offline_st.peers[0].last_known_remote_revision, run_b.remote_revision);
+
+    // Create a block on B while A is offline, restart A, reconnect, and verify convergence.
+    let mut s_offline = BlockSettings::new("Offline Note");
+    s_offline.web_rules = vec!["tiktok.com".parse().unwrap()];
+    let offline_block =
+        expect_block(client_b.call(&Request::CreateBlock { settings: s_offline, lock: None }).await.unwrap());
+
+    let daemon_a2 = DaemonProcess::spawn(&sock_a, &db_a, Some("boot-a")).await;
+    let mut client_a2 = Client::connect(&sock_a).await.unwrap();
+    let mut listening2 = false;
+    for _ in 0..40 {
+        if let Response::SyncStatus(st) = client_a2.call(&Request::GetSyncStatus).await.unwrap()
+            && st.listening
+        {
+            listening2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(listening2, "daemon A LAN sync listener did not resume after restart");
+
+    let Response::SyncCompleted(run_b2) =
+        client_b.call(&Request::SyncWithPeer { peer_id: Some(run_b.peer_id), endpoint: None }).await.unwrap()
+    else {
+        panic!("expected SyncCompleted after reconnect");
+    };
+    assert!(run_b2.remote_revision >= run_b.remote_revision);
+    let synced_offline = expect_block(client_a2.call(&Request::GetBlock { id: offline_block.id }).await.unwrap());
+    assert_eq!(synced_offline.settings.name, "Offline Note");
+
+    drop(client_a2);
+    drop(client_b);
+    daemon_a2.stop_gracefully().await;
+    daemon_b.stop_gracefully().await;
+}

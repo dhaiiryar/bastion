@@ -101,6 +101,23 @@ data class AppPreferencesEntity(
     val deviceOwnerLockTaskEnabled: Boolean = false,
     val deviceOwnerLockTaskAllowlistCsv: String = "",
     val deviceOwnerSuspendedPackagesCsv: String = "",
+    val syncEnabled: Boolean = false,
+    val syncDeviceId: String = "",
+    val syncDeviceName: String = "Bastion Android",
+    val syncLocalRevision: Long = 0L,
+)
+
+@Entity(tableName = "sync_peers")
+data class SyncPeerEntity(
+    @PrimaryKey val peerId: String,
+    val peerName: String,
+    val endpoint: String,
+    val pskB64: String,
+    val lastSas: String,
+    val lastKnownRemoteRevision: Long,
+    val lastLocalRevisionSent: Long,
+    val lastSyncedAtSecs: Long?,
+    val createdAtSecs: Long,
 )
 
 @Dao
@@ -187,6 +204,24 @@ interface PreferencesDao {
     suspend fun upsert(entity: AppPreferencesEntity)
 }
 
+@Dao
+interface SyncPeerDao {
+    @Query("SELECT * FROM sync_peers ORDER BY peerName ASC, peerId ASC")
+    fun observeAll(): Flow<List<SyncPeerEntity>>
+
+    @Query("SELECT * FROM sync_peers ORDER BY peerName ASC, peerId ASC")
+    suspend fun getAll(): List<SyncPeerEntity>
+
+    @Query("SELECT * FROM sync_peers WHERE peerId = :peerId")
+    suspend fun getById(peerId: String): SyncPeerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SyncPeerEntity)
+
+    @Query("DELETE FROM sync_peers WHERE peerId = :peerId")
+    suspend fun deleteById(peerId: String)
+}
+
 @Database(
     entities = [
         BlockEntity::class,
@@ -195,8 +230,9 @@ interface PreferencesDao {
         FiredReminderEntity::class,
         FiredAllowanceWarningEntity::class,
         AppPreferencesEntity::class,
+        SyncPeerEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class BastionDatabase : RoomDatabase() {
@@ -205,6 +241,7 @@ abstract class BastionDatabase : RoomDatabase() {
     abstract fun clockAnchorDao(): ClockAnchorDao
     abstract fun reminderDao(): ReminderDao
     abstract fun preferencesDao(): PreferencesDao
+    abstract fun syncPeerDao(): SyncPeerDao
 
     companion object {
         private const val DB_NAME = "bastion_local.db"
@@ -247,15 +284,40 @@ abstract class BastionDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds opt-in LAN sync preferences and paired peer table without disturbing blocks, locks, or clock anchors. */
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN syncEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN syncDeviceId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN syncDeviceName TEXT NOT NULL DEFAULT 'Bastion Android'")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN syncLocalRevision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_peers (
+                        peerId TEXT NOT NULL PRIMARY KEY,
+                        peerName TEXT NOT NULL,
+                        endpoint TEXT NOT NULL,
+                        pskB64 TEXT NOT NULL,
+                        lastSas TEXT NOT NULL,
+                        lastKnownRemoteRevision INTEGER NOT NULL,
+                        lastLocalRevisionSent INTEGER NOT NULL,
+                        lastSyncedAtSecs INTEGER,
+                        createdAtSecs INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun create(context: Context): BastionDatabase =
             Room.databaseBuilder(context.applicationContext, BastionDatabase::class.java, DB_NAME)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
 
         fun createInMemory(context: Context): BastionDatabase =
             Room.inMemoryDatabaseBuilder(context.applicationContext, BastionDatabase::class.java)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .allowMainThreadQueries()
                 .build()
     }
