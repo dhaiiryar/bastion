@@ -6,7 +6,7 @@ By contributing, you agree that your contributions will be licensed under the GN
 
 ## Prerequisites
 
-- **Rust**: Stable Rust toolchain with `rustfmt` and `clippy` (MSRV `1.90`, edition `2024`).
+- **Rust**: Toolchain pinned to `1.99.1` by `rust-toolchain.toml` with `rustfmt` and `clippy` (MSRV `1.90`, edition `2024`).
 - **Node.js & pnpm** (for the browser extension): Node.js `22` and `pnpm` `12`.
 
 ## Repository Layout
