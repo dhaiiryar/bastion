@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bastion_core::{
-    AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, FrozenError, FrozenMode,
-    FrozenSession, Lock, LockError, Mode, PolicySnapshot, Proof, RefillPeriod, RuntimeBlockState, UsageKind,
-    check_change, evaluate_break, format_local_date, format_local_week_key, format_session_key, normalize_app_target,
-    normalize_site_target, rules::normalize_host, validate_date, validate_usage_duration,
+    AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, DuplicateStrategy, ExportSource,
+    FrozenError, FrozenMode, FrozenSession, ImportItemAction, ImportMode, Lock, LockError, Mode, PolicySnapshot, Proof,
+    RefillPeriod, RuntimeBlockState, UsageKind, check_change, evaluate_break, export_blocks, format_local_date,
+    format_local_week_key, format_session_key, normalize_app_target, normalize_site_target, parse_and_migrate_export,
+    plan_import, rules::normalize_host, validate_date, validate_usage_duration,
 };
 use bastion_ipc::{
     ApiError, AppAllowanceTrackingMode, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION,
@@ -728,6 +729,13 @@ impl DaemonState {
             Request::GetAllowances => Ok((self.handle_get_allowances(), false)),
             Request::GetBreaks => Ok((self.handle_get_breaks(), false)),
             Request::SkipBreak { id } => self.handle_skip_break(id).map(|r| (r, true)),
+            Request::ExportBlocks { source } => Ok((self.handle_export_blocks(source), false)),
+            Request::PreviewImportBlocks { json, mode, duplicate_strategy } => {
+                self.handle_preview_import_blocks(&json, mode, duplicate_strategy).map(|r| (r, false))
+            }
+            Request::ImportBlocks { json, mode, duplicate_strategy } => {
+                self.handle_import_blocks(&json, mode, duplicate_strategy)
+            }
         }
     }
 
@@ -1443,6 +1451,166 @@ impl DaemonState {
         self.break_anchors.insert(id, now);
         let status = self.break_status_for(&block, now).expect("checked breaks is Some");
         Ok(Response::BreakStatus(status))
+    }
+
+    fn handle_export_blocks(&self, source: Option<ExportSource>) -> Response {
+        let blocks: Vec<Block> = self.blocks.values().cloned().collect();
+        let envelope = export_blocks(&blocks, Some(self.clock.effective_now()), source.or(Some(ExportSource::Desktop)));
+        Response::ExportedBlocks { envelope }
+    }
+
+    fn handle_preview_import_blocks(
+        &self,
+        raw_json: &str,
+        mode: ImportMode,
+        duplicate_strategy: DuplicateStrategy,
+    ) -> Result<Response, ApiError> {
+        let envelope =
+            parse_and_migrate_export(raw_json).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let ctx = self.now_context();
+        let plan = plan_import(&existing, &envelope, mode, duplicate_strategy, &ctx, Uuid::new_v4);
+        Ok(Response::ImportPreview(plan.preview))
+    }
+
+    #[expect(clippy::too_many_lines, reason = "builds and commits atomic import batch with allowance carryover")]
+    fn handle_import_blocks(
+        &mut self,
+        raw_json: &str,
+        mode: ImportMode,
+        duplicate_strategy: DuplicateStrategy,
+    ) -> Result<(Response, bool), ApiError> {
+        let envelope =
+            parse_and_migrate_export(raw_json).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let plan = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            plan_import(&existing, &envelope, mode, duplicate_strategy, &ctx, Uuid::new_v4)
+        };
+        if !plan.preview.can_apply {
+            let reasons: Vec<String> = plan
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    ImportItemAction::Reject { name, reason, .. } => Some(format!("{name}: {reason}")),
+                    _ => None,
+                })
+                .collect();
+            return Err(ApiError::InvalidInput {
+                message: format!("import rejected ({} blocked): {}", plan.preview.rejected_count, reasons.join("; ")),
+            });
+        }
+
+        let mut batch = crate::store::BlockMutationBatch::default();
+        let mut effective_blocks: HashMap<BlockId, Block> = self.blocks.clone();
+        let mut planned_break_anchors = self.break_anchors.clone();
+        let mut planned_sessions = self.allowance_sessions.clone();
+        let mut daily_usage_deltas: Vec<(BlockId, u32)> = Vec::new();
+        let today = format_local_date(local);
+        let week_key = format_local_week_key(local);
+
+        for action in &plan.actions {
+            match action {
+                ImportItemAction::Create { block }
+                | ImportItemAction::Update { block }
+                | ImportItemAction::Rename { block } => {
+                    let id = block.id;
+                    let prev_block = effective_blocks.get(&id).cloned();
+
+                    // Carry over accumulated usage when switching refill periods so imports cannot reset usage.
+                    if let Some(current) = &prev_block
+                        && let (Some(old_allowance), Some(new_allowance)) =
+                            (current.settings.allowance, block.settings.allowance)
+                        && old_allowance.refill_period != new_allowance.refill_period
+                        && (new_allowance.refill_period != RefillPeriod::PerBlockSession || block.is_active(local))
+                    {
+                        let old_used = self.allowance_used_for(current, now, local);
+                        if new_allowance.refill_period == RefillPeriod::PerBlockSession
+                            && block.is_active(local)
+                            && !planned_sessions.contains_key(&id)
+                        {
+                            batch.allowance_session_upserts.push((id, now));
+                            planned_sessions.insert(id, now);
+                        }
+                        if old_used > 0 {
+                            let new_used = self.allowance_used_for(block, now, local);
+                            if new_used < old_used {
+                                let delta = old_used - new_used;
+                                match new_allowance.refill_period {
+                                    RefillPeriod::Daily => {
+                                        batch.allowance_usage_adds.push((id, today.clone(), delta));
+                                        daily_usage_deltas.push((id, delta));
+                                    }
+                                    RefillPeriod::Weekly => {
+                                        batch.allowance_usage_adds.push((id, week_key.clone(), delta));
+                                    }
+                                    RefillPeriod::RollingWindow { .. } => {
+                                        batch.rolling_allowance_events.push((id, now, delta));
+                                    }
+                                    RefillPeriod::PerBlockSession => {
+                                        let started_at = planned_sessions.get(&id).copied().unwrap_or(now);
+                                        batch.allowance_usage_adds.push((id, format_session_key(started_at), delta));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let prev_breaks = prev_block.as_ref().and_then(|b| b.settings.breaks);
+                    if block.settings.breaks.is_some() {
+                        if prev_breaks != block.settings.breaks || !planned_break_anchors.contains_key(&id) {
+                            batch.break_anchor_upserts.push((id, now));
+                            planned_break_anchors.insert(id, now);
+                        }
+                    } else if planned_break_anchors.remove(&id).is_some() {
+                        batch.break_anchor_deletes.push(id);
+                    }
+
+                    let needs_session =
+                        block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                            && block.is_active(local);
+                    if needs_session {
+                        if let std::collections::hash_map::Entry::Vacant(e) = planned_sessions.entry(id) {
+                            batch.allowance_session_upserts.push((id, now));
+                            e.insert(now);
+                        }
+                    } else if planned_sessions.remove(&id).is_some() {
+                        batch.allowance_session_deletes.push(id);
+                    }
+
+                    effective_blocks.insert(id, block.clone());
+                    batch.upserts.push(block.clone());
+                }
+                ImportItemAction::Delete { block_id } => {
+                    batch.deletes.push(*block_id);
+                    effective_blocks.remove(block_id);
+                    planned_break_anchors.remove(block_id);
+                    planned_sessions.remove(block_id);
+                }
+                ImportItemAction::Skip { .. } | ImportItemAction::Reject { .. } => {}
+            }
+        }
+
+        let mutated = !batch.upserts.is_empty() || !batch.deletes.is_empty();
+        if mutated {
+            self.store.apply_block_mutations(&batch).map_err(|e| ApiError::Internal { message: e.to_string() })?;
+            self.blocks = effective_blocks;
+            self.break_anchors = planned_break_anchors;
+            self.allowance_sessions = planned_sessions;
+            if self.allowance_date == today {
+                for (id, delta) in daily_usage_deltas {
+                    let entry = self.allowance_usage.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(delta);
+                }
+            }
+            for id in &batch.deletes {
+                self.challenges.retain(|_, c| c.block_id != *id);
+            }
+        }
+
+        Ok((Response::ImportApplied { preview: plan.preview }, mutated))
     }
 
     fn handle_list_blocks(&self) -> Response {

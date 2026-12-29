@@ -5,7 +5,8 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Upper bound on a single JSON line to prevent unbounded memory allocation.
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Sized to carry JSON-escaped 5 MiB block export/import payloads comfortably.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpcError {

@@ -219,6 +219,14 @@ class MainActivity : ComponentActivity() {
                                 onOpenNetworkSettings = { openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS) },
                                 onOpenBatterySettings = { openSettingsSafe(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) },
                                 onOpenVpnSettings = { openSettingsSafe(Settings.ACTION_VPN_SETTINGS) },
+                                onExportBlocks = { app.repository.exportBlocks() },
+                                onPreviewImport = { raw, mode, strategy ->
+                                    app.repository.previewImport(raw, mode, strategy)
+                                },
+                                onApplyImport = { raw, mode, strategy ->
+                                    app.repository.applyImport(raw, mode, strategy)
+                                },
+                                onBlocksImported = { refreshToken += 1 },
                             )
                         }
                     }

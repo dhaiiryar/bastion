@@ -169,3 +169,64 @@ fun summarizeSchedule(schedule: CoreSchedule): String = when {
     schedule.slots.size <= 2 -> schedule.slots.joinToString(", ") { it.formatLabel() }
     else -> "${schedule.slots.first().formatLabel()} +${schedule.slots.size - 1} more"
 }
+
+/** Mode controlling how imported blocks combine with existing blocks. */
+enum class ImportMode(val wireValue: String, val label: String) {
+    MERGE("merge", "Merge"),
+    REPLACE("replace", "Replace"),
+}
+
+/** Strategy for imported blocks matching an existing block by ID or unique name. */
+enum class DuplicateStrategy(val wireValue: String, val label: String) {
+    SKIP("skip", "Skip"),
+    UPDATE("update", "Update"),
+    RENAME("rename", "Keep both"),
+}
+
+@Serializable
+data class ImportItemSummary(
+    val action: String,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("existing_id") val existingId: String? = null,
+    val name: String,
+    @SerialName("target_name") val targetName: String? = null,
+    @SerialName("web_rule_count") val webRuleCount: Int = 0,
+    @SerialName("app_rule_count") val appRuleCount: Int = 0,
+    @SerialName("lock_label") val lockLabel: String = "Unlocked",
+    val reason: String? = null,
+    val warning: String? = null,
+)
+
+@Serializable
+data class ImportPreview(
+    val mode: String,
+    @SerialName("duplicate_strategy") val duplicateStrategy: String,
+    @SerialName("total_in_file") val totalInFile: Int,
+    @SerialName("create_count") val createCount: Int,
+    @SerialName("update_count") val updateCount: Int,
+    @SerialName("rename_count") val renameCount: Int,
+    @SerialName("skip_count") val skipCount: Int,
+    @SerialName("delete_count") val deleteCount: Int,
+    @SerialName("rejected_count") val rejectedCount: Int,
+    @SerialName("can_apply") val canApply: Boolean,
+    val warnings: List<String> = emptyList(),
+    val items: List<ImportItemSummary> = emptyList(),
+)
+
+@Serializable
+data class ImportItemActionDto(
+    val kind: String,
+    val block: CoreBlock? = null,
+    @SerialName("block_id") val blockId: String? = null,
+    @SerialName("existing_id") val existingId: String? = null,
+    val name: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class ImportPlanDto(
+    val preview: ImportPreview,
+    val actions: List<ImportItemActionDto> = emptyList(),
+)
+
+const val MAX_IMPORT_JSON_BYTES = 5 * 1024 * 1024

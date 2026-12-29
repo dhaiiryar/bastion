@@ -1,5 +1,7 @@
 package app.bastion.mobile.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
@@ -29,14 +32,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BuildConfig
 import app.bastion.mobile.core.CidrRouting
+import app.bastion.mobile.core.DuplicateStrategy
+import app.bastion.mobile.core.ExportImportSupport
+import app.bastion.mobile.core.ImportMode
+import app.bastion.mobile.core.ImportPreview
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
+import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.ui.components.MetricPair
 import app.bastion.mobile.ui.components.PageHeader
@@ -66,8 +75,19 @@ fun SettingsScreen(
     onOpenNetworkSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
+    onExportBlocks: suspend () -> Result<Pair<String, Int>> = {
+        Result.failure(UnsupportedOperationException("Export is unavailable."))
+    },
+    onPreviewImport: suspend (String, ImportMode, DuplicateStrategy) -> Result<ImportPreview> = { _, _, _ ->
+        Result.failure(UnsupportedOperationException("Import is unavailable."))
+    },
+    onApplyImport: suspend (String, ImportMode, DuplicateStrategy) -> Result<ImportPreview> = { _, _, _ ->
+        Result.failure(UnsupportedOperationException("Import is unavailable."))
+    },
+    onBlocksImported: () -> Unit = {},
 ) {
     val p = LocalBastionPalette.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var leadInput by remember(prefs.reminderLeadMinutes) { mutableStateOf(prefs.reminderLeadMinutes.toString()) }
     var leadError by remember { mutableStateOf<String?>(null) }
@@ -76,6 +96,94 @@ fun SettingsScreen(
     var showDiagnostics by remember { mutableStateOf(false) }
     var diagOutput by remember { mutableStateOf<String?>(null) }
     var diagRunning by remember { mutableStateOf(false) }
+
+    var transferBusy by remember { mutableStateOf(false) }
+    var transferStatus by remember { mutableStateOf<String?>(null) }
+    var transferError by remember { mutableStateOf<String?>(null) }
+    var importJson by remember { mutableStateOf<String?>(null) }
+    var importMode by remember { mutableStateOf(ImportMode.MERGE) }
+    var duplicateStrategy by remember { mutableStateOf(DuplicateStrategy.SKIP) }
+    var importPreview by remember { mutableStateOf<ImportPreview?>(null) }
+
+    fun refreshPreview(raw: String, mode: ImportMode, strategy: DuplicateStrategy) {
+        scope.launch {
+            transferBusy = true
+            transferError = null
+            onPreviewImport(raw, mode, strategy)
+                .onSuccess { preview ->
+                    importPreview = preview
+                    transferError = null
+                }
+                .onFailure { err ->
+                    importPreview = null
+                    transferError = ExportImportSupport.formatErrorMessage(err)
+                }
+            transferBusy = false
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            transferBusy = true
+            transferStatus = null
+            transferError = null
+            onExportBlocks()
+                .onSuccess { (payload, count) ->
+                    val writeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val stream = context.contentResolver.openOutputStream(uri, "wt")
+                                ?: error("Could not open destination file for writing.")
+                            stream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                        }
+                    }
+                    writeRes
+                        .onSuccess { transferStatus = "Exported ${pluralize(count, "block")}." }
+                        .onFailure { err -> transferError = ExportImportSupport.formatErrorMessage(err) }
+                }
+                .onFailure { err -> transferError = ExportImportSupport.formatErrorMessage(err) }
+            transferBusy = false
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            transferBusy = true
+            transferStatus = null
+            transferError = null
+            importPreview = null
+            val readRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = context.contentResolver.openInputStream(uri)
+                        ?: error("Could not open selected file.")
+                    stream.use { ExportImportSupport.readBoundedUtf8(it).getOrThrow() }
+                }
+            }
+            readRes
+                .onSuccess { raw ->
+                    importJson = raw
+                    onPreviewImport(raw, importMode, duplicateStrategy)
+                        .onSuccess { preview ->
+                            importPreview = preview
+                            transferError = null
+                        }
+                        .onFailure { err ->
+                            importPreview = null
+                            transferError = ExportImportSupport.formatErrorMessage(err)
+                        }
+                }
+                .onFailure { err ->
+                    importJson = null
+                    transferError = ExportImportSupport.formatErrorMessage(err)
+                }
+            transferBusy = false
+        }
+    }
 
     val activeTheme = BastionThemePreset.fromId(prefs.themeId)
     val activeScale = BastionUiScale.fromId(prefs.uiScaleId)
@@ -282,6 +390,165 @@ fun SettingsScreen(
             }
             OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.fillMaxWidth()) {
                 Text("Battery optimization settings")
+            }
+        }
+
+        // Block backup and transfer via Android SAF
+        SectionLabel("Backup and transfer")
+        SurfaceCard {
+            Text(
+                text = "Share blocks between desktop Bastion and Android as versioned JSON. Password hashes and device boot IDs are stripped on export.",
+                color = p.textMuted,
+                fontSize = 12.sp,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { exportLauncher.launch("bastion-blocks.json") },
+                    enabled = !transferBusy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Export JSON")
+                }
+                OutlinedButton(
+                    onClick = {
+                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    },
+                    enabled = !transferBusy,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Import JSON")
+                }
+            }
+            transferStatus?.let { Text(it, color = p.ok, fontSize = 12.sp) }
+            transferError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
+
+            val activePreview = importPreview
+            val rawForImport = importJson
+            if (activePreview != null && rawForImport != null) {
+                HorizontalDivider(color = p.border)
+                Text("Mode", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ImportMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = importMode == mode,
+                            enabled = !transferBusy,
+                            onClick = {
+                                if (importMode != mode && !transferBusy) {
+                                    importMode = mode
+                                    refreshPreview(rawForImport, mode, duplicateStrategy)
+                                }
+                            },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+                Text("Duplicates", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DuplicateStrategy.entries.forEach { strategy ->
+                        FilterChip(
+                            selected = duplicateStrategy == strategy,
+                            enabled = !transferBusy,
+                            onClick = {
+                                if (duplicateStrategy != strategy && !transferBusy) {
+                                    duplicateStrategy = strategy
+                                    refreshPreview(rawForImport, importMode, strategy)
+                                }
+                            },
+                            label = { Text(strategy.label) },
+                        )
+                    }
+                }
+                Text(
+                    text = ExportImportSupport.formatPreviewCounts(activePreview),
+                    color = if (activePreview.canApply) p.textPrimary else p.danger,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    activePreview.items.forEach { item ->
+                        val badgeColor = when (item.action) {
+                            "create" -> p.ok
+                            "update", "rename" -> p.accent
+                            "delete" -> p.warn
+                            "reject" -> p.danger
+                            else -> p.textMuted
+                        }
+                        val displayName = if (!item.targetName.isNullOrBlank() && item.targetName != item.name) {
+                            "${item.name} -> ${item.targetName}"
+                        } else {
+                            item.name
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PillBadge(text = ExportImportSupport.actionLabel(item.action), color = badgeColor)
+                                Text(
+                                    text = displayName,
+                                    color = p.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Text(
+                                text = "${pluralize(item.webRuleCount, "site")} · ${pluralize(item.appRuleCount, "app")} · ${item.lockLabel}",
+                                color = p.textMuted,
+                                fontSize = 11.sp,
+                            )
+                            item.reason?.let {
+                                Text(
+                                    text = it,
+                                    color = if (item.action == "reject") p.danger else p.textMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            item.warning?.let {
+                                Text(text = it, color = p.warn, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = {
+                            importPreview = null
+                            importJson = null
+                            transferError = null
+                        },
+                        enabled = !transferBusy,
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                transferBusy = true
+                                transferError = null
+                                onApplyImport(rawForImport, importMode, duplicateStrategy)
+                                    .onSuccess { applied ->
+                                        transferStatus = ExportImportSupport.formatAppliedSummary(applied)
+                                        importPreview = null
+                                        importJson = null
+                                        onBlocksImported()
+                                    }
+                                    .onFailure { err ->
+                                        transferError = ExportImportSupport.formatErrorMessage(err)
+                                    }
+                                transferBusy = false
+                            }
+                        },
+                        enabled = activePreview.canApply && !transferBusy,
+                    ) {
+                        Text("Apply import")
+                    }
+                }
             }
         }
 

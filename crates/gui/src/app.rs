@@ -10,7 +10,8 @@ use bastion_core::lock::{MAX_RANDOM_TEXT_LEN, MIN_RANDOM_TEXT_LEN};
 use bastion_core::stats::MAX_DAILY_SECS;
 use bastion_core::{
     AllowanceStatus, AppRule, BlockId, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport,
-    FrozenMode, MAX_WEEKLY_SECS, Mode, RefillPeriod, Schedule, WebRule, format_local_date, validate_date,
+    DuplicateStrategy, FrozenMode, ImportMode, ImportPreview, MAX_WEEKLY_SECS, Mode, RefillPeriod, Schedule, WebRule,
+    format_local_date, validate_date,
 };
 use bastion_ipc::{
     BlockInfo, BrowserExtensionPrompt, BrowserKind, ClientProof, FrozenStatus, LockInfo, LockSpec, Request, Response,
@@ -1075,6 +1076,53 @@ pub enum Message {
     SelectBlockReminderLead(u32),
     BlockReminderLeadInputChanged(String),
     BlockReminderLeadSubmitted,
+
+    TransferExportPathChanged(String),
+    TransferExportPressed,
+    TransferExportCompleted(Result<String, String>),
+    TransferImportPathChanged(String),
+    TransferImportModeSelected(ImportMode),
+    TransferDuplicateSelected(DuplicateStrategy),
+    TransferPreviewPressed,
+    TransferPreviewCompleted { seq: u64, raw_json: String, result: Result<ImportPreview, String> },
+    TransferApplyPressed,
+    TransferApplyCompleted(Result<ImportPreview, String>),
+    TransferCancelPreview,
+}
+
+/// Maximum export JSON file size accepted by `bastion-gui` (5 MiB).
+const MAX_IMPORT_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// State for JSON block export and import controls in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferState {
+    pub export_path: String,
+    pub import_path: String,
+    pub import_mode: ImportMode,
+    pub duplicate_strategy: DuplicateStrategy,
+    pub import_json_cache: Option<String>,
+    pub preview: Option<ImportPreview>,
+    pub preview_seq: u64,
+    pub busy: bool,
+    pub status_message: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for TransferState {
+    fn default() -> Self {
+        Self {
+            export_path: "bastion-blocks.json".to_owned(),
+            import_path: String::new(),
+            import_mode: ImportMode::Merge,
+            duplicate_strategy: DuplicateStrategy::Skip,
+            import_json_cache: None,
+            preview: None,
+            preview_seq: 0,
+            busy: false,
+            status_message: None,
+            error: None,
+        }
+    }
 }
 
 /// Root `iced::daemon` application state for `bastion-gui`.
@@ -1117,6 +1165,7 @@ pub struct BastionApp {
     pub reminder_timezone: TimeZone,
     pub block_reminder_lead_input: String,
     pub block_reminder_lead_error: Option<String>,
+    pub transfer: TransferState,
     extension_dismissed: BTreeSet<ExtensionEpisodeKey>,
     extension_notified: BTreeSet<ExtensionEpisodeKey>,
 }
@@ -1193,6 +1242,7 @@ impl BastionApp {
             reminder_timezone: TimeZone::system(),
             block_reminder_lead_input,
             block_reminder_lead_error: None,
+            transfer: TransferState::default(),
             extension_dismissed: BTreeSet::new(),
             extension_notified: BTreeSet::new(),
         };
@@ -1539,8 +1589,212 @@ impl BastionApp {
             | Message::FrozenCancelSessionPressed
             | Message::FrozenCompleted(_) => self.handle_frozen_message(message),
 
+            Message::TransferExportPathChanged(_)
+            | Message::TransferExportPressed
+            | Message::TransferExportCompleted(_)
+            | Message::TransferImportPathChanged(_)
+            | Message::TransferImportModeSelected(_)
+            | Message::TransferDuplicateSelected(_)
+            | Message::TransferPreviewPressed
+            | Message::TransferPreviewCompleted { .. }
+            | Message::TransferApplyPressed
+            | Message::TransferApplyCompleted(_)
+            | Message::TransferCancelPreview => self.handle_transfer_message(message),
+
             _ => Task::none(),
         }
+    }
+
+    #[expect(clippy::too_many_lines, reason = "flat dispatch over export/import messages")]
+    fn handle_transfer_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TransferExportPathChanged(path) => {
+                self.transfer.export_path = path;
+                self.transfer.error = None;
+                self.transfer.status_message = None;
+                Task::none()
+            }
+            Message::TransferExportPressed => {
+                let target = self.transfer.export_path.trim().to_owned();
+                if target.is_empty() {
+                    self.transfer.error = Some("Enter a destination JSON file path.".to_owned());
+                    return Task::none();
+                }
+                self.transfer.busy = true;
+                self.transfer.error = None;
+                self.transfer.status_message = None;
+                let socket = self.socket_path.clone();
+                Task::perform(
+                    async move {
+                        let envelope = ipc_client::export_blocks(&socket).await?;
+                        let text = serde_json::to_string_pretty(&envelope)
+                            .map_err(|e| format!("Failed to serialize export: {e}"))?;
+                        std::fs::write(&target, format!("{text}\n"))
+                            .map_err(|e| format!("Failed to write `{target}`: {e}"))?;
+                        Ok(format!("Exported {} block(s) to {target}.", envelope.blocks.len()))
+                    },
+                    Message::TransferExportCompleted,
+                )
+            }
+            Message::TransferExportCompleted(result) => {
+                self.transfer.busy = false;
+                match result {
+                    Ok(msg) => {
+                        self.transfer.status_message = Some(msg.clone());
+                        self.set_banner(BannerKind::Success, msg)
+                    }
+                    Err(err) => {
+                        self.transfer.error = Some(err.clone());
+                        self.set_banner(BannerKind::Error, err)
+                    }
+                }
+            }
+            Message::TransferImportPathChanged(path) => {
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+                self.transfer.import_path = path;
+                self.transfer.import_json_cache = None;
+                self.transfer.preview = None;
+                self.transfer.error = None;
+                self.transfer.status_message = None;
+                Task::none()
+            }
+            Message::TransferImportModeSelected(mode) => {
+                self.transfer.import_mode = mode;
+                self.rerun_transfer_preview_if_loaded()
+            }
+            Message::TransferDuplicateSelected(strategy) => {
+                self.transfer.duplicate_strategy = strategy;
+                self.rerun_transfer_preview_if_loaded()
+            }
+            Message::TransferPreviewPressed => {
+                let source = self.transfer.import_path.trim().to_owned();
+                if source.is_empty() {
+                    self.transfer.error = Some("Enter a JSON export file path to import.".to_owned());
+                    return Task::none();
+                }
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+                let seq = self.transfer.preview_seq;
+                self.transfer.busy = true;
+                self.transfer.error = None;
+                self.transfer.status_message = None;
+                let socket = self.socket_path.clone();
+                let mode = self.transfer.import_mode;
+                let strategy = self.transfer.duplicate_strategy;
+                Task::perform(
+                    async move {
+                        let meta = std::fs::metadata(&source)
+                            .map_err(|e| (String::new(), format!("Failed to read `{source}`: {e}")))?;
+                        if meta.len() > MAX_IMPORT_FILE_BYTES {
+                            return Err((String::new(), "Export file exceeds the 5 MiB size limit.".to_owned()));
+                        }
+                        let raw_json = std::fs::read_to_string(&source)
+                            .map_err(|e| (String::new(), format!("Failed to read `{source}`: {e}")))?;
+                        let preview = ipc_client::preview_import_blocks(&socket, raw_json.clone(), mode, strategy)
+                            .await
+                            .map_err(|e| (raw_json.clone(), e))?;
+                        Ok((raw_json, preview))
+                    },
+                    move |res| match res {
+                        Ok((raw_json, preview)) => {
+                            Message::TransferPreviewCompleted { seq, raw_json, result: Ok(preview) }
+                        }
+                        Err((raw_json, err)) => Message::TransferPreviewCompleted { seq, raw_json, result: Err(err) },
+                    },
+                )
+            }
+            Message::TransferPreviewCompleted { seq, raw_json, result } => {
+                if seq != self.transfer.preview_seq {
+                    return Task::none();
+                }
+                self.transfer.busy = false;
+                match result {
+                    Ok(preview) => {
+                        self.transfer.import_json_cache = Some(raw_json);
+                        self.transfer.preview = Some(preview);
+                        self.transfer.error = None;
+                    }
+                    Err(err) => {
+                        self.transfer.import_json_cache = (!raw_json.is_empty()).then_some(raw_json);
+                        self.transfer.preview = None;
+                        self.transfer.error = Some(err);
+                    }
+                }
+                Task::none()
+            }
+            Message::TransferApplyPressed => {
+                let Some(raw_json) = self.transfer.import_json_cache.clone() else {
+                    self.transfer.error = Some("Preview an import file first.".to_owned());
+                    return Task::none();
+                };
+                if self.transfer.preview.as_ref().is_none_or(|p| !p.can_apply) {
+                    self.transfer.error =
+                        Some("Import is blocked by lock protection; resolve rejected blocks first.".to_owned());
+                    return Task::none();
+                }
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+                self.transfer.busy = true;
+                self.transfer.error = None;
+                let socket = self.socket_path.clone();
+                let mode = self.transfer.import_mode;
+                let strategy = self.transfer.duplicate_strategy;
+                Task::perform(
+                    async move { ipc_client::import_blocks(&socket, raw_json, mode, strategy).await },
+                    Message::TransferApplyCompleted,
+                )
+            }
+            Message::TransferApplyCompleted(result) => {
+                self.transfer.busy = false;
+                match result {
+                    Ok(preview) => {
+                        let summary = format!(
+                            "Imported blocks: {} created, {} updated, {} renamed, {} skipped, {} deleted.",
+                            preview.create_count,
+                            preview.update_count,
+                            preview.rename_count,
+                            preview.skip_count,
+                            preview.delete_count
+                        );
+                        self.transfer.preview = None;
+                        self.transfer.import_json_cache = None;
+                        self.transfer.status_message = Some(summary.clone());
+                        Task::batch([self.fetch_snapshot_task(), self.set_banner(BannerKind::Success, summary)])
+                    }
+                    Err(err) => {
+                        self.transfer.error = Some(err.clone());
+                        self.set_banner(BannerKind::Error, err)
+                    }
+                }
+            }
+            Message::TransferCancelPreview => {
+                self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+                self.transfer.preview = None;
+                self.transfer.import_json_cache = None;
+                self.transfer.error = None;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn rerun_transfer_preview_if_loaded(&mut self) -> Task<Message> {
+        let Some(raw_json) = self.transfer.import_json_cache.clone() else {
+            self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+            return Task::none();
+        };
+        self.transfer.preview_seq = self.transfer.preview_seq.wrapping_add(1);
+        let seq = self.transfer.preview_seq;
+        self.transfer.busy = true;
+        self.transfer.error = None;
+        let socket = self.socket_path.clone();
+        let mode = self.transfer.import_mode;
+        let strategy = self.transfer.duplicate_strategy;
+        Task::perform(
+            async move {
+                let result = ipc_client::preview_import_blocks(&socket, raw_json.clone(), mode, strategy).await;
+                (raw_json, result)
+            },
+            move |(raw_json, result)| Message::TransferPreviewCompleted { seq, raw_json, result },
+        )
     }
 
     /// Renders the view for `window`.
@@ -2897,6 +3151,7 @@ mod tests {
             reminder_timezone: TimeZone::fixed(jiff::tz::offset(0)),
             block_reminder_lead_input: "5".to_owned(),
             block_reminder_lead_error: None,
+            transfer: TransferState::default(),
             extension_dismissed: BTreeSet::new(),
             extension_notified: BTreeSet::new(),
         }
@@ -4536,5 +4791,62 @@ mod tests {
         assert_eq!(next.len(), 2, "one notification per browser episode");
         assert_eq!(next[1].1, "Bastion: re-enable the extension in Firefox");
         assert_eq!(app.collect_extension_notifications(), Vec::new());
+    }
+
+    #[test]
+    fn transfer_apply_is_blocked_when_preview_cannot_apply() {
+        let mut app = test_app();
+        app.transfer.import_json_cache = Some(r#"{"format":"bastion.blocks","version":1,"blocks":[]}"#.to_owned());
+        app.transfer.preview = Some(ImportPreview {
+            mode: ImportMode::Replace,
+            duplicate_strategy: DuplicateStrategy::Skip,
+            total_in_file: 0,
+            create_count: 0,
+            update_count: 0,
+            rename_count: 0,
+            skip_count: 0,
+            delete_count: 0,
+            rejected_count: 1,
+            can_apply: false,
+            warnings: Vec::new(),
+            items: Vec::new(),
+        });
+
+        let _ = app.update(Message::TransferApplyPressed);
+        assert!(!app.transfer.busy);
+        assert!(app.transfer.error.as_deref().is_some_and(|m| m.contains("lock protection")));
+
+        let _ = app.update(Message::TransferCancelPreview);
+        assert!(app.transfer.preview.is_none());
+        assert!(app.transfer.import_json_cache.is_none());
+        assert!(app.transfer.error.is_none());
+    }
+
+    #[test]
+    fn stale_transfer_preview_response_is_ignored_after_edit() {
+        let mut app = test_app();
+        app.transfer.preview_seq = 2;
+        let stale_preview = ImportPreview {
+            mode: ImportMode::Merge,
+            duplicate_strategy: DuplicateStrategy::Skip,
+            total_in_file: 1,
+            create_count: 1,
+            update_count: 0,
+            rename_count: 0,
+            skip_count: 0,
+            delete_count: 0,
+            rejected_count: 0,
+            can_apply: true,
+            warnings: Vec::new(),
+            items: Vec::new(),
+        };
+
+        let _ = app.update(Message::TransferPreviewCompleted {
+            seq: 1,
+            raw_json: r#"{"format":"bastion.blocks","version":1,"blocks":[]}"#.to_owned(),
+            result: Ok(stale_preview),
+        });
+        assert!(app.transfer.preview.is_none());
+        assert!(app.transfer.import_json_cache.is_none());
     }
 }

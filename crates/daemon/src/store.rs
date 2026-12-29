@@ -86,6 +86,19 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Atomic SQLite write batch for block imports.
+#[derive(Debug, Default)]
+pub struct BlockMutationBatch {
+    pub upserts: Vec<Block>,
+    pub deletes: Vec<BlockId>,
+    pub break_anchor_upserts: Vec<(BlockId, Timestamp)>,
+    pub break_anchor_deletes: Vec<BlockId>,
+    pub allowance_session_upserts: Vec<(BlockId, Timestamp)>,
+    pub allowance_session_deletes: Vec<BlockId>,
+    pub allowance_usage_adds: Vec<(BlockId, String, u32)>,
+    pub rolling_allowance_events: Vec<(BlockId, Timestamp, u32)>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent()
@@ -361,6 +374,86 @@ impl Store {
             .execute("DELETE FROM blocks WHERE id = ?1", params![id.to_string()])
             .context("failed to delete block")?;
         Ok(changed > 0)
+    }
+
+    /// Atomically applies block upserts, deletions, anchors, sessions, and allowance carryovers in one transaction.
+    pub fn apply_block_mutations(&self, batch: &BlockMutationBatch) -> Result<()> {
+        let tx = self.conn.unchecked_transaction().context("failed to begin import transaction")?;
+        let updated_at = Timestamp::now().as_second();
+        for block in &batch.upserts {
+            let id = block.id.to_string();
+            let data = serde_json::to_string(block).context("failed to serialise imported block")?;
+            tx.execute(
+                "INSERT INTO blocks (id, data, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                params![id, data, updated_at],
+            )
+            .context("failed to persist imported block")?;
+        }
+        for id in &batch.deletes {
+            let id_str = id.to_string();
+            tx.execute("DELETE FROM blocks WHERE id = ?1", params![id_str]).context("failed to delete block")?;
+            tx.execute("DELETE FROM break_anchors WHERE block_id = ?1", params![id_str])
+                .context("failed to delete break anchor")?;
+            tx.execute("DELETE FROM allowance_sessions WHERE block_id = ?1", params![id_str])
+                .context("failed to delete allowance session")?;
+            tx.execute("DELETE FROM allowance_usage_events WHERE block_id = ?1", params![id_str])
+                .context("failed to delete rolling allowance usage events")?;
+        }
+        for &(block_id, anchor) in &batch.break_anchor_upserts {
+            tx.execute(
+                "INSERT INTO break_anchors (block_id, anchor_secs)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(block_id) DO UPDATE SET anchor_secs = excluded.anchor_secs",
+                params![block_id.to_string(), anchor.as_second()],
+            )
+            .context("failed to persist break anchor")?;
+        }
+        for id in &batch.break_anchor_deletes {
+            tx.execute("DELETE FROM break_anchors WHERE block_id = ?1", params![id.to_string()])
+                .context("failed to delete break anchor")?;
+        }
+        for &(block_id, started_at) in &batch.allowance_session_upserts {
+            tx.execute(
+                "INSERT INTO allowance_sessions (block_id, session_start_secs)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(block_id) DO UPDATE SET session_start_secs = excluded.session_start_secs",
+                params![block_id.to_string(), started_at.as_second()],
+            )
+            .context("failed to persist allowance session")?;
+        }
+        for id in &batch.allowance_session_deletes {
+            tx.execute("DELETE FROM allowance_sessions WHERE block_id = ?1", params![id.to_string()])
+                .context("failed to delete allowance session")?;
+        }
+        for (block_id, period_key, secs) in &batch.allowance_usage_adds {
+            tx.execute(
+                "INSERT INTO allowance_usage (block_id, date, used_secs)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(block_id, date) DO UPDATE SET used_secs = used_secs + excluded.used_secs",
+                params![block_id.to_string(), period_key, i64::from(*secs)],
+            )
+            .context("failed to carry over allowance usage")?;
+        }
+        for &(block_id, recorded_at, duration_secs) in &batch.rolling_allowance_events {
+            let id_str = block_id.to_string();
+            let now_secs = recorded_at.as_second();
+            let prune_before = now_secs.saturating_sub(i64::from(MAX_WEEKLY_SECS));
+            tx.execute(
+                "INSERT INTO allowance_usage_events (block_id, recorded_at_secs, duration_secs)
+                 VALUES (?1, ?2, ?3)",
+                params![id_str, now_secs, i64::from(duration_secs)],
+            )
+            .context("failed to carry over rolling allowance event")?;
+            tx.execute(
+                "DELETE FROM allowance_usage_events WHERE block_id = ?1 AND recorded_at_secs <= ?2",
+                params![id_str, prune_before],
+            )
+            .context("failed to prune expired rolling allowance usage events")?;
+        }
+        tx.commit().context("failed to commit import transaction")?;
+        Ok(())
     }
 
     pub fn add_usage(&self, date: &str, kind: UsageKind, target: &str, secs: u32) -> Result<()> {

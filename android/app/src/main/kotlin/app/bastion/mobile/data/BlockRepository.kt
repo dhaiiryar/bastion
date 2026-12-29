@@ -1,12 +1,18 @@
 package app.bastion.mobile.data
 
 import android.content.Context
+import androidx.room.withTransaction
 import app.bastion.mobile.core.AllowanceEngine
 import app.bastion.mobile.core.ClockGuard
 import app.bastion.mobile.core.ComputedAllowanceState
 import app.bastion.mobile.core.CoreBlock
 import app.bastion.mobile.core.CoreBlockSettings
 import app.bastion.mobile.core.CoreLock
+import app.bastion.mobile.core.DuplicateStrategy
+import app.bastion.mobile.core.ImportMode
+import app.bastion.mobile.core.ImportPlanDto
+import app.bastion.mobile.core.ImportPreview
+import app.bastion.mobile.core.MAX_IMPORT_JSON_BYTES
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.ReminderPlanner
 import app.bastion.mobile.core.ReminderScheduler
@@ -15,6 +21,8 @@ import app.bastion.mobile.core.UsageBucketSample
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -29,12 +37,15 @@ import uniffi.bastion_mobile_ffi.createRestartLockJson
 import uniffi.bastion_mobile_ffi.createTimerLockJson
 import uniffi.bastion_mobile_ffi.evaluateBreakCycle
 import uniffi.bastion_mobile_ffi.evaluatePolicyActiveBlockIds
+import uniffi.bastion_mobile_ffi.exportBlocksJson
 import uniffi.bastion_mobile_ffi.inspectAndroidAppPolicy
 import uniffi.bastion_mobile_ffi.inspectDomainPolicy
 import uniffi.bastion_mobile_ffi.inspectUrlPolicy
 import uniffi.bastion_mobile_ffi.isLockEngaged
 import uniffi.bastion_mobile_ffi.localDateKey
 import uniffi.bastion_mobile_ffi.localWeekKey
+import uniffi.bastion_mobile_ffi.planImportBlocksJson
+import uniffi.bastion_mobile_ffi.previewImportBlocksJson
 import uniffi.bastion_mobile_ffi.validateBlockSettingsJson
 import java.security.SecureRandom
 import java.util.TimeZone
@@ -79,6 +90,7 @@ class BlockRepository(
         encodeDefaults = true
     }
     private val random = SecureRandom()
+    private val importMutex = Mutex()
 
     fun observePreferences(): Flow<AppPreferencesEntity> =
         db.preferencesDao().observe().map { it ?: AppPreferencesEntity() }
@@ -525,6 +537,146 @@ class BlockRepository(
         val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
         return buildString(length) {
             repeat(length) { append(alphabet[random.nextInt(alphabet.length)]) }
+        }
+    }
+
+    private fun parseStoredBlocksOrThrow(entities: List<BlockEntity>): List<CoreBlock> =
+        entities.map { entity ->
+            try {
+                json.decodeFromString<CoreBlock>(entity.json)
+            } catch (t: Throwable) {
+                throw IllegalStateException("Stored block ${entity.id} could not be parsed: ${t.message ?: t::class.java.simpleName}", t)
+            }
+        }
+
+    /** Exports all stored blocks as a versioned, secret-stripped JSON envelope. */
+    suspend fun exportBlocks(): Result<Pair<String, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clockGuard = clockGuardProvider()
+            val nowSecs = clockGuard.effectiveNowSecs()
+            val blocks = parseStoredBlocksOrThrow(db.blockDao().getAll())
+            val exported = exportBlocksJson(json.encodeToString(blocks), nowSecs)
+            exported to blocks.size
+        }
+    }
+
+    /** Validates and previews an import file against current stored blocks without mutating Room. */
+    suspend fun previewImport(
+        rawJson: String,
+        mode: ImportMode,
+        duplicateStrategy: DuplicateStrategy,
+    ): Result<ImportPreview> = withContext(Dispatchers.Default) {
+        if (rawJson.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_JSON_BYTES) {
+            return@withContext Result.failure(IllegalArgumentException("Export file exceeds the 5 MiB size limit."))
+        }
+        runCatching {
+            val clockGuard = clockGuardProvider()
+            val nowSecs = clockGuard.effectiveNowSecs()
+            val tzId = TimeZone.getDefault().id
+            val bootId = clockGuard.status().bootCount.toString()
+            val existingBlocks = parseStoredBlocksOrThrow(withContext(Dispatchers.IO) { db.blockDao().getAll() })
+            val previewRaw = previewImportBlocksJson(
+                existingBlocksJson = json.encodeToString(existingBlocks),
+                importJson = rawJson,
+                mode = mode.wireValue,
+                duplicateStrategy = duplicateStrategy.wireValue,
+                nowEpochSecs = nowSecs,
+                tzId = tzId,
+                bootId = bootId,
+            )
+            json.decodeFromString<ImportPreview>(previewRaw)
+        }
+    }
+
+    /** Atomically reads, plans, and applies a validated import plan inside one Room transaction. */
+    suspend fun applyImport(
+        rawJson: String,
+        mode: ImportMode,
+        duplicateStrategy: DuplicateStrategy,
+    ): Result<ImportPreview> = importMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (rawJson.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_JSON_BYTES) {
+                return@withContext Result.failure(IllegalArgumentException("Export file exceeds the 5 MiB size limit."))
+            }
+            val result = runCatching {
+                val clockGuard = clockGuardProvider()
+                val nowSecs = clockGuard.effectiveNowSecs()
+                val tzId = TimeZone.getDefault().id
+                val bootId = clockGuard.status().bootCount.toString()
+
+                db.withTransaction {
+                    val existingEntities = db.blockDao().getAll()
+                    val existingById = existingEntities.associateBy { it.id }
+                    val existingBlocks = parseStoredBlocksOrThrow(existingEntities)
+                    val planRaw = planImportBlocksJson(
+                        existingBlocksJson = json.encodeToString(existingBlocks),
+                        importJson = rawJson,
+                        mode = mode.wireValue,
+                        duplicateStrategy = duplicateStrategy.wireValue,
+                        nowEpochSecs = nowSecs,
+                        tzId = tzId,
+                        bootId = bootId,
+                    )
+                    val plan = json.decodeFromString<ImportPlanDto>(planRaw)
+                    if (!plan.preview.canApply) {
+                        val details = plan.actions
+                            .filter { it.kind == "reject" }
+                            .joinToString("; ") { "${it.name ?: "Block"}: ${it.reason ?: "rejected"}" }
+                        throw IllegalStateException("Import blocked by lock protection: $details")
+                    }
+
+                    for (action in plan.actions) {
+                        when (action.kind) {
+                            "create", "rename" -> {
+                                val block = action.block ?: continue
+                                db.blockDao().upsert(
+                                    BlockEntity(
+                                        id = block.id,
+                                        json = json.encodeToString(block),
+                                        createdAtSecs = nowSecs,
+                                        updatedAtSecs = nowSecs,
+                                        breakAnchorEpochSecs = if (block.settings.breaks != null) nowSecs else null,
+                                        sessionStartEpochSecs = nowSecs,
+                                    ),
+                                )
+                            }
+                            "update" -> {
+                                val block = action.block ?: continue
+                                val existing = existingById[block.id]
+                                val prevBreaks = existing?.let {
+                                    json.decodeFromString<CoreBlock>(it.json).settings.breaks
+                                }
+                                val breakAnchor = when {
+                                    block.settings.breaks == null -> null
+                                    prevBreaks != block.settings.breaks || existing?.breakAnchorEpochSecs == null -> nowSecs
+                                    else -> existing.breakAnchorEpochSecs
+                                }
+                                db.blockDao().upsert(
+                                    BlockEntity(
+                                        id = block.id,
+                                        json = json.encodeToString(block),
+                                        createdAtSecs = existing?.createdAtSecs ?: nowSecs,
+                                        updatedAtSecs = nowSecs,
+                                        breakAnchorEpochSecs = breakAnchor,
+                                        sessionStartEpochSecs = existing?.sessionStartEpochSecs ?: nowSecs,
+                                    ),
+                                )
+                            }
+                            "delete" -> {
+                                val id = action.blockId ?: continue
+                                db.blockDao().deleteById(id)
+                            }
+                        }
+                    }
+                    plan.preview
+                }
+            }
+            if (result.isSuccess) {
+                persistClockAnchor()
+                rescheduleReminders()
+                onPolicyChanged()
+            }
+            result
         }
     }
 
