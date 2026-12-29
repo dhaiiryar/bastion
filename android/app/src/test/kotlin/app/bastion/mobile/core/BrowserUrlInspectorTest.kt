@@ -206,25 +206,111 @@ class BrowserUrlInspectorTest {
             checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
             checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
         )
-        assertEquals(AccessibilityDecision.Degraded(SupportedBrowser.FIREFOX, "node_tree_error"), nodeError)
+        assertEquals(AccessibilityDecision.TransientUnavailable(SupportedBrowser.FIREFOX, "node_tree_error"), nodeError)
+
+        val emptyTree = AccessibilityPolicyEvaluator.evaluateEvent(
+            consent = validConsent,
+            packageName = "org.mozilla.firefox",
+            homePackages = emptySet(),
+            urlInspectionEnabled = true,
+            nodesProvider = { emptyList() },
+            checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
+            checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
+        )
+        assertEquals(AccessibilityDecision.TransientUnavailable(SupportedBrowser.FIREFOX, BrowserUrlInspector.REASON_EMPTY_TREE), emptyTree)
+
+        val newTabPage = AccessibilityPolicyEvaluator.evaluateEvent(
+            consent = validConsent,
+            packageName = "com.android.chrome",
+            homePackages = emptySet(),
+            urlInspectionEnabled = true,
+            nodesProvider = { listOf(UrlNodeSnapshot("com.android.chrome:id/url_bar", "Search or type web address")) },
+            checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
+            checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
+        )
+        assertEquals(AccessibilityDecision.TransientUnavailable(SupportedBrowser.CHROME, BrowserUrlInspector.REASON_NO_URL_TEXT), newTabPage)
+
+        val missingIds = AccessibilityPolicyEvaluator.evaluateEvent(
+            consent = validConsent,
+            packageName = "com.android.chrome",
+            homePackages = emptySet(),
+            urlInspectionEnabled = true,
+            nodesProvider = { listOf(UrlNodeSnapshot("com.android.chrome:id/result_snippet", "youtube.com/shorts")) },
+            checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
+            checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
+        )
+        assertEquals(AccessibilityDecision.Degraded(SupportedBrowser.CHROME, BrowserUrlInspector.REASON_NODE_IDS_MISSING), missingIds)
+
+        val browserAllowed = AccessibilityPolicyEvaluator.evaluateEvent(
+            consent = validConsent,
+            packageName = "com.android.chrome",
+            homePackages = emptySet(),
+            urlInspectionEnabled = true,
+            nodesProvider = { listOf(UrlNodeSnapshot("com.android.chrome:id/url_bar", "example.org")) },
+            checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
+            checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
+        )
+        assertEquals(AccessibilityDecision.BrowserAllowed(SupportedBrowser.CHROME), browserAllowed)
     }
 
     @Test
-    fun runtimeStateTracksCountsAndDegradedFamilyWithoutRetainingUrls() {
+    fun runtimeStateDegradesAfterSustainedMissesAndClearsOnlyForThatBrowser() {
         AccessibilityRuntimeState.reset()
         AccessibilityRuntimeState.setConnected(true)
-        AccessibilityRuntimeState.recordDegraded("Chrome", BrowserUrlInspector.REASON_NODE_IDS_MISSING, 1000L)
+
+        // Single/double misses do not mark degraded (avoids transient transition noise).
+        AccessibilityRuntimeState.recordBrowserNodeMiss("Chrome", BrowserUrlInspector.REASON_NODE_IDS_MISSING, 1000L)
+        AccessibilityRuntimeState.recordBrowserNodeMiss("Chrome", BrowserUrlInspector.REASON_NODE_IDS_MISSING, 1001L)
+        assertNull(AccessibilityRuntimeState.snapshot().degradedBrowserFamily)
+
+        // Third consecutive miss escalates to degraded.
+        AccessibilityRuntimeState.recordBrowserNodeMiss("Chrome", BrowserUrlInspector.REASON_NODE_IDS_MISSING, 1002L)
         assertEquals("Chrome", AccessibilityRuntimeState.snapshot().degradedBrowserFamily)
 
-        AccessibilityRuntimeState.incrementUrlBlock(1005L)
+        // Non-browser Allowed event must NOT clear Chrome's degraded state.
+        AccessibilityRuntimeState.recordStatus(AccessibilityRuntimeState.STATUS_ALLOWED, 1003L)
+        assertEquals("Chrome", AccessibilityRuntimeState.snapshot().degradedBrowserFamily)
+
+        // Another browser succeeding must NOT clear Chrome's degraded state.
+        AccessibilityRuntimeState.recordBrowserUrlOk("Firefox", 1004L)
+        assertEquals("Chrome", AccessibilityRuntimeState.snapshot().degradedBrowserFamily)
+
+        // Chrome succeeding DOES clear Chrome's degraded state and miss count.
+        AccessibilityRuntimeState.recordBrowserUrlOk("Chrome", 1005L)
+        assertNull(AccessibilityRuntimeState.snapshot().degradedBrowserFamily)
+
+        AccessibilityRuntimeState.incrementUrlBlock(1006L, "Chrome")
         val snap = AccessibilityRuntimeState.snapshot()
         assertTrue(snap.serviceConnected)
         assertEquals(1L, snap.urlBlocksCount)
-        assertNull(snap.degradedBrowserFamily)
         assertEquals(AccessibilityRuntimeState.STATUS_MATCHED_URL, snap.lastInspectionStatus)
 
         AccessibilityRuntimeState.incrementInstantBlock(1010L)
         assertEquals(1L, AccessibilityRuntimeState.snapshot().instantBlocksCount)
         AccessibilityRuntimeState.reset()
+    }
+
+    @Test
+    fun blockedAlertCoordinatorUsesDisjointIdRangesAndSharedDebounce() {
+        BlockedAlertCoordinator.clearAll()
+        val pkgs = listOf("com.android.chrome", "org.mozilla.firefox", "com.example.app", "com.social.feed")
+        val enforcementIds = pkgs.map { BlockedAlertCoordinator.enforcementAppNotificationId(it) }
+        val a11yAppIds = pkgs.map { BlockedAlertCoordinator.accessibilityAppNotificationId(it) }
+        val a11yUrlIds = pkgs.map { BlockedAlertCoordinator.accessibilityUrlNotificationId(it) }
+
+        assertTrue(enforcementIds.all { it in 2000..4047 })
+        assertTrue(a11yAppIds.all { it in 4100..6147 })
+        assertTrue(a11yUrlIds.all { it in 6200..8247 })
+        assertTrue((enforcementIds.toSet() intersect a11yAppIds.toSet()).isEmpty())
+        assertTrue((enforcementIds.toSet() intersect a11yUrlIds.toSet()).isEmpty())
+        assertTrue((a11yAppIds.toSet() intersect a11yUrlIds.toSet()).isEmpty())
+
+        val key = BlockedAlertCoordinator.appAlertKey("com.example.app")
+        assertTrue(BlockedAlertCoordinator.shouldPostAlert(key, 10_000L))
+        assertFalse(BlockedAlertCoordinator.shouldPostAlert(key, 15_000L))
+        assertTrue(BlockedAlertCoordinator.shouldPostAlert(key, 25_000L))
+        BlockedAlertCoordinator.clearAlertKey(key)
+        assertTrue(BlockedAlertCoordinator.shouldPostAlert(key, 26_000L))
+        BlockedAlertCoordinator.clearAll()
     }
 }

@@ -28,9 +28,9 @@ Resolve these items before uploading a production or closed-test Android App Bun
    - `isMinifyEnabled` is `false` (enable R8 only after adding and testing UniFFI/JNA keep rules).
    - `android/app/src/main/res/` contains `mipmap-hdpi`, `mipmap-mdpi`, and `mipmap-xxxhdpi` only (`mipmap-xhdpi`, `mipmap-xxhdpi`, and adaptive icon XML `mipmap-anydpi-v26` are missing).
    - Play Console still needs a 512 × 512 high-resolution icon, a 1024 × 500 feature graphic, and at least two phone screenshots (plus tablet screenshots if targeting tablets).
-6. **Optional `AccessibilityService` work not yet merged.**
-   `android/app/src/main/AndroidManifest.xml` does not currently declare an `AccessibilityService`.
-   Conditional declaration text and demo-video scripts are included in sections 3.6 and 6.3 for use only if the opt-in `AccessibilityService` feature merges before submission.
+6. **Optional `AccessibilityService` Play declaration and demo video.**
+   `android/app/src/main/AndroidManifest.xml` declares the opt-in `BastionAccessibilityService` (`BIND_ACCESSIBILITY_SERVICE`, `android:isAccessibilityTool="false"`).
+   Complete the Play Console Accessibility declaration form and record the demo video in sections 3.6 and 6.3 before submitting a build containing this service.
 7. **Placeholder contact details.**
    Replace `<SUPPORT_EMAIL>` in Play Console Store settings and the privacy policy before submission.
 8. **Closed-testing requirement for new personal accounts.**
@@ -69,7 +69,7 @@ All checks below come directly from `android/app/src/main/AndroidManifest.xml`, 
 | `android.permission.USE_EXACT_ALARM` | **No** | Restricted to alarm/timer/calendar apps; intentionally absent. |
 | `android.permission.QUERY_ALL_PACKAGES` | **No** | High-risk permission; intentionally absent. Replaced by minimal `<queries>`. |
 | `android.permission.SYSTEM_ALERT_WINDOW` | **No** | Intentionally absent; blocked-app feedback uses `BlockedAppActivity` and high-priority notifications. |
-| `android.permission.BIND_ACCESSIBILITY_SERVICE` | **No** | Not present on `main`; see conditional section 3.6 if opt-in Accessibility merges. |
+| `android.permission.BIND_ACCESSIBILITY_SERVICE` | Yes | Protects optional `BastionAccessibilityService` (`isAccessibilityTool="false"`, user-enabled only after standalone prominent disclosure); see section 3.6. |
 | `android.permission.FOREGROUND_SERVICE_DATA_SYNC` | **No** | Avoids Android 15 6h/24h cap and `BOOT_COMPLETED` start ban. |
 | `android.permission.SCHEDULE_EXACT_ALARM` | Yes | Used by `ReminderScheduler.kt` for opt-in block-start reminders with automatic fallback to `setAndAllowWhileIdle()` when denied or revoked. |
 | `android.permission.PACKAGE_USAGE_STATS` | Yes | Protected special app access (`tools:ignore="ProtectedPermissions"`). Granted manually by the user in Settings for foreground app blocking and usage allowances in `EnforcementCoordinator.kt`. |
@@ -114,6 +114,7 @@ If a future release introduces a legitimate need for broad package visibility (s
 | `.ui.BlockedAppActivity` | `false` | `excludeFromRecents="true"`, `launchMode="singleTask"`, `taskAffinity=""` |
 | `.service.BastionVpnService` | `false` | `foregroundServiceType="specialUse"`, `permission="BIND_VPN_SERVICE"`, subtype: `Local DNS sinkhole and rule-based traffic relay for user-configured website blocking` |
 | `.service.BastionEnforcementService` | `false` | `foregroundServiceType="specialUse"`, subtype: `Foreground app usage monitoring, time allowances, and Pomodoro cycles for user-configured blocks` |
+| `.service.BastionAccessibilityService` | `true` | `permission="BIND_ACCESSIBILITY_SERVICE"`, `isAccessibilityTool="false"` (`res/xml/accessibility_service_config.xml`), optional user-enabled instant app and browser URL guard |
 | `.service.BastionTileService` | `true` | `permission="BIND_QUICK_SETTINGS_TILE"`, `QS_TILE` intent filter |
 | `.service.ReminderReceiver` | `false` | Dispatches deduplicated block-start reminders and chains the next alarm |
 | `.service.BootReceiver` | `true` | Listens for `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED`, `TIME_SET`, `TIMEZONE_CHANGED`, `SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` |
@@ -215,10 +216,10 @@ Verify that each answer matches the exact build uploaded for review.
 > Bastion does not request `QUERY_ALL_PACKAGES`.
 > It declares only `<queries>` intent filters for `ACTION_MAIN`/`CATEGORY_LAUNCHER` (to populate the user's app picker when adding an app block) and `ACTION_MAIN`/`CATEGORY_HOME` (to exempt home launchers from blocking so users cannot lock themselves out).
 
-### 3.6 Conditional `AccessibilityService` declaration (only if enabled later)
+### 3.6 Opt-in `AccessibilityService` declaration
 
-> **Do not submit this section** for the current `main` build, which contains no `AccessibilityService`.
-> Use this draft **only** if a build containing the opt-in `AccessibilityService` feature is uploaded to Play Console.
+`BastionAccessibilityService` is declared as an **optional, user-enabled** service with `android:isAccessibilityTool="false"`.
+Include this declaration and demo video (section 6.3) when submitting a build containing this service.
 
 Before filling out the Play Console Accessibility declaration, confirm:
 
@@ -324,7 +325,7 @@ On standard Android devices without device-owner management:
 Open source under GPL-3.0-only.
 ```
 
-> **Conditional paragraph (add ONLY when the opt-in `AccessibilityService` feature ships; check the 4,000-char cap after adding):**
+> **Include this paragraph in the store listing (check the 4,000-char cap after adding):**
 >
 > `• Optional Accessibility mode: If you explicitly opt in after reading the in-app disclosure, Bastion uses AccessibilityService (not a disability tool) for instant blocked-app detection and best-effort browser address-bar URL/path blocking in Chrome, Brave, Edge, and Firefox. Inspected URLs stay strictly in memory with zero logging or upload. Embedded WebViews and browser UI changes may bypass URL matching.`
 
@@ -384,9 +385,9 @@ Part 2 covers `BastionEnforcementService` and is **blocked on `main`** until a U
 | 0:55–1:15 | *(Only after a UI trigger is added)* Grant **Usage access** if not already enabled; use the standalone app-only enforcement control with VPN off so `BastionEnforcementService` starts. Pull down notification shade showing **Bastion app guard active**. | "Part 2: When VPN filtering is off, `BastionEnforcementService` monitors foreground app rules, allowances, and Pomodoro cycles via `UsageStatsManager`." |
 | 1:15–1:30 | *(Only after a UI trigger is added)* Press Home, launch the blocked sample app (Calculator), and show Bastion's blocked-app notification / `BlockedAppActivity` screen; return to Bastion and stop protection. | "If deferred or interrupted, blocking and allowance cutoffs stop. The user retains full stop control." |
 
-### 6.3 Video script 3 (Conditional): `AccessibilityService` declaration (~75–105 s)
+### 6.3 Video script 3: `AccessibilityService` declaration (~75–105 s)
 
-> **Record only if the opt-in `AccessibilityService` feature is included in the uploaded Play bundle.**
+> **Required when the uploaded Play bundle includes `BastionAccessibilityService`.**
 
 | Time | Action on screen | Caption / narration |
 | --- | --- | --- |
@@ -431,7 +432,7 @@ Confirm the developer account type and creation date before starting the test cl
   - Testing Pomodoro cycles, daily allowances, timer/password/random-text/restart locks, and clock-drift handling
   - Rebooting a device to confirm `BootReceiver` alerts or restarts cleanly
   - Testing safe recovery (stop VPN, revoke permissions, Force Stop)
-  - *(If Accessibility ships)* Testing disclosure, consent, URL-path blocking across Chrome/Brave/Edge/Firefox, and disable flow
+  - Testing Accessibility disclosure, consent, URL-path blocking across Chrome/Brave/Edge/Firefox, and disable flow
 - [ ] Collect written tester feedback via a private channel (GitHub Discussions, issue template, or form) and ship at least one bug-fix update to the closed-test track if testers uncover defects.
 - [ ] Keep a short log of: tester count per day, Android versions/OEMs covered, feedback themes received, and fixes released.
 

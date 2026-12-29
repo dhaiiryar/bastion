@@ -17,7 +17,7 @@ The developer does not operate backend servers for the app, does not require use
 
 To enforce the blocks and schedules you configure, Bastion stores the following data solely inside the app's local private database (`bastion_local.db`) with Android cloud backup disabled (`android:allowBackup="false"`):
 
-- **Block configurations and preferences:** Block names, schedules, domain/URL/app rules, theme choice, reminder lead times, and toggle states.
+- **Block configurations and preferences:** Block names, schedules, domain/URL/app rules, theme choice, reminder lead times, toggle states, and opt-in Accessibility disclosure consent fields (`accessibilityOptInEnabled`, `accessibilityDisclosureAccepted`, `accessibilityDisclosureVersion`, `accessibilityDisclosureAcceptedAtSecs`, `accessibilityUrlInspectionEnabled`).
 - **Lock records:** Timers, random-text challenge settings, restart lock markers, and Argon2id password hashes (never plaintext passwords).
 - **Clock integrity anchor:** Device boot counter, elapsed monotonic time, and wall-clock anchor used to detect clock tampering against active locks.
 - **App usage buckets:** Per-minute foreground duration counters recorded **only** for Android package names referenced by your enabled blocks, used to enforce time allowances and warnings.
@@ -39,8 +39,7 @@ None of this data leaves your device or is sent to the developer.
 - **Foreground services (`specialUse`):** Keeps local DNS filtering and app-allowance monitoring active with an ongoing notification until you stop protection (standalone `BastionEnforcementService` without VPN is declared in the manifest but has no reachable UI trigger on the current build).
 - **Boot and time change receivers (`RECEIVE_BOOT_COMPLETED`):** Reschedules reminders and checks whether to resume user-enabled protection after a reboot, app update, or clock/timezone change.
 
-*(Conditional — include this bullet only if a build enables the optional `AccessibilityService` feature.)*
-- **Optional Accessibility service (`isAccessibilityTool="false"`):** Only when you explicitly consent to the in-app disclosure and enable the service in Android Settings, Bastion uses Accessibility events solely on-device to detect blocked apps immediately and perform best-effort matching of the address bar URL in supported browsers (Chrome, Brave, Edge, Firefox) against your local path rules.
+- **Optional Accessibility service (`isAccessibilityTool="false"`):** Only when you explicitly consent to the standalone in-app disclosure and enable the service in Android Settings, Bastion uses Accessibility events solely on-device to detect blocked apps immediately and perform best-effort matching of the address bar URL in supported browsers (Chrome, Brave, Edge, Firefox) against your local path rules.
   Inspected URLs are checked transiently in memory and are never logged, saved, or transmitted off-device.
 
 ## Third-party SDKs and sharing

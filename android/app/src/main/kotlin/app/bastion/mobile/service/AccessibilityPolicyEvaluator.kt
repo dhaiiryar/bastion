@@ -13,7 +13,13 @@ sealed interface AccessibilityDecision {
     data object Ignore : AccessibilityDecision
     data object ConsentRequired : AccessibilityDecision
     data object Allowed : AccessibilityDecision
+    data class BrowserAllowed(val browser: SupportedBrowser) : AccessibilityDecision
     data object OmniboxFocused : AccessibilityDecision
+
+    data class TransientUnavailable(
+        val browser: SupportedBrowser,
+        val reason: String,
+    ) : AccessibilityDecision
 
     data class Degraded(
         val browser: SupportedBrowser,
@@ -71,17 +77,18 @@ object AccessibilityPolicyEvaluator {
         val nodes = try {
             nodesProvider()
         } catch (_: Throwable) {
-            return AccessibilityDecision.Degraded(browser, "node_tree_error")
+            return AccessibilityDecision.TransientUnavailable(browser, "node_tree_error")
         }
 
         return when (val extracted = BrowserUrlInspector.extractUrl(packageName, nodes)) {
             BrowserUrlExtractionResult.NotBrowser -> AccessibilityDecision.Allowed
-            is BrowserUrlExtractionResult.Unavailable -> {
-                if (extracted.reason == BrowserUrlInspector.REASON_OMNIBOX_FOCUSED) {
-                    AccessibilityDecision.OmniboxFocused
-                } else {
+            is BrowserUrlExtractionResult.Unavailable -> when (extracted.reason) {
+                BrowserUrlInspector.REASON_OMNIBOX_FOCUSED -> AccessibilityDecision.OmniboxFocused
+                BrowserUrlInspector.REASON_NODE_IDS_MISSING ->
                     AccessibilityDecision.Degraded(extracted.browser, extracted.reason)
-                }
+                else ->
+                    // Transient empty trees, New Tab Pages, or blank/placeholder bars must not mark a browser degraded.
+                    AccessibilityDecision.TransientUnavailable(extracted.browser, extracted.reason)
             }
             is BrowserUrlExtractionResult.Found -> {
                 val urlMatch = checkUrlBlocked(extracted.normalizedUrl)
@@ -92,7 +99,7 @@ object AccessibilityPolicyEvaluator {
                         matchedBlockNames = urlMatch.matchedBlockNames,
                     )
                 } else {
-                    AccessibilityDecision.Allowed
+                    AccessibilityDecision.BrowserAllowed(extracted.browser)
                 }
             }
         }

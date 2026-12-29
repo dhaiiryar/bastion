@@ -205,7 +205,9 @@ class MainActivity : ComponentActivity() {
                                 onStopVpn = {
                                     scope.launch { stopVpnService(app) }
                                 },
-                                onHealthAction = { issue -> handleHealthAction(issue) },
+                                onHealthAction = { issue ->
+                                    handleHealthAction(issue, prefs) { showAccessibilityDisclosure = true }
+                                },
                                 onManageBlocks = { currentTab = NavTab.BLOCKS },
                             )
                             NavTab.BLOCKS -> BlocksScreen(
@@ -253,13 +255,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onRequestEnableAccessibility = { showAccessibilityDisclosure = true },
                                 onOpenAccessibilitySettings = {
-                                    if (AccessibilityDisclosurePolicy.hasValidConsent(
-                                            prefs.accessibilityDisclosureAccepted,
-                                            prefs.accessibilityDisclosureVersion,
-                                        )
-                                    ) {
-                                        openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                    } else {
+                                    openAccessibilitySettingsWithConsentCheck(prefs) {
                                         showAccessibilityDisclosure = true
                                     }
                                 },
@@ -306,6 +302,12 @@ class MainActivity : ComponentActivity() {
                     }
                     AccessibilityDisclosureDialog(
                         restrictedCopy = restrictedCopy,
+                        onOpenAppInfo = {
+                            openSettingsSafe(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                "package:$packageName".toUri(),
+                            )
+                        },
                         onAgreeAndOpenSettings = {
                             showAccessibilityDisclosure = false
                             scope.launch {
@@ -383,7 +385,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleHealthAction(issue: HealthIssue) {
+    private fun openAccessibilitySettingsWithConsentCheck(
+        prefs: AppPreferencesEntity,
+        showDisclosure: () -> Unit,
+    ) {
+        if (AccessibilityDisclosurePolicy.hasValidConsent(
+                prefs.accessibilityDisclosureAccepted,
+                prefs.accessibilityDisclosureVersion,
+            )
+        ) {
+            openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+        } else {
+            showDisclosure()
+        }
+    }
+
+    private fun handleHealthAction(
+        issue: HealthIssue,
+        prefs: AppPreferencesEntity,
+        showDisclosure: () -> Unit,
+    ) {
         when (issue.id) {
             "vpn_consent", "vpn_revoked" -> requestAndStartVpn(fromExplicitAction = true)
             "vpn_conflict" -> openSettingsSafe(Settings.ACTION_VPN_SETTINGS)
@@ -394,7 +415,7 @@ class MainActivity : ComponentActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     openSettingsSafe(
                         Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
-                        Uri.parse("package:$packageName"),
+                        "package:$packageName".toUri(),
                     )
                 }
             }
@@ -404,7 +425,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             "accessibility_disabled", "accessibility_disconnected" -> {
-                openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                openAccessibilitySettingsWithConsentCheck(prefs, showDisclosure)
             }
             "accessibility_restricted" -> {
                 openSettingsSafe(

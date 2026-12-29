@@ -43,6 +43,7 @@ import app.bastion.mobile.ui.theme.LocalBastionPalette
 @Composable
 fun AccessibilityDisclosureDialog(
     restrictedCopy: RestrictedSettingsCopy?,
+    onOpenAppInfo: () -> Unit,
     onAgreeAndOpenSettings: () -> Unit,
     onDecline: () -> Unit,
 ) {
@@ -128,6 +129,12 @@ fun AccessibilityDisclosureDialog(
                                 color = p.textPrimary,
                                 fontSize = 12.sp,
                             )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAppInfo,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Open App Info")
                         }
                     }
                 }

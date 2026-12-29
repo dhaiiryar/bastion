@@ -11,6 +11,7 @@ import android.content.IntentFilter
 import android.os.PowerManager
 import android.os.SystemClock
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.BlockedAlertCoordinator
 import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.core.SafeRecovery
 import app.bastion.mobile.core.formatDurationShort
@@ -38,8 +39,6 @@ object EnforcementCoordinator {
     private val lastTickElapsedMs = AtomicLong(0L)
     private val lastTickWallMs = AtomicLong(0L)
     private val lastBlockLaunchElapsedMs = AtomicLong(0L)
-    private val lastNotifiedBlockedPkg = AtomicReference<String?>(null)
-    private val lastNotifiedBlockedElapsedMs = AtomicLong(0L)
     private val lastBreakPhases = mutableMapOf<String, String>()
     private var lastAnchorPersistElapsedMs = 0L
 
@@ -48,8 +47,9 @@ object EnforcementCoordinator {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive.set(false)
-                    currentForegroundPkg.set(null)
-                    lastNotifiedBlockedPkg.set(null)
+                    currentForegroundPkg.getAndSet(null)?.let {
+                        BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(it))
+                    }
                     lastTickElapsedMs.set(0L)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
@@ -175,7 +175,7 @@ object EnforcementCoordinator {
             app.repository.recordForegroundUsage(fgPkg, deltaSecs)
         }
         if (fgPkg !in trackedPackages) {
-            lastNotifiedBlockedPkg.set(null)
+            BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(fgPkg))
             return
         }
 
@@ -234,15 +234,12 @@ object EnforcementCoordinator {
                 )
                 // Always post a high-priority fallback notification (no overlay permission) so Android 14-16
                 // Background Activity Launch restrictions never suppress a blocked-app notice silently.
-                val prevNotified = lastNotifiedBlockedPkg.get()
-                val lastNotifMs = lastNotifiedBlockedElapsedMs.get()
-                if (prevNotified != fgPkg || lastNotifMs == 0L || nowElapsedMs - lastNotifMs >= 15_000L) {
-                    lastNotifiedBlockedPkg.set(fgPkg)
-                    lastNotifiedBlockedElapsedMs.set(nowElapsedMs)
+                val alertKey = BlockedAlertCoordinator.appAlertKey(fgPkg)
+                if (BlockedAlertCoordinator.shouldPostAlert(alertKey, nowElapsedMs)) {
                     val blocksLabel = match.matchedBlockNames.joinToString(", ")
                     NotificationHelper.postBlockedAppAlert(
                         context = app,
-                        notifId = 2000 + (fgPkg.hashCode() and 0x0FFF),
+                        notifId = BlockedAlertCoordinator.enforcementAppNotificationId(fgPkg),
                         title = "$appLabel is blocked",
                         body = "Blocked by $blocksLabel. Tap to view details.",
                         tapIntent = tapPendingIntent,
@@ -253,7 +250,7 @@ object EnforcementCoordinator {
                 } catch (_: Throwable) {
                 }
             } else if (!match.blocked) {
-                lastNotifiedBlockedPkg.set(null)
+                BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(fgPkg))
             }
         }
     }

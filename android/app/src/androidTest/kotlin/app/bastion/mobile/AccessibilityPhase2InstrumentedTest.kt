@@ -17,6 +17,7 @@ import app.bastion.mobile.core.ClockGuard
 import app.bastion.mobile.core.ClockSource
 import app.bastion.mobile.core.CoreBlockSettings
 import app.bastion.mobile.core.CoreSchedule
+import app.bastion.mobile.core.SupportedBrowser
 import app.bastion.mobile.core.UrlNodeSnapshot
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
@@ -121,7 +122,7 @@ class AccessibilityPhase2InstrumentedTest {
                     PolicyCheckResult(r.blocked, r.matchedBlockNames)
                 },
             )
-            assertEquals(AccessibilityDecision.Allowed, watchAllowed)
+            assertEquals(AccessibilityDecision.BrowserAllowed(SupportedBrowser.CHROME), watchAllowed)
 
             val appBlocked = AccessibilityPolicyEvaluator.evaluateEvent(
                 consent = consent,
