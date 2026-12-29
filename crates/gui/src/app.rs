@@ -2716,6 +2716,7 @@ impl BastionApp {
 
     fn poll_active_window_task(&mut self) -> Task<Message> {
         enum WindowPollOutcome {
+            #[cfg(target_os = "linux")]
             Idle,
             Window(Option<ActiveWindow>),
         }
@@ -2744,6 +2745,7 @@ impl BastionApp {
                 .map_err(|err| format!("active window poll panicked: {err}"))?
                 .map_err(|err| err.to_string())?;
                 match outcome {
+                    #[cfg(target_os = "linux")]
                     WindowPollOutcome::Idle => {
                         let idle_window =
                             ActiveWindow { app_id: String::new(), process_name: None, exe_path: None, title: None };

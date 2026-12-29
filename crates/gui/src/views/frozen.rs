@@ -46,7 +46,7 @@ fn view_status_card<'a>(
     submitting: bool,
 ) -> Element<'a, Message> {
     let (heading, sub, badge_label, badge_color) = if frozen.active {
-        let mode_str = frozen.mode.map_or_else(|| "unknown", format_frozen_mode);
+        let mode_str = frozen.mode.map_or("unknown", format_frozen_mode);
         (
             format!("Session Lockdown Active · {mode_str}"),
             format!("{} remaining until this lockdown can expire.", format_remaining_secs(frozen.remaining_secs)),
@@ -141,7 +141,7 @@ fn view_session_locker_section(p: Palette, locker: &SessionLockerStatus) -> Elem
     let mut col = column![
         text("SESSION LOCKER").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
         kv_row(p, "Backend", format!("{kind} ({state})")),
-        kv_row(p, "Mode", locker.mode.map_or_else(|| "—", format_frozen_mode)),
+        kv_row(p, "Mode", locker.mode.map_or("—", format_frozen_mode)),
         kv_row(p, "Relocks", locker.relock_count.to_string()),
         kv_row(p, "Terminated Sessions", locker.terminated_session_count.to_string()),
     ]

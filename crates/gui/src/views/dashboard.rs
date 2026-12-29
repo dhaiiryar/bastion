@@ -44,7 +44,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
 
 fn view_hero_banner<'a>(app: &BastionApp, p: Palette, status: &'a DaemonStatus) -> Element<'a, Message> {
     let (eyebrow, heading, sub, timer_val, timer_label, dot_color) = if status.frozen.active {
-        let mode = status.frozen.mode.map_or_else(|| "Unknown", format_frozen_mode);
+        let mode = status.frozen.mode.map_or("Unknown", format_frozen_mode);
         (
             "Lockdown Active".to_owned(),
             format!("Full session lockdown ({mode})"),

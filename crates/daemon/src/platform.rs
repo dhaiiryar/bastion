@@ -636,6 +636,10 @@ mod imp {
         std::env::temp_dir().join("bastiond-state.db")
     }
 
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "Windows boot identity always falls back to the host ID; signature matches Linux and macOS"
+    )]
     pub(super) fn read_boot_id() -> Result<String> {
         if let Ok(output) = std::process::Command::new("powershell.exe")
             .args([

@@ -209,8 +209,8 @@ mod tests {
         assert!(grid.cells[6][22]);
         assert!(grid.cells[6][23]);
         assert!(!grid.cells[6][21]);
-        for h in 0..6 {
-            assert!(grid.cells[0][h], "Monday hour {h} should be active");
+        for (h, &active) in grid.cells[0].iter().take(6).enumerate() {
+            assert!(active, "Monday hour {h} should be active");
         }
         assert!(!grid.cells[0][6]);
 

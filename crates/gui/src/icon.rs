@@ -8,6 +8,7 @@ use crate::tray::TrayVisualState;
 
 const ICON_256_PNG: &[u8] = include_bytes!("../assets/bastion-icon.png");
 const ICON_64_PNG: &[u8] = include_bytes!("../assets/bastion-icon-64.png");
+#[cfg(any(target_os = "linux", test))]
 const ICON_32_PNG: &[u8] = include_bytes!("../assets/bastion-icon-32.png");
 
 /// Default vermilion sentinel eye color for Obsidian & Ember.
@@ -37,6 +38,7 @@ fn icon_64() -> &'static DecodedIcon {
     ICON.get_or_init(|| decode_png(ICON_64_PNG))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn icon_32() -> &'static DecodedIcon {
     static ICON: OnceLock<DecodedIcon> = OnceLock::new();
     ICON.get_or_init(|| decode_png(ICON_32_PNG))

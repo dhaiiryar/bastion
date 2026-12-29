@@ -484,14 +484,14 @@ impl RelayState {
     }
 
     fn protect_socket(&self, fd: i32) -> bool {
-        if self.protector.protect_fd(fd) {
-            return true;
-        }
         #[cfg(test)]
-        if self.allow_protect_failure {
-            return true;
+        {
+            self.protector.protect_fd(fd) || self.allow_protect_failure
         }
-        false
+        #[cfg(not(test))]
+        {
+            self.protector.protect_fd(fd)
+        }
     }
 
     fn reap_oldest_tcp_session(&mut self) {

@@ -55,6 +55,10 @@ pub fn macos_notification_script(title: &str, body: &str) -> String {
 }
 
 /// Sends one desktop notification. Windows and other platforms keep the no-op behavior.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(clippy::unused_async, reason = "no-op fallback keeps the shared async notification signature")
+)]
 pub async fn send_desktop_notification(block_id: BlockId, title: &str, body: &str, urgency: Urgency, icon: &str) {
     #[cfg(target_os = "linux")]
     {

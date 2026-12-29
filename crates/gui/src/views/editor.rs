@@ -374,8 +374,7 @@ fn view_schedule_grid(p: Palette, editor: &EditorState) -> Element<'_, Message> 
             .on_press(Message::EditorToggleScheduleDay(day_idx));
 
         let mut cells = row![day_btn].spacing(2).align_y(Alignment::Center);
-        for hour in 0..24 {
-            let active = editor.schedule_grid.cells[day_idx][hour];
+        for (hour, &active) in editor.schedule_grid.cells[day_idx].iter().enumerate() {
             cells = cells.push(
                 button(text(""))
                     .width(Length::Fill)
