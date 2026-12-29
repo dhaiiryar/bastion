@@ -241,6 +241,19 @@ class BrowserUrlInspectorTest {
         )
         assertEquals(AccessibilityDecision.Degraded(SupportedBrowser.CHROME, BrowserUrlInspector.REASON_NODE_IDS_MISSING), missingIds)
 
+        // Real collector path: populated browser window whose address-bar IDs all changed yields no candidates.
+        val renamedIds = AccessibilityPolicyEvaluator.evaluateEvent(
+            consent = validConsent,
+            packageName = "com.android.chrome",
+            homePackages = emptySet(),
+            urlInspectionEnabled = true,
+            nodesProvider = { emptyList() },
+            checkAppBlocked = { PolicyCheckResult(false, emptyList()) },
+            checkUrlBlocked = { PolicyCheckResult(false, emptyList()) },
+            populatedTreeProvider = { true },
+        )
+        assertEquals(AccessibilityDecision.Degraded(SupportedBrowser.CHROME, BrowserUrlInspector.REASON_NODE_IDS_MISSING), renamedIds)
+
         val browserAllowed = AccessibilityPolicyEvaluator.evaluateEvent(
             consent = validConsent,
             packageName = "com.android.chrome",

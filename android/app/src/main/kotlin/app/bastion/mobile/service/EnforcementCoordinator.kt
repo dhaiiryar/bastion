@@ -47,9 +47,7 @@ object EnforcementCoordinator {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenInteractive.set(false)
-                    currentForegroundPkg.getAndSet(null)?.let {
-                        BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(it))
-                    }
+                    updateForegroundPackage(null)
                     lastTickElapsedMs.set(0L)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
@@ -84,7 +82,7 @@ object EnforcementCoordinator {
                     if (isDeviceUnlockedAndAwake(app)) {
                         tick(app)
                     } else {
-                        currentForegroundPkg.set(null)
+                        updateForegroundPackage(null)
                         lastTickElapsedMs.set(0L)
                     }
                 } catch (_: Throwable) {
@@ -102,7 +100,7 @@ object EnforcementCoordinator {
 
     fun stop(context: Context) {
         running.set(false)
-        currentForegroundPkg.set(null)
+        updateForegroundPackage(null)
         lastTickElapsedMs.set(0L)
         loopJob?.cancel()
         loopJob = null
@@ -112,6 +110,14 @@ object EnforcementCoordinator {
             } catch (_: Throwable) {
             }
             screenReceiverRegistered = false
+        }
+    }
+
+    /** Tracks foreground changes and clears the departed package's shared alert debounce. */
+    private fun updateForegroundPackage(newPackage: String?) {
+        val previous = currentForegroundPkg.getAndSet(newPackage)
+        if (previous != null && previous != newPackage) {
+            BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(previous))
         }
     }
 
@@ -168,14 +174,13 @@ object EnforcementCoordinator {
         val queryStartMs = (if (prevWallMs > 0L) prevWallMs else nowWallMs) - 5000L
         val fgPkg = queryForegroundPackage(app, queryStartMs, nowWallMs) ?: currentForegroundPkg.get()
         if (fgPkg.isNullOrBlank()) return
-        currentForegroundPkg.set(fgPkg)
+        updateForegroundPackage(fgPkg)
 
         // Only write SQLite usage rows for packages referenced by enabled blocks.
         if (fgPkg in trackedPackages && deltaSecs > 0L) {
             app.repository.recordForegroundUsage(fgPkg, deltaSecs)
         }
         if (fgPkg !in trackedPackages) {
-            BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(fgPkg))
             return
         }
 

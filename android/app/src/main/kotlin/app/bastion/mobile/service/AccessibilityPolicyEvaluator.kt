@@ -53,6 +53,7 @@ object AccessibilityPolicyEvaluator {
         nodesProvider: () -> List<UrlNodeSnapshot>,
         checkAppBlocked: (String) -> PolicyCheckResult,
         checkUrlBlocked: (String) -> PolicyCheckResult,
+        populatedTreeProvider: () -> Boolean = { false },
     ): AccessibilityDecision {
         if (!AccessibilityDisclosurePolicy.hasValidConsent(consent.disclosureAccepted, consent.acceptedVersion)) {
             return AccessibilityDecision.ConsentRequired
@@ -86,8 +87,14 @@ object AccessibilityPolicyEvaluator {
                 BrowserUrlInspector.REASON_OMNIBOX_FOCUSED -> AccessibilityDecision.OmniboxFocused
                 BrowserUrlInspector.REASON_NODE_IDS_MISSING ->
                     AccessibilityDecision.Degraded(extracted.browser, extracted.reason)
+                BrowserUrlInspector.REASON_EMPTY_TREE -> if (populatedTreeProvider()) {
+                    // A populated browser window with no address-bar candidate means unrecognized view IDs.
+                    AccessibilityDecision.Degraded(extracted.browser, BrowserUrlInspector.REASON_NODE_IDS_MISSING)
+                } else {
+                    AccessibilityDecision.TransientUnavailable(extracted.browser, extracted.reason)
+                }
                 else ->
-                    // Transient empty trees, New Tab Pages, or blank/placeholder bars must not mark a browser degraded.
+                    // New Tab Pages and blank/placeholder bars must not mark a browser degraded.
                     AccessibilityDecision.TransientUnavailable(extracted.browser, extracted.reason)
             }
             is BrowserUrlExtractionResult.Found -> {

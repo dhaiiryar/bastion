@@ -45,7 +45,7 @@ Resolve these items before uploading a production or closed-test Android App Bun
 ## 2. Manifest and build verification (API 36)
 
 All checks below come directly from `android/app/src/main/AndroidManifest.xml`, `android/app/build.gradle.kts`, and the referenced Kotlin/Rust sources.
-`android/app/src/main/AndroidManifest.xml` was verified without editing it, so this work does not conflict with parallel `AccessibilityService` manifest changes.
+`android/app/src/main/AndroidManifest.xml` was verified against the current tree, including the opt-in `AccessibilityService` declaration.
 
 ### 2.1 SDK and build configuration
 
@@ -224,7 +224,7 @@ Include this declaration and demo video (section 6.3) when submitting a build co
 Before filling out the Play Console Accessibility declaration, confirm:
 
 1. `android:isAccessibilityTool` is **omitted** or explicitly set to `"false"` (never `"true"`, because Bastion is a self-control blocker, not a disability accessibility tool).
-2. A standalone in-app prominent disclosure screen appears *before* opening Android Accessibility settings, requiring affirmative consent (for example, **Agree and continue** / **Not now**).
+2. A standalone in-app prominent disclosure screen appears *before* opening Android Accessibility settings, requiring affirmative consent (for example, **Agree and open settings** / **Not now**).
 3. Address-bar inspection handles only major supported browsers (Chrome, Brave, Edge, Firefox), degrades gracefully when view node IDs change, and keeps all inspected URLs strictly in memory with zero logging or upload.
 4. Safe Mode, Force Stop, Private Space, Work Profiles, and embedded WebViews are documented honestly in-app.
 
@@ -393,7 +393,7 @@ Part 2 covers `BastionEnforcementService` and is **blocked on `main`** until a U
 | --- | --- | --- |
 | 0:00–0:12 | Fresh launch of Bastion installed from internal/closed testing (note: Play Store installs avoid sideload Restricted Settings). Show **Overview** and **Settings**. | "Bastion's Accessibility mode is optional and `isAccessibilityTool` is false. The app works without it." |
 | 0:12–0:28 | Trigger the opt-in Accessibility toggle in Bastion; hold on the **standalone prominent disclosure dialog** for 6+ seconds so reviewers can read every line. | "Before opening Android Accessibility settings, Bastion explains it reads foreground app names and supported browser address-bar URLs transiently on-device with no logging or upload." |
-| 0:28–0:42 | Tap **Agree and continue**; show Android Accessibility settings, select **Bastion**, and toggle it on (confirm system prompt). | "Only after affirmative consent does Bastion open system Accessibility settings." |
+| 0:28–0:42 | Tap **Agree and open settings**; show Android Accessibility settings, select **Bastion**, and toggle it on (confirm system prompt). | "Only after affirmative consent does Bastion open system Accessibility settings." |
 | 0:42–1:02 | Return to Bastion, confirm Accessibility health shows active, and test a blocked app and a blocked URL path (for example `youtube.com/shorts`) in Chrome. | "Instant blocked-app detection and best-effort browser URL-path blocking run strictly on-device." |
 | 1:02–1:20 | Open Android Accessibility settings (or Bastion's toggle) and turn the service off; show Bastion continues gracefully with DNS/`UsageStatsManager` fallback. | "Users can disable Accessibility mode at any time without losing core DNS and app-usage blocking." |
 

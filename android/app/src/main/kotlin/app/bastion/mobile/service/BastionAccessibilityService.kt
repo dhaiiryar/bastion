@@ -29,7 +29,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.bastion_mobile_ffi.inspectAndroidAppPolicy
 import uniffi.bastion_mobile_ffi.inspectUrlPolicy
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -60,13 +59,30 @@ class BastionAccessibilityService : AccessibilityService() {
     }
 
     private sealed interface NodeCollectionResult {
-        data class Matched(val nodes: List<UrlNodeSnapshot>) : NodeCollectionResult
+        data class Matched(
+            val nodes: List<UrlNodeSnapshot>,
+            val populated: Boolean = true,
+        ) : NodeCollectionResult
+
         data object WindowMismatch : NodeCollectionResult
     }
 
+    private data class PendingEvaluation(
+        val packageName: String,
+        val bundle: RuntimePolicyBundle,
+        val consent: AccessibilityConsentState,
+        val homePackages: Set<String>,
+        val inspectUrls: Boolean,
+        val isWindowChange: Boolean,
+        val isBrowser: Boolean,
+        val nowElapsed: Long,
+    )
+
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val evalScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
-    private val evaluationInFlight = AtomicBoolean(false)
+    private val evalLock = Any()
+    private var evaluationInFlight = false
+    private var pendingEvaluation: PendingEvaluation? = null
     private var periodicJob: Job? = null
     private val cachedBundle = AtomicReference<RuntimePolicyBundle?>(null)
     private val cachedPrefs = AtomicReference(AppPreferencesEntity())
@@ -129,41 +145,76 @@ class BastionAccessibilityService : AccessibilityService() {
             if (!isBrowser || !prefs.accessibilityUrlInspectionEnabled || !bundle.hasWebRules) return
             val prev = lastContentScanMs.get()
             if (prev > 0L && nowElapsed - prev < CONTENT_THROTTLE_MS) return
-            lastContentScanMs.set(nowElapsed)
         } else if (!isBrowser) {
             if (!bundle.hasAppRules) return
             val prevPkg = lastNonBrowserPkg.get()
             val prevMs = lastNonBrowserMs.get()
             if (prevPkg == pkg && prevMs > 0L && nowElapsed - prevMs < NON_BROWSER_WINDOW_THROTTLE_MS) return
-            lastNonBrowserPkg.set(pkg)
-            lastNonBrowserMs.set(nowElapsed)
         } else if (!bundle.hasAppRules && (!prefs.accessibilityUrlInspectionEnabled || !bundle.hasWebRules)) {
             return
         }
 
-        // Move window traversal and UniFFI policy snapshot deserialization off the main thread,
-        // dropping overlapping bursts so callbacks never back up.
-        if (!evaluationInFlight.compareAndSet(false, true)) return
         val homePackages = cachedHomePackages.get()
         val consent = AccessibilityConsentState(
             disclosureAccepted = prefs.accessibilityDisclosureAccepted,
             acceptedVersion = prefs.accessibilityDisclosureVersion,
             acceptedAtEpochSecs = prefs.accessibilityDisclosureAcceptedAtSecs,
         )
-        val inspectUrls = prefs.accessibilityUrlInspectionEnabled && bundle.hasWebRules
+        submitEvaluation(
+            PendingEvaluation(
+                packageName = pkg,
+                bundle = bundle,
+                consent = consent,
+                homePackages = homePackages,
+                inspectUrls = prefs.accessibilityUrlInspectionEnabled && bundle.hasWebRules,
+                isWindowChange = isWindowChange,
+                isBrowser = isBrowser,
+                nowElapsed = nowElapsed,
+            ),
+        )
+    }
 
+    private fun submitEvaluation(pending: PendingEvaluation) {
+        synchronized(evalLock) {
+            if (evaluationInFlight) {
+                // Conflate waiting bursts to the newest event so callbacks are not dropped outright.
+                pendingEvaluation = pending
+                return
+            }
+            evaluationInFlight = true
+        }
+        startEvaluation(pending)
+    }
+
+    private fun startEvaluation(pending: PendingEvaluation) {
+        if (!pending.isWindowChange) {
+            lastContentScanMs.set(pending.nowElapsed)
+        } else if (!pending.isBrowser) {
+            lastNonBrowserPkg.set(pending.packageName)
+            lastNonBrowserMs.set(pending.nowElapsed)
+        }
         evalScope.launch {
             try {
                 processEventOffMain(
-                    pkg = pkg,
-                    bundle = bundle,
-                    consent = consent,
-                    homePackages = homePackages,
-                    inspectUrls = inspectUrls,
-                    nowElapsed = nowElapsed,
+                    pkg = pending.packageName,
+                    bundle = pending.bundle,
+                    consent = pending.consent,
+                    homePackages = pending.homePackages,
+                    inspectUrls = pending.inspectUrls,
+                    nowElapsed = pending.nowElapsed,
                 )
             } finally {
-                evaluationInFlight.set(false)
+                val next = synchronized(evalLock) {
+                    val queued = pendingEvaluation
+                    pendingEvaluation = null
+                    if (queued == null) {
+                        evaluationInFlight = false
+                    }
+                    queued
+                }
+                if (next != null) {
+                    startEvaluation(next)
+                }
             }
         }
     }
@@ -178,6 +229,7 @@ class BastionAccessibilityService : AccessibilityService() {
     ) {
         val nowSecs = bundle.nowEpochSecs
         var windowMismatch = false
+        var populatedTree = false
 
         val decision = AccessibilityPolicyEvaluator.evaluateEvent(
             consent = consent,
@@ -186,9 +238,13 @@ class BastionAccessibilityService : AccessibilityService() {
             urlInspectionEnabled = inspectUrls,
             nodesProvider = {
                 when (val collected = collectUrlNodesSafely(pkg)) {
-                    is NodeCollectionResult.Matched -> collected.nodes
+                    is NodeCollectionResult.Matched -> {
+                        populatedTree = collected.populated
+                        collected.nodes
+                    }
                     NodeCollectionResult.WindowMismatch -> {
                         windowMismatch = true
+                        populatedTree = false
                         emptyList()
                     }
                 }
@@ -227,6 +283,7 @@ class BastionAccessibilityService : AccessibilityService() {
                     PolicyCheckResult(false, emptyList())
                 }
             },
+            populatedTreeProvider = { populatedTree },
         )
 
         if (windowMismatch && decision is AccessibilityDecision.TransientUnavailable) {
@@ -389,11 +446,12 @@ class BastionAccessibilityService : AccessibilityService() {
 
     private fun collectUrlNodesSafely(packageName: String): NodeCollectionResult {
         val browser = SupportedBrowser.fromPackage(packageName)
-            ?: return NodeCollectionResult.Matched(emptyList())
+            ?: return NodeCollectionResult.Matched(emptyList(), populated = false)
         val root = findWindowRootForPackage(packageName)
             ?: return NodeCollectionResult.WindowMismatch
 
         val snapshots = mutableListOf<UrlNodeSnapshot>()
+        var visited = 0
         try {
             // Fast path: query known address-bar resource IDs directly.
             for (viewId in browser.knownViewIdsFor(packageName)) {
@@ -415,7 +473,6 @@ class BastionAccessibilityService : AccessibilityService() {
             // Graceful fallback when browser resource IDs change: bounded traversal skipping WebViews.
             val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
             queue.add(root to 0)
-            var visited = 0
             while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
                 val (node, depth) = queue.removeFirst()
                 visited++
@@ -450,7 +507,7 @@ class BastionAccessibilityService : AccessibilityService() {
         } finally {
             recycleIfLegacy(root)
         }
-        return NodeCollectionResult.Matched(snapshots)
+        return NodeCollectionResult.Matched(snapshots, populated = visited > 1)
     }
 
     private fun AccessibilityNodeInfo.toSnapshot(): UrlNodeSnapshot = UrlNodeSnapshot(
@@ -497,7 +554,10 @@ class BastionAccessibilityService : AccessibilityService() {
     private fun teardown() {
         periodicJob?.cancel()
         periodicJob = null
-        evaluationInFlight.set(false)
+        synchronized(evalLock) {
+            pendingEvaluation = null
+            evaluationInFlight = false
+        }
         AccessibilityRuntimeState.setConnected(false)
         if (activeInstance === this) {
             activeInstance = null
