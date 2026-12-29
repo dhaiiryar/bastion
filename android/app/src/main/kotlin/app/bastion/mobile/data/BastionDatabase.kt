@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "blocks")
@@ -79,6 +81,11 @@ data class AppPreferencesEntity(
     val appBlockingDesiredEnabled: Boolean = false,
     val lastVpnRevokedReason: String? = null,
     val lastVpnRevokedAtSecs: Long? = null,
+    val accessibilityOptInEnabled: Boolean = false,
+    val accessibilityDisclosureAccepted: Boolean = false,
+    val accessibilityDisclosureVersion: Int = 0,
+    val accessibilityDisclosureAcceptedAtSecs: Long? = null,
+    val accessibilityUrlInspectionEnabled: Boolean = true,
 )
 
 @Dao
@@ -174,7 +181,7 @@ interface PreferencesDao {
         FiredAllowanceWarningEntity::class,
         AppPreferencesEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class BastionDatabase : RoomDatabase() {
@@ -187,13 +194,26 @@ abstract class BastionDatabase : RoomDatabase() {
     companion object {
         private const val DB_NAME = "bastion_local.db"
 
+        /** Adds opt-in Accessibility consent columns without disturbing blocks, locks, or clock anchors. */
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN accessibilityOptInEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN accessibilityDisclosureAccepted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN accessibilityDisclosureVersion INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN accessibilityDisclosureAcceptedAtSecs INTEGER")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN accessibilityUrlInspectionEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun create(context: Context): BastionDatabase =
             Room.databaseBuilder(context.applicationContext, BastionDatabase::class.java, DB_NAME)
+                .addMigrations(MIGRATION_1_2)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
 
         fun createInMemory(context: Context): BastionDatabase =
             Room.inMemoryDatabaseBuilder(context.applicationContext, BastionDatabase::class.java)
+                .addMigrations(MIGRATION_1_2)
                 .allowMainThreadQueries()
                 .build()
     }

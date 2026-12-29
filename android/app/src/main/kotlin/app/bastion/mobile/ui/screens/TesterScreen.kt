@@ -130,7 +130,7 @@ fun TesterScreen(
             }
             if (tab == TesterTab.URL) {
                 Text(
-                    text = "Path rules match here in Rule tester. DNS blocking on non-root Android sees hostnames only in Phase 1.",
+                    text = "Path rules match here in Rule tester. Live path blocking uses the optional Accessibility guard (Chrome, Brave, Edge, Firefox) strictly on-device; DNS blocking covers hostnames only.",
                     color = p.textMuted,
                     fontSize = 12.sp,
                 )

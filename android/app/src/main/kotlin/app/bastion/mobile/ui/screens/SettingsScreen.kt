@@ -1,5 +1,6 @@
 package app.bastion.mobile.ui.screens
 
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -38,6 +39,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BuildConfig
+import app.bastion.mobile.core.AccessibilityDisclosurePolicy
+import app.bastion.mobile.core.AccessibilityRuntimeSnapshot
 import app.bastion.mobile.core.CidrRouting
 import app.bastion.mobile.core.DuplicateStrategy
 import app.bastion.mobile.core.ExportImportSupport
@@ -45,6 +48,8 @@ import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.ImportPreview
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
+import app.bastion.mobile.core.RestrictedSettingsGuide
+import app.bastion.mobile.core.RestrictedSettingsStatus
 import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.ui.components.MetricPair
@@ -71,7 +76,12 @@ import java.util.TimeZone
 fun SettingsScreen(
     prefs: AppPreferencesEntity,
     health: PermissionHealthSnapshot,
+    accessibilitySnapshot: AccessibilityRuntimeSnapshot,
     onUpdatePrefs: ((AppPreferencesEntity) -> AppPreferencesEntity) -> Unit,
+    onRequestEnableAccessibility: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onWithdrawAccessibilityConsent: () -> Unit,
     onOpenNetworkSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
@@ -552,22 +562,164 @@ fun SettingsScreen(
             }
         }
 
+        // Optional AccessibilityService for instant app blocking & best-effort browser URL/path rules
+        SectionLabel("Instant and URL blocking (optional)")
+        val restrictedCopy = RestrictedSettingsGuide.copyFor(health.restrictedSettingsStatus, Build.VERSION.SDK_INT)
+        val hasConsent = AccessibilityDisclosurePolicy.hasValidConsent(
+            prefs.accessibilityDisclosureAccepted,
+            prefs.accessibilityDisclosureVersion,
+        )
+        val (a11yStatusLabel, a11yStatusColor) = when {
+            health.accessibilityEnabled && health.accessibilityConnected && health.urlInspectionDegradedBrowser != null ->
+                "Degraded" to p.warn
+            health.accessibilityEnabled && health.accessibilityConnected ->
+                "Active" to p.ok
+            health.accessibilityEnabled ->
+                "Reconnect" to p.warn
+            health.accessibilityOptInEnabled && health.restrictedSettingsStatus == RestrictedSettingsStatus.LIKELY_RESTRICTED ->
+                "Restricted" to p.warn
+            health.accessibilityOptInEnabled ->
+                "Turned off" to p.warn
+            else ->
+                "Not enabled" to p.idle
+        }
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Accessibility guard",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Instant foreground app blocking and best-effort address-bar URL rules for Chrome, Brave, Edge, and Firefox.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                PillBadge(text = a11yStatusLabel, color = a11yStatusColor)
+            }
+
+            if (hasConsent) {
+                HorizontalDivider(color = p.border)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Inspect browser address-bar URLs",
+                            color = p.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "Strictly on-device in memory. Never logged, stored, or uploaded.",
+                            color = p.textMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                    Switch(
+                        checked = prefs.accessibilityUrlInspectionEnabled,
+                        onCheckedChange = { on ->
+                            onUpdatePrefs { it.copy(accessibilityUrlInspectionEnabled = on) }
+                        },
+                    )
+                }
+                MetricPair("Instant app blocks", accessibilitySnapshot.instantBlocksCount.toString(), monospace = true)
+                MetricPair("URL rule blocks", accessibilitySnapshot.urlBlocksCount.toString(), monospace = true)
+                health.urlInspectionDegradedBrowser?.let { browser ->
+                    Text(
+                        text = "Address-bar layout unavailable for $browser. Domain-level DNS blocking still applies.",
+                        color = p.warn,
+                        fontSize = 12.sp,
+                    )
+                }
+                OutlinedButton(onClick = onOpenAccessibilitySettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Accessibility settings")
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onRequestEnableAccessibility) {
+                        Text("Review disclosure")
+                    }
+                    TextButton(onClick = onWithdrawAccessibilityConsent) {
+                        Text("Withdraw consent", color = p.danger)
+                    }
+                }
+            } else {
+                Text(
+                    text = "Not a disability tool. Requires reading the standalone disclosure and giving consent before opening Android Accessibility settings.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                )
+                OutlinedButton(onClick = onRequestEnableAccessibility, modifier = Modifier.fillMaxWidth()) {
+                    Text("Enable Accessibility guard")
+                }
+            }
+
+            if (restrictedCopy != null && !health.accessibilityEnabled) {
+                HorizontalDivider(color = p.border)
+                Text(
+                    text = restrictedCopy.title,
+                    color = p.warn,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = restrictedCopy.summary,
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                )
+                restrictedCopy.steps.forEachIndexed { idx, step ->
+                    Text(
+                        text = "${idx + 1}. $step",
+                        color = p.textPrimary,
+                        fontSize = 12.sp,
+                    )
+                }
+                OutlinedButton(onClick = onOpenAppInfo, modifier = Modifier.fillMaxWidth()) {
+                    Text("Open App Info")
+                }
+            }
+        }
+
         // Privacy, limitations, and safe recovery
         SectionLabel("Privacy and recovery")
         SurfaceCard {
             MetricPair("Version", BuildConfig.VERSION_NAME, monospace = true)
             Text(
-                text = "Zero remote servers, user accounts, or analytics SDKs. DNS queries are evaluated in memory and never uploaded.",
+                text = "Zero remote servers, user accounts, or analytics SDKs. DNS queries and optional address-bar URL checks run strictly in memory and are never logged or uploaded.",
                 color = p.textSecondary,
                 fontSize = 12.sp,
             )
+            HorizontalDivider(color = p.border)
             Text(
-                text = "Non-root Android limits: one active VPN per profile, raw ICMP/ICMPv6 ping is dropped inside the relay, DoH to unlisted IPs can bypass DNS filtering, and clearing app data resets locks and clock anchors.",
+                text = "Known bypasses on non-root Android",
+                color = p.textPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            AccessibilityDisclosurePolicy.knownBypasses.forEach { bypass ->
+                Text(
+                    text = "${bypass.title}: ${bypass.detail}",
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            HorizontalDivider(color = p.border)
+            Text(
+                text = "Other limits: one active VPN per profile, raw ICMP/ICMPv6 ping is dropped inside the relay, DoH to unlisted IPs can bypass DNS filtering, and clearing app data resets locks and clock anchors.",
                 color = p.textMuted,
                 fontSize = 12.sp,
             )
             Text(
-                text = "Safe recovery: turn off VPN in Quick Settings, revoke Usage Access in Settings, Force Stop, or boot into Safe Mode to restore normal access immediately.",
+                text = "Safe recovery: turn off VPN in Quick Settings, disable Accessibility, revoke Usage Access in Settings, Force Stop, or boot into Safe Mode to restore normal access immediately.",
                 color = p.textMuted,
                 fontSize = 12.sp,
             )

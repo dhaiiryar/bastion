@@ -8,6 +8,7 @@ import app.bastion.mobile.core.ClockSource
 import app.bastion.mobile.core.PersistedClockAnchor
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
+import app.bastion.mobile.service.BastionAccessibilityService
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.NotificationHelper
 import kotlinx.coroutines.CompletableDeferred
@@ -44,7 +45,10 @@ class BastionApplication : Application() {
             context = this,
             db = database,
             clockGuardProvider = { awaitClockGuard() },
-            onPolicyChanged = { BastionVpnService.notifyPolicyChanged() },
+            onPolicyChanged = {
+                BastionVpnService.notifyPolicyChanged()
+                BastionAccessibilityService.notifyPolicyChanged()
+            },
         )
         appScope.launch {
             val persisted = try {

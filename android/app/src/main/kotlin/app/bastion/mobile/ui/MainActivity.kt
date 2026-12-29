@@ -8,6 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,15 +39,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.AccessibilityDisclosurePolicy
+import app.bastion.mobile.core.AccessibilityRuntimeState
 import app.bastion.mobile.core.HealthIssue
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.VpnDisclosureGate
 import app.bastion.mobile.core.VpnDisclosureState
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.service.BastionEnforcementService
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
+import app.bastion.mobile.ui.components.AccessibilityDisclosureDialog
 import app.bastion.mobile.ui.components.VpnDisclosureDialog
 import app.bastion.mobile.ui.screens.BlocksScreen
 import app.bastion.mobile.ui.screens.DashboardScreen
@@ -120,8 +125,10 @@ class MainActivity : ComponentActivity() {
             var hasAppRules by remember { mutableStateOf(false) }
             var nowEpochSecs by remember { mutableStateOf(app.clockGuard.effectiveNowSecs()) }
             var vpnSnapshot by remember { mutableStateOf(BastionVpnState.snapshot()) }
+            var accessibilitySnapshot by remember { mutableStateOf(AccessibilityRuntimeState.snapshot()) }
             var clockStatus by remember { mutableStateOf(app.clockGuard.status()) }
             var refreshToken by remember { mutableStateOf(0) }
+            var showAccessibilityDisclosure by remember { mutableStateOf(false) }
 
             val theme = BastionThemePreset.fromId(prefs.themeId)
             val uiScale = BastionUiScale.fromId(prefs.uiScaleId)
@@ -129,6 +136,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 while (true) {
                     vpnSnapshot = BastionVpnState.snapshot()
+                    accessibilitySnapshot = AccessibilityRuntimeState.snapshot()
                     clockStatus = app.clockGuard.status()
                     nowEpochSecs = clockStatus.effectiveNowSecs
                     delay(1000L)
@@ -152,6 +160,9 @@ class MainActivity : ComponentActivity() {
                 vpnRevokedReason = prefs.lastVpnRevokedReason,
                 hasWebRules = hasWebRules,
                 hasAppRules = hasAppRules,
+                accessibilityOptInEnabled = prefs.accessibilityOptInEnabled,
+                accessibilityConnected = accessibilitySnapshot.serviceConnected,
+                urlInspectionDegradedBrowser = accessibilitySnapshot.degradedBrowserFamily,
             )
 
             BastionTheme(preset = theme, uiScale = uiScale) {
@@ -233,9 +244,34 @@ class MainActivity : ComponentActivity() {
                             NavTab.SETTINGS -> SettingsScreen(
                                 prefs = prefs,
                                 health = health,
+                                accessibilitySnapshot = accessibilitySnapshot,
                                 onUpdatePrefs = { transform ->
                                     scope.launch {
                                         app.repository.updatePreferences(transform)
+                                        refreshToken += 1
+                                    }
+                                },
+                                onRequestEnableAccessibility = { showAccessibilityDisclosure = true },
+                                onOpenAccessibilitySettings = {
+                                    if (AccessibilityDisclosurePolicy.hasValidConsent(
+                                            prefs.accessibilityDisclosureAccepted,
+                                            prefs.accessibilityDisclosureVersion,
+                                        )
+                                    ) {
+                                        openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                    } else {
+                                        showAccessibilityDisclosure = true
+                                    }
+                                },
+                                onOpenAppInfo = {
+                                    openSettingsSafe(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        "package:$packageName".toUri(),
+                                    )
+                                },
+                                onWithdrawAccessibilityConsent = {
+                                    scope.launch {
+                                        app.repository.withdrawAccessibilityConsent()
                                         refreshToken += 1
                                     }
                                 },
@@ -259,6 +295,26 @@ class MainActivity : ComponentActivity() {
                         otherVpnActive = vpnDisclosureState.otherVpnActive,
                         onAccept = { vpnDisclosureGate.accept() },
                         onDecline = { vpnDisclosureGate.decline() },
+                    )
+                }
+
+                if (showAccessibilityDisclosure) {
+                    val restrictedCopy = if (!health.accessibilityEnabled) {
+                        RestrictedSettingsGuide.copyFor(health.restrictedSettingsStatus, Build.VERSION.SDK_INT)
+                    } else {
+                        null
+                    }
+                    AccessibilityDisclosureDialog(
+                        restrictedCopy = restrictedCopy,
+                        onAgreeAndOpenSettings = {
+                            showAccessibilityDisclosure = false
+                            scope.launch {
+                                app.repository.recordAccessibilityConsent()
+                                refreshToken += 1
+                                openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                            }
+                        },
+                        onDecline = { showAccessibilityDisclosure = false },
                     )
                 }
             }
@@ -346,6 +402,15 @@ class MainActivity : ComponentActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
+            }
+            "accessibility_disabled", "accessibility_disconnected" -> {
+                openSettingsSafe(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            }
+            "accessibility_restricted" -> {
+                openSettingsSafe(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    "package:$packageName".toUri(),
+                )
             }
         }
     }

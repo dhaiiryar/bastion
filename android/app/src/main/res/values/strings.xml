@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">Bastion Instant &amp; URL Guard</string>
+    <string name="accessibility_service_summary">Optional on-device instant app and browser URL blocking</string>
+    <string name="accessibility_service_description">Optional blocking helper for Bastion. Reads foreground app package names to block apps immediately when opened, and reads the visible address bar in supported browsers (Chrome, Brave, Edge, Firefox) to enforce path rules such as youtube.com/shorts. All checks happen strictly on-device in memory with no logging, storage, or upload. Bastion is not an accessibility tool for disabilities.</string>
+</resources>
