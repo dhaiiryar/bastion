@@ -60,8 +60,6 @@ Builds:
       # Pre-fetch locked crates for host (uniffi-bindgen) and both Android ABIs while network is available.
       - cargo fetch --locked --manifest-path ../Cargo.toml
       - cargo fetch --locked --manifest-path ../Cargo.toml --target aarch64-linux-android --target x86_64-linux-android
-      # Pre-fetch Gradle wrapper (9.3.1), plugins, KSP, and Maven dependencies while network is available.
-      - ./gradlew --no-daemon :app:assembleRelease --dry-run
     build:
       - export PATH="$HOME/.cargo/bin:$PATH"
       # Match android/app/build.gradle.kts ndkVersion = "29.0.14206865".
@@ -82,9 +80,10 @@ Builds:
       - export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' "--remap-path-prefix=${REPO_ROOT}=/workspace" "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" "--remap-path-prefix=${RUSTUP_HOME_DIR}=/rustup" "--remap-path-prefix=${RUSTC_SYSROOT}=/rustc-sysroot")"
       - ../android/scripts/build-native.sh
       - ../android/scripts/check-elf-alignment.sh app/src/main/jniLibs
-      # Build unsigned release APK offline using the pinned Gradle 9.3.1 wrapper
-      # (dependenciesInfo disabled in build.gradle.kts; maintainers may adapt to fdroidserver `gradle: yes`).
-      - ./gradlew --no-daemon --offline :app:assembleRelease
+      # Build unsigned release APK using the pinned Gradle 9.3.1 wrapper (dependenciesInfo disabled).
+      # Omit --offline so Gradle resolves task-time Maven/KSP artifacts and AGP transforms matching
+      # fdroidserver `gradle: yes` handling; Rust stays strictly offline via CARGO_NET_OFFLINE=true.
+      - ./gradlew --no-daemon :app:assembleRelease
       - ../android/scripts/check-elf-alignment.sh app/build/outputs/apk/release/app-release-unsigned.apk
     ndk: "29.0.14206865"
     output: app/build/outputs/apk/release/app-release-unsigned.apk

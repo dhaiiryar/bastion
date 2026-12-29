@@ -179,10 +179,6 @@ def check_fdroid_recipe(
             f"pinned cargo-ndk {EXPECTED_CARGO_NDK_VERSION} --locked",
         ),
         (r"cargo fetch --locked", "cargo fetch --locked"),
-        (
-            r"\./gradlew\s+--no-daemon\s+:app:assembleRelease\s+--dry-run",
-            "Gradle dependency prefetch in prebuild",
-        ),
         (r"CARGO_NET_OFFLINE=true", "CARGO_NET_OFFLINE=true"),
         (r"unset\s+BASTION_KEYSTORE_PATH\s+BASTION_KEYSTORE_PASSWORD\s+BASTION_KEY_ALIAS\s+BASTION_KEY_PASSWORD", "unset BASTION_KEYSTORE_*"),
         (r"--remap-path-prefix=\$\{REPO_ROOT\}=/workspace", "repo root path remap"),
@@ -190,14 +186,23 @@ def check_fdroid_recipe(
         (r"--remap-path-prefix=\$\{RUSTUP_HOME_DIR\}=/rustup", "RUSTUP_HOME path remap"),
         (r"--remap-path-prefix=\$\{RUSTC_SYSROOT\}=/rustc-sysroot", "rustc sysroot path remap"),
         (
-            r"\./gradlew\s+--no-daemon\s+--offline\s+:app:assembleRelease",
-            "offline Gradle wrapper assembleRelease",
+            r"\./gradlew\s+--no-daemon\s+:app:assembleRelease\s*$",
+            "Gradle wrapper assembleRelease",
         ),
         (r"build-native\.sh", "build-native.sh invocation"),
         (r"check-elf-alignment\.sh", "check-elf-alignment.sh verification"),
     ]
+    if "--dry-run" in active:
+        raise SystemExit(
+            f"{recipe_path}: do not use --dry-run to prefetch Gradle/Maven dependencies"
+        )
+    if re.search(r"\./gradlew\b.*--offline\b", active):
+        raise SystemExit(
+            f"{recipe_path}: do not pass --offline to ./gradlew without a real task-time Maven prefetch"
+        )
+
     for pattern, label in required_patterns:
-        if not re.search(pattern, active):
+        if not re.search(pattern, active, flags=re.M):
             raise SystemExit(f"{recipe_path}: missing required recipe directive ({label})")
 
     if f"Gradle {gradle_version}" not in raw:

@@ -640,7 +640,8 @@ class TestFdroidMetadata(unittest.TestCase):
             recipe = root / "packaging/fdroid/app.bastion.mobile.yml"
             recipe.write_text(
                 recipe.read_text(encoding="utf-8").replace(
-                    "./gradlew --no-daemon :app:assembleRelease --dry-run", ""
+                    "./gradlew --no-daemon :app:assembleRelease",
+                    "./gradlew --no-daemon --offline :app:assembleRelease",
                 ),
                 encoding="utf-8",
             )
@@ -651,7 +652,7 @@ class TestFdroidMetadata(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("Gradle dependency prefetch", proc.stderr)
+            self.assertIn("--offline", proc.stderr)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)
