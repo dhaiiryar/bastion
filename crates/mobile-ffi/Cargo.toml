@@ -21,7 +21,7 @@ required-features = ["bindgen-cli"]
 
 [features]
 default = []
-bindgen-cli = ["uniffi/cli"]
+bindgen-cli = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
 bastion-core.workspace = true
