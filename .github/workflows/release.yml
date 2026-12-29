@@ -31,6 +31,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Resolve and validate release version
         id: resolve
@@ -103,6 +104,8 @@ jobs:
 
           print(f"Validated version {expected} across: " + ", ".join(validated))
           PY
+
+          python3 android/scripts/check-version.py --version "$VERSION" --current-tag "$TAG"
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -186,7 +189,9 @@ jobs:
           ref: ${{ needs.validate-version.outputs.tag }}
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -304,9 +309,145 @@ jobs:
           path: release-assets/*.rpm
           if-no-files-found: error
 
+  build-android:
+    name: Build Android (APK and AAB)
+    needs: validate-version
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-version.outputs.tag }}
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Rust toolchain for Android
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Ensure pinned Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PINNED_NDK="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
+          if [[ -z "$PINNED_NDK" ]]; then
+            echo "FAIL: ndkVersion is not pinned in android/app/build.gradle.kts" >&2
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "FAIL: ANDROID_HOME / ANDROID_SDK_ROOT is unset" >&2
+            exit 1
+          fi
+          NDK_PATH="$SDK_ROOT/ndk/$PINNED_NDK"
+          if [[ ! -d "$NDK_PATH" ]]; then
+            echo "Installing pinned NDK $PINNED_NDK..."
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$PINNED_NDK"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Build native libraries and UniFFI bindings
+        run: ./android/scripts/build-native.sh
+
+      - name: Prepare optional release signing keystore
+        id: signing
+        env:
+          BASTION_KEYSTORE_BASE64: ${{ secrets.BASTION_KEYSTORE_BASE64 }}
+          BASTION_KEYSTORE_PASSWORD: ${{ secrets.BASTION_KEYSTORE_PASSWORD }}
+          BASTION_KEY_ALIAS: ${{ secrets.BASTION_KEY_ALIAS }}
+          BASTION_KEY_PASSWORD: ${{ secrets.BASTION_KEY_PASSWORD }}
+        run: ./android/scripts/prepare-signing.sh --out-dir "$RUNNER_TEMP/android-signing"
+
+      - name: Run unit tests, lint, and build signed release APK and AAB
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: android
+        env:
+          BASTION_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          BASTION_KEYSTORE_PASSWORD: ${{ secrets.BASTION_KEYSTORE_PASSWORD }}
+          BASTION_KEY_ALIAS: ${{ secrets.BASTION_KEY_ALIAS }}
+          BASTION_KEY_PASSWORD: ${{ secrets.BASTION_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:bundleRelease
+
+      - name: Run unit tests, lint, and build unsigned verification APK and AAB
+        if: steps.signing.outputs.signed != 'true'
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:bundleRelease
+
+      - name: Verify signatures, 16 KB alignment, and stage Android artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.validate-version.outputs.version }}"
+          OUT_DIR="${PWD}/release-assets"
+          mkdir -p "$OUT_DIR"
+          shopt -s nullglob
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          aabs=(android/app/build/outputs/bundle/release/*.aab)
+          if [[ ${#apks[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 release APK, found ${#apks[@]}" >&2
+            exit 1
+          fi
+          if [[ ${#aabs[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 release AAB, found ${#aabs[@]}" >&2
+            exit 1
+          fi
+          ./android/scripts/check-elf-alignment.sh "${apks[0]}" android/app/src/main/jniLibs
+          if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
+            if [[ -z "$APKSIGNER" ]]; then
+              echo "FAIL: apksigner not found under ${ANDROID_HOME}/build-tools" >&2
+              exit 1
+            fi
+            "$APKSIGNER" verify --verbose "${apks[0]}"
+            AAB_VERIFY="$(jarsigner -verify "${aabs[0]}")"
+            echo "$AAB_VERIFY"
+            if echo "$AAB_VERIFY" | grep -q "jar is unsigned" || ! echo "$AAB_VERIFY" | grep -q "jar verified"; then
+              echo "FAIL: AAB signature verification failed for ${aabs[0]}" >&2
+              exit 1
+            fi
+            cp "${apks[0]}" "${OUT_DIR}/bastion-android-v${VER}.apk"
+            cp "${aabs[0]}" "${OUT_DIR}/bastion-android-v${VER}.aab"
+          else
+            echo "No signing secrets configured; staging unsigned verification artifacts."
+            cp "${apks[0]}" "${OUT_DIR}/bastion-android-v${VER}-unsigned.apk"
+            cp "${aabs[0]}" "${OUT_DIR}/bastion-android-v${VER}-unsigned.aab"
+          fi
+
+      - name: Clean up decoded signing keystore
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/android-signing"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            release-assets/*.apk
+            release-assets/*.aab
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: [validate-version, build-extension, build-linux, build-rpm]
+    needs: [validate-version, build-extension, build-linux, build-rpm, build-android]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all build artifacts
@@ -323,7 +464,9 @@ jobs:
             -name '*.rpm' -o \
             -name '*.tar.gz' -o \
             -name '*.zip' -o \
-            -name '*.xpi' \
+            -name '*.xpi' -o \
+            -name '*.apk' -o \
+            -name '*.aab' \
           \) -exec cp -t dist {} +
           ls -la dist
 
@@ -347,6 +490,8 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/*.xpi
+            dist/*.apk
+            dist/*.aab
 
       - name: Conditionally GPG-sign SHA256SUMS
         env:

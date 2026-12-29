@@ -8,6 +8,8 @@ plugins {
 android {
     namespace = "app.bastion.mobile"
     compileSdk = 36
+    // Pin NDK r29 (preinstalled on ubuntu-24.04 CI; defaults to 16 KB ELF page alignment).
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         applicationId = "app.bastion.mobile"
@@ -25,20 +27,35 @@ android {
     signingConfigs {
         val keystorePath = System.getenv("BASTION_KEYSTORE_PATH")
         if (!keystorePath.isNullOrBlank()) {
+            val ksPassword = System.getenv("BASTION_KEYSTORE_PASSWORD")
+            val alias = System.getenv("BASTION_KEY_ALIAS")
+            val keyPass = System.getenv("BASTION_KEY_PASSWORD")
+            require(!ksPassword.isNullOrBlank() && !alias.isNullOrBlank() && !keyPass.isNullOrBlank()) {
+                "BASTION_KEYSTORE_PATH is set, so BASTION_KEYSTORE_PASSWORD, BASTION_KEY_ALIAS, and BASTION_KEY_PASSWORD must also be set."
+            }
             create("release") {
                 storeFile = file(keystorePath)
-                storePassword = System.getenv("BASTION_KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("BASTION_KEY_ALIAS")
-                keyPassword = System.getenv("BASTION_KEY_PASSWORD")
+                storePassword = ksPassword
+                keyAlias = alias
+                keyPassword = keyPass
             }
         }
     }
 
     buildTypes {
         release {
+            // Keep R8 shrinking disabled until JNA (com.sun.jna.**) and UniFFI (uniffi.**)
+            // keep rules are verified in release instrumented tests; reflective JNI lookups
+            // fail at runtime with UnsatisfiedLinkError or NoClassDefFoundError if stripped.
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
         }
+    }
+
+    dependenciesInfo {
+        // Omit encrypted Play Store dependency metadata for reproducible and F-Droid builds.
+        includeInApk = false
+        includeInBundle = false
     }
 
     compileOptions {

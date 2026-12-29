@@ -209,6 +209,10 @@ Run the self-contained packaging test suite (requires no root privileges or netw
 ./packaging/tests/test-packaging.sh
 ```
 
+## Android releases
+
+For Android build reproducibility pins (`rust-toolchain.toml`, `ndkVersion`, `dependenciesInfo`, `--remap-path-prefix`, and 16 KB ELF alignment checks), GitHub Actions signing secrets, Google Play Upload Key enrollment, and the direct-APK rollout checklist, see [docs/android-release.md](docs/android-release.md).
+
 ## Contributing & Community
 
 Contributions are welcome!
