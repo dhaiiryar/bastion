@@ -5,6 +5,7 @@
 
 pub mod block;
 pub mod engine;
+pub mod export;
 pub mod frozen;
 pub mod lock;
 pub mod policy;
@@ -14,6 +15,11 @@ pub mod stats;
 
 pub use block::{Block, BlockId, BlockSettings, Mode, ValidationError};
 pub use engine::{EffectivePolicy, PolicySnapshot, RuntimeBlockState, evaluate};
+pub use export::{
+    DuplicateStrategy, EXPORT_FORMAT_ID, EXPORT_FORMAT_VERSION, ExportEnvelope, ExportError, ExportSource,
+    ExportedBlock, ExportedLock, ImportActionKind, ImportItemAction, ImportItemSummary, ImportMode, ImportPlan,
+    ImportPreview, export_blocks, parse_and_migrate_export, plan_import,
+};
 pub use frozen::{FrozenError, FrozenMode, FrozenSession, ParseFrozenModeError};
 pub use lock::{Context, Lock, LockError, Proof, Protection};
 pub use policy::{PolicyError, Weakening, check_change};

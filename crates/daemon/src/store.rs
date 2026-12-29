@@ -363,6 +363,35 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Atomically applies block upserts and deletions (including dependent rows) in one transaction.
+    pub fn apply_block_mutations(&self, upserts: &[Block], deletes: &[BlockId]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction().context("failed to begin import transaction")?;
+        let updated_at = Timestamp::now().as_second();
+        for block in upserts {
+            let id = block.id.to_string();
+            let data = serde_json::to_string(block).context("failed to serialise imported block")?;
+            tx.execute(
+                "INSERT INTO blocks (id, data, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                params![id, data, updated_at],
+            )
+            .context("failed to persist imported block")?;
+        }
+        for id in deletes {
+            let id_str = id.to_string();
+            tx.execute("DELETE FROM blocks WHERE id = ?1", params![id_str]).context("failed to delete block")?;
+            tx.execute("DELETE FROM break_anchors WHERE block_id = ?1", params![id_str])
+                .context("failed to delete break anchor")?;
+            tx.execute("DELETE FROM allowance_sessions WHERE block_id = ?1", params![id_str])
+                .context("failed to delete allowance session")?;
+            tx.execute("DELETE FROM allowance_usage_events WHERE block_id = ?1", params![id_str])
+                .context("failed to delete rolling allowance usage events")?;
+        }
+        tx.commit().context("failed to commit import transaction")?;
+        Ok(())
+    }
+
     pub fn add_usage(&self, date: &str, kind: UsageKind, target: &str, secs: u32) -> Result<()> {
         self.conn
             .execute(

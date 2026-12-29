@@ -7,8 +7,9 @@ use std::str::FromStr as _;
 use anyhow::{Context as _, Result, bail};
 use bastion_core::schedule::parse_slots;
 use bastion_core::{
-    AllowanceStatus, AppRule, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport, FrozenMode, Mode,
-    RefillPeriod, Schedule, UsageKind, WebRule,
+    AllowanceStatus, AppRule, BlockSettings, BreakConfig, BreakStatus, DailyAllowance, DailyReport, DuplicateStrategy,
+    ExportSource, FrozenMode, ImportActionKind, ImportMode, ImportPreview, Mode, RefillPeriod, Schedule, UsageKind,
+    WebRule,
 };
 use bastion_ipc::{
     AppAllowanceTrackingMode, AppEnforcerKind, AppEnforcerStatus, BlockInfo, BrowserEnforcerStatus,
@@ -90,6 +91,59 @@ enum Command {
     Allowance(AllowanceArgs),
     /// Inspect and control periodic work/break cycles.
     Breaks(BreaksArgs),
+    /// Export blocks as a portable, versioned JSON file (strips password hashes and boot IDs).
+    Export {
+        /// Destination file path (omit or pass `-` to write to stdout).
+        #[arg(value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Import blocks from a versioned JSON export file with lock-protection checks.
+    Import {
+        /// Source JSON file path (or `-` to read from stdin).
+        #[arg(value_name = "FILE")]
+        input: PathBuf,
+        /// How to combine imported blocks with existing blocks.
+        #[arg(long, value_enum, default_value_t = ImportModeArg::Merge)]
+        mode: ImportModeArg,
+        /// How to handle imported blocks matching an existing block by ID or unique name.
+        #[arg(long, value_enum, default_value_t = DuplicateStrategyArg::Skip)]
+        on_duplicate: DuplicateStrategyArg,
+        /// Preview planned changes and lock checks without modifying any blocks.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ImportModeArg {
+    Merge,
+    Replace,
+}
+
+impl From<ImportModeArg> for ImportMode {
+    fn from(arg: ImportModeArg) -> Self {
+        match arg {
+            ImportModeArg::Merge => Self::Merge,
+            ImportModeArg::Replace => Self::Replace,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DuplicateStrategyArg {
+    Skip,
+    Update,
+    Rename,
+}
+
+impl From<DuplicateStrategyArg> for DuplicateStrategy {
+    fn from(arg: DuplicateStrategyArg) -> Self {
+        match arg {
+            DuplicateStrategyArg::Skip => Self::Skip,
+            DuplicateStrategyArg::Update => Self::Update,
+            DuplicateStrategyArg::Rename => Self::Rename,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -404,6 +458,19 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Stats(args) => dispatch_stats(&mut client, args.action).await?,
         Command::Allowance(args) => dispatch_allowance(&mut client, args.action).await?,
         Command::Breaks(args) => dispatch_breaks(&mut client, args.action).await?,
+        Command::Export { output } => {
+            let response = client.call(&Request::ExportBlocks { source: Some(ExportSource::Desktop) }).await?;
+            return handle_export_response(response, output.as_deref(), cli.json);
+        }
+        Command::Import { input, mode, on_duplicate, dry_run } => {
+            let raw = read_import_input(&input)?;
+            let req = if dry_run {
+                Request::PreviewImportBlocks { json: raw, mode: mode.into(), duplicate_strategy: on_duplicate.into() }
+            } else {
+                Request::ImportBlocks { json: raw, mode: mode.into(), duplicate_strategy: on_duplicate.into() }
+            };
+            client.call(&req).await?
+        }
     };
 
     print_response(&response, cli.json);
@@ -864,8 +931,115 @@ fn print_response(response: &Response, json: bool) {
         Response::Allowances { allowances } => println!("{}", format_allowances(allowances)),
         Response::Breaks { breaks } => println!("{}", format_breaks(breaks)),
         Response::BreakStatus(status) => println!("{}", format_break_status(status)),
+        Response::ExportedBlocks { envelope } => {
+            println!("{}", serde_json::to_string_pretty(envelope).expect("envelope is serialisable"));
+        }
+        Response::ImportPreview(preview) => println!("{}", format_import_preview(preview, true)),
+        Response::ImportApplied { preview } => println!("{}", format_import_preview(preview, false)),
         Response::Error { error } => eprintln!("error: {error}"),
     }
+}
+
+fn handle_export_response(response: Response, output: Option<&std::path::Path>, json: bool) -> Result<bool> {
+    match response {
+        Response::ExportedBlocks { envelope } => {
+            let text = serde_json::to_string_pretty(&envelope).context("failed to serialize export envelope")?;
+            match output {
+                Some(path) if path != std::path::Path::new("-") => {
+                    std::fs::write(path, format!("{text}\n"))
+                        .with_context(|| format!("failed to write export file `{}`", path.display()))?;
+                    if json {
+                        let summary = serde_json::json!({
+                            "kind": "exported",
+                            "path": path.display().to_string(),
+                            "block_count": envelope.blocks.len(),
+                            "version": envelope.version,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                    } else {
+                        println!(
+                            "Exported {} block(s) (format v{}) to {}",
+                            envelope.blocks.len(),
+                            envelope.version,
+                            path.display()
+                        );
+                    }
+                }
+                _ => println!("{text}"),
+            }
+            Ok(true)
+        }
+        other => {
+            print_response(&other, json);
+            Ok(false)
+        }
+    }
+}
+
+fn read_import_input(path: &std::path::Path) -> Result<String> {
+    if path == std::path::Path::new("-") {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).context("failed to read import JSON from stdin")?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("failed to read import file `{}`", path.display()))
+    }
+}
+
+fn format_import_preview(preview: &ImportPreview, dry_run: bool) -> String {
+    let verb = if dry_run { "Import preview" } else { "Import applied" };
+    let mode = match preview.mode {
+        ImportMode::Merge => "merge",
+        ImportMode::Replace => "replace",
+    };
+    let dup = match preview.duplicate_strategy {
+        DuplicateStrategy::Skip => "skip",
+        DuplicateStrategy::Update => "update",
+        DuplicateStrategy::Rename => "rename",
+    };
+    let mut lines = vec![
+        format!("{verb} (mode={mode}, on_duplicate={dup}, file_blocks={}):", preview.total_in_file),
+        format!(
+            "  create={}, update={}, rename={}, skip={}, delete={}, rejected={}",
+            preview.create_count,
+            preview.update_count,
+            preview.rename_count,
+            preview.skip_count,
+            preview.delete_count,
+            preview.rejected_count
+        ),
+    ];
+    for item in &preview.items {
+        let action = match item.action {
+            ImportActionKind::Create => "create",
+            ImportActionKind::Update => "update",
+            ImportActionKind::Rename => "rename",
+            ImportActionKind::Skip => "skip",
+            ImportActionKind::Delete => "delete",
+            ImportActionKind::Reject => "REJECT",
+        };
+        let label = match &item.target_name {
+            Some(target) if target != &item.name => format!("{} -> {target}", item.name),
+            _ => item.name.clone(),
+        };
+        let mut line = format!(
+            "  [{action}] {label} ({} web, {} app, {})",
+            item.web_rule_count, item.app_rule_count, item.lock_label
+        );
+        if let Some(reason) = &item.reason {
+            line.push_str(" — ");
+            line.push_str(reason);
+        }
+        lines.push(line);
+        if let Some(warning) = &item.warning {
+            lines.push(format!("    warning: {warning}"));
+        }
+    }
+    if !preview.can_apply {
+        lines.push("Result: blocked by lock protection; no changes were made.".to_owned());
+    }
+    lines.join("\n")
 }
 
 fn print_status(status: &DaemonStatus) {
@@ -2167,5 +2341,64 @@ mod tests {
             detail: Some("GetForegroundWindow".to_owned()),
         };
         assert_eq!(format_window_tracker(&win_wt), "windows (active), GetForegroundWindow");
+    }
+
+    #[test]
+    fn parses_export_and_import_cli_commands_and_formats_preview() {
+        let export_cli = Cli::try_parse_from(["bastionctl", "export", "out.json"]).unwrap();
+        assert!(
+            matches!(export_cli.command, Command::Export { output: Some(p) } if p == std::path::Path::new("out.json"))
+        );
+
+        let import_cli = Cli::try_parse_from([
+            "bastionctl",
+            "import",
+            "in.json",
+            "--mode",
+            "replace",
+            "--on-duplicate",
+            "rename",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            import_cli.command,
+            Command::Import {
+                input,
+                mode: ImportModeArg::Replace,
+                on_duplicate: DuplicateStrategyArg::Rename,
+                dry_run: true,
+            } if input == std::path::Path::new("in.json")
+        ));
+
+        let preview = ImportPreview {
+            mode: ImportMode::Replace,
+            duplicate_strategy: DuplicateStrategy::Update,
+            total_in_file: 1,
+            create_count: 0,
+            update_count: 0,
+            rename_count: 0,
+            skip_count: 0,
+            delete_count: 0,
+            rejected_count: 1,
+            can_apply: false,
+            warnings: Vec::new(),
+            items: vec![bastion_core::ImportItemSummary {
+                action: ImportActionKind::Reject,
+                block_id: None,
+                existing_id: Some(Uuid::from_u128(1)),
+                name: "Locked".to_owned(),
+                target_name: None,
+                web_rule_count: 2,
+                app_rule_count: 0,
+                lock_label: "Password (secret stripped)".to_owned(),
+                reason: Some("deleting the block is not allowed: the block is password-locked".to_owned()),
+                warning: None,
+            }],
+        };
+        let rendered = format_import_preview(&preview, true);
+        assert!(rendered.contains("Import preview (mode=replace, on_duplicate=update, file_blocks=1):"));
+        assert!(rendered.contains("[REJECT] Locked"));
+        assert!(rendered.contains("blocked by lock protection"));
     }
 }

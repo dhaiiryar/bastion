@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use bastion_core::stats::{BreakConfig, BreakPhase};
 use bastion_core::{
-    AppIdentity, AppRule, Block, BlockSettings, Context, Lock, PolicyError, Proof, Protection, Schedule, WebRule,
-    check_change, evaluate, evaluate_break, format_local_date, format_local_week_key, normalize_app_target,
-    normalize_site_target,
+    AppIdentity, AppRule, Block, BlockSettings, Context, DuplicateStrategy, ExportSource, ImportMode, Lock,
+    PolicyError, Proof, Protection, Schedule, WebRule, check_change, evaluate, evaluate_break, export_blocks,
+    format_local_date, format_local_week_key, normalize_app_target, normalize_site_target, parse_and_migrate_export,
+    plan_import,
 };
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -587,6 +588,93 @@ pub fn doh_blocked_ipv6() -> Vec<String> {
     doh::DOH_IPV6.iter().map(|ip| (*ip).to_owned()).collect()
 }
 
+fn parse_import_mode(raw: &str) -> Result<ImportMode, MobileFfiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "merge" => Ok(ImportMode::Merge),
+        "replace" => Ok(ImportMode::Replace),
+        other => Err(MobileFfiError::Validation {
+            detail: format!("invalid import mode `{other}` (expected `merge` or `replace`)"),
+        }),
+    }
+}
+
+fn parse_duplicate_strategy(raw: &str) -> Result<DuplicateStrategy, MobileFfiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "skip" => Ok(DuplicateStrategy::Skip),
+        "update" => Ok(DuplicateStrategy::Update),
+        "rename" => Ok(DuplicateStrategy::Rename),
+        other => Err(MobileFfiError::Validation {
+            detail: format!("invalid duplicate strategy `{other}` (expected `skip`, `update`, or `rename`)"),
+        }),
+    }
+}
+
+/// Serializes a JSON array of [`Block`]s into a versioned `bastion.blocks` export envelope,
+/// stripping raw password hashes and device-specific boot IDs.
+#[uniffi::export]
+pub fn export_blocks_json(blocks_json: String, now_epoch_secs: i64) -> Result<String, MobileFfiError> {
+    let blocks: Vec<Block> = parse_json(&blocks_json)?;
+    let now = parse_timestamp(now_epoch_secs)?;
+    let envelope = export_blocks(&blocks, Some(now), Some(ExportSource::Android));
+    serde_json::to_string_pretty(&envelope).map_err(|e| MobileFfiError::Serialization { detail: e.to_string() })
+}
+
+/// Parses, migrates, and validates a `bastion.blocks` export JSON document.
+#[uniffi::export]
+pub fn validate_and_migrate_export_json(raw_json: String) -> Result<String, MobileFfiError> {
+    let envelope =
+        parse_and_migrate_export(&raw_json).map_err(|e| MobileFfiError::Validation { detail: e.to_string() })?;
+    to_json(&envelope)
+}
+
+/// Computes a lock-safe import preview JSON without mutating any blocks.
+#[uniffi::export]
+pub fn preview_import_blocks_json(
+    existing_blocks_json: String,
+    import_json: String,
+    mode: String,
+    duplicate_strategy: String,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+    boot_id: String,
+) -> Result<String, MobileFfiError> {
+    let existing: Vec<Block> = parse_json(&existing_blocks_json)?;
+    let envelope =
+        parse_and_migrate_export(&import_json).map_err(|e| MobileFfiError::Validation { detail: e.to_string() })?;
+    let import_mode = parse_import_mode(&mode)?;
+    let dup = parse_duplicate_strategy(&duplicate_strategy)?;
+    let now = parse_timestamp(now_epoch_secs)?;
+    let tz = resolve_timezone(tz_id.as_deref())?;
+    let local = now.to_zoned_datetime(tz).datetime();
+    let ctx = Context { now, local, boot_id: &boot_id };
+    let plan = plan_import(&existing, &envelope, import_mode, dup, &ctx, uuid::Uuid::new_v4);
+    to_json(&plan.preview)
+}
+
+/// Computes both the import preview and concrete validated mutations to apply atomically.
+#[uniffi::export]
+pub fn plan_import_blocks_json(
+    existing_blocks_json: String,
+    import_json: String,
+    mode: String,
+    duplicate_strategy: String,
+    now_epoch_secs: i64,
+    tz_id: Option<String>,
+    boot_id: String,
+) -> Result<String, MobileFfiError> {
+    let existing: Vec<Block> = parse_json(&existing_blocks_json)?;
+    let envelope =
+        parse_and_migrate_export(&import_json).map_err(|e| MobileFfiError::Validation { detail: e.to_string() })?;
+    let import_mode = parse_import_mode(&mode)?;
+    let dup = parse_duplicate_strategy(&duplicate_strategy)?;
+    let now = parse_timestamp(now_epoch_secs)?;
+    let tz = resolve_timezone(tz_id.as_deref())?;
+    let local = now.to_zoned_datetime(tz).datetime();
+    let ctx = Context { now, local, boot_id: &boot_id };
+    let plan = plan_import(&existing, &envelope, import_mode, dup, &ctx, uuid::Uuid::new_v4);
+    to_json(&plan)
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::civil::date;
@@ -757,5 +845,74 @@ mod tests {
     fn doh_lists_expose_canonical_entries() {
         assert!(doh_blocked_ipv4().iter().any(|ip| ip == "1.1.1.1"));
         assert!(doh_blocked_ipv6().iter().any(|ip| ip == "2606:4700:4700::1111"));
+    }
+
+    #[test]
+    fn export_and_import_helpers_round_trip_and_enforce_locks() {
+        let now = 1_800_000_000;
+        let mut s = BlockSettings::new("Social");
+        s.web_rules = vec!["reddit.com".parse().unwrap()];
+        s.app_rules = vec!["android:com.twitter.android".parse().unwrap()];
+        s.breaks = Some(BreakConfig { work_secs: 1500, break_secs: 300 });
+        let mut locked = Block::new(uuid::Uuid::from_u128(11), s);
+        locked.lock = Lock::timer(Timestamp::from_second(now).unwrap(), SignedDuration::from_hours(2)).unwrap();
+
+        let mut pw_block = Block::new(uuid::Uuid::from_u128(12), BlockSettings::new("PW"));
+        pw_block.lock = Lock::password("my-secret", TEST_SALT).unwrap();
+
+        let mut restart_block = Block::new(uuid::Uuid::from_u128(13), BlockSettings::new("Restart"));
+        restart_block.lock = Lock::Restart { boot_id: "boot-orig-99".to_owned() };
+
+        let existing_json = serde_json::to_string(&vec![locked.clone(), pw_block, restart_block]).unwrap();
+        let exported = export_blocks_json(existing_json.clone(), now).unwrap();
+        assert!(!exported.contains("my-secret"));
+        assert!(!exported.contains("$argon2"));
+        assert!(!exported.contains("boot-orig-99"));
+        assert!(!exported.contains("\"boot_id\""));
+
+        let migrated = validate_and_migrate_export_json(exported.clone()).unwrap();
+        let preview_raw = preview_import_blocks_json(
+            "[]".into(),
+            migrated,
+            "merge".into(),
+            "skip".into(),
+            now,
+            Some("UTC".into()),
+            "boot-dest-1".into(),
+        )
+        .unwrap();
+        let preview: bastion_core::ImportPreview = serde_json::from_str(&preview_raw).unwrap();
+        assert!(preview.can_apply);
+        assert_eq!(preview.create_count, 3);
+
+        // Attempting to replace all blocks with an empty export must reject all 3 locked blocks.
+        let empty = export_blocks_json("[]".into(), now).unwrap();
+        let blocked_raw = plan_import_blocks_json(
+            existing_json,
+            empty,
+            "replace".into(),
+            "skip".into(),
+            now,
+            Some("UTC".into()),
+            "boot-orig-99".into(),
+        )
+        .unwrap();
+        let blocked: bastion_core::ImportPlan = serde_json::from_str(&blocked_raw).unwrap();
+        assert!(!blocked.preview.can_apply);
+        assert_eq!(blocked.preview.rejected_count, 3);
+
+        assert!(matches!(validate_and_migrate_export_json("not-json".into()), Err(MobileFfiError::Validation { .. })));
+        assert!(matches!(
+            preview_import_blocks_json(
+                "[]".into(),
+                exported,
+                "invalid".into(),
+                "skip".into(),
+                now,
+                Some("UTC".into()),
+                "1".into()
+            ),
+            Err(MobileFfiError::Validation { .. })
+        ));
     }
 }

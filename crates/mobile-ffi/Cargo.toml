@@ -33,7 +33,7 @@ smoltcp.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [lints]
 workspace = true

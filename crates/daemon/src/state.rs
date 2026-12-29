@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bastion_core::{
-    AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, FrozenError, FrozenMode,
-    FrozenSession, Lock, LockError, Mode, PolicySnapshot, Proof, RefillPeriod, RuntimeBlockState, UsageKind,
-    check_change, evaluate_break, format_local_date, format_local_week_key, format_session_key, normalize_app_target,
-    normalize_site_target, rules::normalize_host, validate_date, validate_usage_duration,
+    AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, DuplicateStrategy, ExportSource,
+    FrozenError, FrozenMode, FrozenSession, ImportItemAction, ImportMode, Lock, LockError, Mode, PolicySnapshot, Proof,
+    RefillPeriod, RuntimeBlockState, UsageKind, check_change, evaluate_break, export_blocks, format_local_date,
+    format_local_week_key, format_session_key, normalize_app_target, normalize_site_target, parse_and_migrate_export,
+    plan_import, rules::normalize_host, validate_date, validate_usage_duration,
 };
 use bastion_ipc::{
     ApiError, AppAllowanceTrackingMode, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION,
@@ -728,6 +729,13 @@ impl DaemonState {
             Request::GetAllowances => Ok((self.handle_get_allowances(), false)),
             Request::GetBreaks => Ok((self.handle_get_breaks(), false)),
             Request::SkipBreak { id } => self.handle_skip_break(id).map(|r| (r, true)),
+            Request::ExportBlocks { source } => Ok((self.handle_export_blocks(source), false)),
+            Request::PreviewImportBlocks { json, mode, duplicate_strategy } => {
+                self.handle_preview_import_blocks(&json, mode, duplicate_strategy).map(|r| (r, false))
+            }
+            Request::ImportBlocks { json, mode, duplicate_strategy } => {
+                self.handle_import_blocks(&json, mode, duplicate_strategy)
+            }
         }
     }
 
@@ -1443,6 +1451,116 @@ impl DaemonState {
         self.break_anchors.insert(id, now);
         let status = self.break_status_for(&block, now).expect("checked breaks is Some");
         Ok(Response::BreakStatus(status))
+    }
+
+    fn handle_export_blocks(&self, source: Option<ExportSource>) -> Response {
+        let blocks: Vec<Block> = self.blocks.values().cloned().collect();
+        let envelope = export_blocks(&blocks, Some(self.clock.effective_now()), source.or(Some(ExportSource::Desktop)));
+        Response::ExportedBlocks { envelope }
+    }
+
+    fn handle_preview_import_blocks(
+        &self,
+        raw_json: &str,
+        mode: ImportMode,
+        duplicate_strategy: DuplicateStrategy,
+    ) -> Result<Response, ApiError> {
+        let envelope =
+            parse_and_migrate_export(raw_json).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let ctx = self.now_context();
+        let plan = plan_import(&existing, &envelope, mode, duplicate_strategy, &ctx, Uuid::new_v4);
+        Ok(Response::ImportPreview(plan.preview))
+    }
+
+    fn handle_import_blocks(
+        &mut self,
+        raw_json: &str,
+        mode: ImportMode,
+        duplicate_strategy: DuplicateStrategy,
+    ) -> Result<(Response, bool), ApiError> {
+        let envelope =
+            parse_and_migrate_export(raw_json).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let plan = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            plan_import(&existing, &envelope, mode, duplicate_strategy, &ctx, Uuid::new_v4)
+        };
+        if !plan.preview.can_apply {
+            let reasons: Vec<String> = plan
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    ImportItemAction::Reject { name, reason, .. } => Some(format!("{name}: {reason}")),
+                    _ => None,
+                })
+                .collect();
+            return Err(ApiError::InvalidInput {
+                message: format!("import rejected ({} blocked): {}", plan.preview.rejected_count, reasons.join("; ")),
+            });
+        }
+
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        for action in &plan.actions {
+            match action {
+                ImportItemAction::Create { block }
+                | ImportItemAction::Update { block }
+                | ImportItemAction::Rename { block } => upserts.push(block.clone()),
+                ImportItemAction::Delete { block_id } => deletes.push(*block_id),
+                ImportItemAction::Skip { .. } | ImportItemAction::Reject { .. } => {}
+            }
+        }
+
+        let mutated = !upserts.is_empty() || !deletes.is_empty();
+        if mutated {
+            self.store
+                .apply_block_mutations(&upserts, &deletes)
+                .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        }
+
+        for id in &deletes {
+            self.blocks.remove(id);
+            self.break_anchors.remove(id);
+            self.allowance_sessions.remove(id);
+            self.challenges.retain(|_, c| c.block_id != *id);
+        }
+        for block in upserts {
+            let id = block.id;
+            let prev_breaks = self.blocks.get(&id).and_then(|b| b.settings.breaks);
+            if block.settings.breaks.is_some() {
+                if prev_breaks != block.settings.breaks || !self.break_anchors.contains_key(&id) {
+                    if let Err(err) = self.store.save_break_anchor(id, now) {
+                        warn!(error = %err, block_id = %id, "failed to save break anchor during import");
+                    }
+                    self.break_anchors.insert(id, now);
+                }
+            } else if self.break_anchors.remove(&id).is_some()
+                && let Err(err) = self.store.delete_break_anchor(id)
+            {
+                warn!(error = %err, block_id = %id, "failed to delete break anchor during import");
+            }
+            let needs_session =
+                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                    && block.is_active(local);
+            if needs_session {
+                if !self.allowance_sessions.contains_key(&id) {
+                    if let Err(err) = self.store.save_allowance_session(id, now) {
+                        warn!(error = %err, block_id = %id, "failed to save allowance session during import");
+                    }
+                    self.allowance_sessions.insert(id, now);
+                }
+            } else if self.allowance_sessions.remove(&id).is_some()
+                && let Err(err) = self.store.delete_allowance_session(id)
+            {
+                warn!(error = %err, block_id = %id, "failed to delete allowance session during import");
+            }
+            self.blocks.insert(id, block);
+        }
+
+        Ok((Response::ImportApplied { preview: plan.preview }, mutated))
     }
 
     fn handle_list_blocks(&self) -> Response {

@@ -4,8 +4,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use bastion_core::{
-    AllowanceStatus, AppRule, BlockId, BlockSettings, BreakStatus, DailyReport, FrozenMode, PolicyError, Protection,
-    UsageKind,
+    AllowanceStatus, AppRule, BlockId, BlockSettings, BreakStatus, DailyReport, DuplicateStrategy, ExportEnvelope,
+    ExportSource, FrozenMode, ImportMode, ImportPreview, PolicyError, Protection, UsageKind,
 };
 use bastion_ipc::{
     ActiveWindow, ApiError, BlockInfo, Client, ClientProof, DaemonStatus, FrozenStatus, LockSpec, Request, Response,
@@ -396,6 +396,43 @@ pub async fn report_window_usage(
 ) -> Result<(u32, Vec<BlockId>), String> {
     call_once(socket_path, &Request::ReportWindowUsage { window, duration_secs }, |resp| match resp {
         Response::UsageRecorded { recorded_secs, triggered_blocks, .. } => Ok((recorded_secs, triggered_blocks)),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches the portable, secret-stripped JSON export envelope from `bastiond`.
+pub async fn export_blocks(socket_path: &Path) -> Result<ExportEnvelope, String> {
+    call_once(socket_path, &Request::ExportBlocks { source: Some(ExportSource::Desktop) }, |resp| match resp {
+        Response::ExportedBlocks { envelope } => Ok(envelope),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Asks `bastiond` to validate and preview importing `json` without mutating any blocks.
+pub async fn preview_import_blocks(
+    socket_path: &Path,
+    json: String,
+    mode: ImportMode,
+    duplicate_strategy: DuplicateStrategy,
+) -> Result<ImportPreview, String> {
+    call_once(socket_path, &Request::PreviewImportBlocks { json, mode, duplicate_strategy }, |resp| match resp {
+        Response::ImportPreview(preview) => Ok(preview),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Applies an import atomically on `bastiond` after policy checks.
+pub async fn import_blocks(
+    socket_path: &Path,
+    json: String,
+    mode: ImportMode,
+    duplicate_strategy: DuplicateStrategy,
+) -> Result<ImportPreview, String> {
+    call_once(socket_path, &Request::ImportBlocks { json, mode, duplicate_strategy }, |resp| match resp {
+        Response::ImportApplied { preview } => Ok(preview),
         other => unexpected(other),
     })
     .await

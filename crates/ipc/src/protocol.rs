@@ -1,8 +1,9 @@
 //! Versioned IPC protocol types shared between `bastiond` and its clients.
 
 use bastion_core::{
-    AllowanceStatus, AppRule, Block, BlockId, BlockSettings, BreakStatus, DailyReport, FrozenError, FrozenMode, Lock,
-    LockError, PolicyError, StatsError, UsageKind, ValidationError,
+    AllowanceStatus, AppRule, Block, BlockId, BlockSettings, BreakStatus, DailyReport, DuplicateStrategy,
+    ExportEnvelope, ExportSource, FrozenError, FrozenMode, ImportMode, ImportPreview, Lock, LockError, PolicyError,
+    StatsError, UsageKind, ValidationError,
 };
 use bastion_platform::{
     ActiveWindow, AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, SessionLockerStatus,
@@ -324,6 +325,24 @@ pub enum Request {
     SkipBreak {
         id: BlockId,
     },
+    ExportBlocks {
+        #[serde(default)]
+        source: Option<ExportSource>,
+    },
+    PreviewImportBlocks {
+        json: String,
+        #[serde(default)]
+        mode: ImportMode,
+        #[serde(default)]
+        duplicate_strategy: DuplicateStrategy,
+    },
+    ImportBlocks {
+        json: String,
+        #[serde(default)]
+        mode: ImportMode,
+        #[serde(default)]
+        duplicate_strategy: DuplicateStrategy,
+    },
 }
 
 /// Response sent from `bastiond` to a client.
@@ -394,6 +413,13 @@ pub enum Response {
         breaks: Vec<BreakStatus>,
     },
     BreakStatus(BreakStatus),
+    ExportedBlocks {
+        envelope: ExportEnvelope,
+    },
+    ImportPreview(ImportPreview),
+    ImportApplied {
+        preview: ImportPreview,
+    },
     Error {
         error: ApiError,
     },
