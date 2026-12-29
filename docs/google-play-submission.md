@@ -10,10 +10,9 @@ Do not enroll, sign, upload, submit, or publish anything from this guide without
 
 Resolve these items before uploading a production or closed-test Android App Bundle (`.aab`) to Google Play:
 
-1. **Missing in-app `VpnService` prominent disclosure dialog.**
-   Currently `MainActivity.requestAndStartVpn()` calls `VpnService.prepare()` directly when the user taps **Start protection**, **Enable VPN**, **Turn on VPN**, or the Quick Settings tile without consent.
-   Google Play requires a standalone in-app prominent disclosure and affirmative user consent action *before* invoking `VpnService.prepare()`.
-   Implement that dialog before recording the `VpnService` demo video and submitting.
+1. **In-app `VpnService` prominent disclosure dialog (implemented).**
+   `MainActivity` now shows a standalone in-app prominent disclosure (`VpnDisclosureDialog`, gated by `VpnDisclosureGate`) before calling `VpnService.prepare()` from **Start protection**, **Enable VPN**, **Turn on VPN**, or the Quick Settings tile without consent.
+   Canceling or dismissing the dialog never invokes `VpnService.prepare()`.
 2. **Local VPN relay semantics review risk.**
    Bastion does not route traffic to a remote VPN server and does not create a remote encrypted VPN tunnel.
    It uses `VpnService` as an on-device DNS sinkhole and userspace TCP/UDP relay that forwards allowed DNS queries to the active network resolver (or a user-configured IP literal, falling back to `1.1.1.1`) and forwards allowed TCP/UDP traffic straight to its destination.
@@ -147,7 +146,7 @@ Verify that each answer matches the exact build uploaded for review.
 > - **Allowed traffic:** Non-blocked DNS queries are forwarded directly over protected sockets to the active network DNS server (or an IP literal chosen by the user, defaulting to `1.1.1.1`).
 >   Allowed TCP and UDP flows are relayed straight to their original destinations over protected sockets.
 > - **No monetization or ad manipulation:** Bastion does not redirect, inspect payloads of, inject into, or monetize traffic from other apps.
-> - **User transparency and control:** Before invoking system VPN consent, Bastion shows a prominent disclosure (*to be added prior to submission*).
+> - **User transparency and control:** Before invoking system VPN consent, Bastion shows a standalone in-app prominent disclosure requiring affirmative user consent (**Agree and continue** / **Cancel**).
 >   While active, Bastion displays a persistent foreground notification, and the user can stop protection at any time from the Overview screen, the Quick Settings tile, or Android VPN settings.
 
 - **Data encrypted in transit check:**
@@ -360,7 +359,7 @@ General recording rules for every video:
 
 ### 6.1 Video script 1: `VpnService` declaration (~60–90 s)
 
-> **Prerequisite:** Wait until the standalone in-app `VpnService` prominent disclosure dialog is implemented (section 1, item 1).
+> **Prerequisite:** The standalone in-app `VpnService` prominent disclosure dialog is implemented (section 1, item 1).
 
 | Time | Action on screen | Caption / narration |
 | --- | --- | --- |
@@ -373,7 +372,7 @@ General recording rules for every video:
 
 ### 6.2 Video script 2: `specialUse` foreground service declaration (~55–105 s)
 
-Part 1 covers `BastionVpnService` (recordable after the prominent disclosure dialog in section 1, item 1).
+Part 1 covers `BastionVpnService` (now ready to record with the prominent disclosure dialog in section 1, item 1).
 Part 2 covers `BastionEnforcementService` and is **blocked on `main`** until a UI toggle sets `appBlockingDesiredEnabled = true` (omit Part 2 if `BastionEnforcementService` is removed before submission).
 
 | Time | Action on screen | Caption / narration |
