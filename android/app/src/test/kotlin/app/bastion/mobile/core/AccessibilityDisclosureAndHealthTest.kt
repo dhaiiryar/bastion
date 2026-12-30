@@ -65,12 +65,13 @@ class AccessibilityDisclosureAndHealthTest {
 
         val api34Copy = RestrictedSettingsGuide.copyFor(RestrictedSettingsStatus.LIKELY_RESTRICTED, sdkInt = 34)
         assertNotNull(api34Copy)
-        assertTrue(api34Copy!!.summary.contains("Android 13+"))
+        assertEquals("Allow restricted settings first", api34Copy!!.title)
+        assertTrue(api34Copy.summary.contains("Android 13+"))
         assertTrue(api34Copy.steps.any { it.contains("Allow restricted settings") })
 
         val api36Copy = RestrictedSettingsGuide.copyFor(RestrictedSettingsStatus.LIKELY_RESTRICTED, sdkInt = 36)
         assertNotNull(api36Copy)
-        assertTrue(api36Copy!!.title.contains("Enhanced Confirmation Mode"))
+        assertTrue(api36Copy!!.title.contains("Allow restricted settings"))
         assertTrue(api36Copy.summary.contains("Android 15+"))
     }
 
@@ -96,8 +97,19 @@ class AccessibilityDisclosureAndHealthTest {
             degradedBrowserFamily = null,
             sdkInt = 36,
         )
-        assertEquals(listOf("accessibility_restricted", "accessibility_disabled"), restrictedAndOff.map { it.id })
-        assertTrue(restrictedAndOff.first().detail.contains("Enhanced Confirmation Mode"))
+        assertEquals(listOf("accessibility_restricted"), restrictedAndOff.map { it.id })
+        assertEquals("Turn on instant app blocking (optional)", restrictedAndOff.single().title)
+        assertEquals("Open settings", restrictedAndOff.single().actionLabel)
+
+        val unrestrictedOff = AccessibilityHealthEvaluator.evaluate(
+            optInEnabled = true,
+            serviceEnabled = false,
+            serviceConnected = false,
+            restrictedStatus = RestrictedSettingsStatus.UNRESTRICTED_STORE,
+            degradedBrowserFamily = null,
+            sdkInt = 36,
+        )
+        assertEquals(listOf("accessibility_disabled"), unrestrictedOff.map { it.id })
 
         val disconnected = AccessibilityHealthEvaluator.evaluate(
             optInEnabled = true,
@@ -108,6 +120,7 @@ class AccessibilityDisclosureAndHealthTest {
             sdkInt = 36,
         )
         assertEquals(listOf("accessibility_disconnected"), disconnected.map { it.id })
+        assertEquals("Instant app blocking is not connected", disconnected.single().title)
 
         val degraded = AccessibilityHealthEvaluator.evaluate(
             optInEnabled = true,
@@ -118,8 +131,11 @@ class AccessibilityDisclosureAndHealthTest {
             sdkInt = 36,
         )
         assertEquals(listOf("accessibility_url_degraded"), degraded.map { it.id })
-        assertTrue(degraded.single().title.contains("Firefox"))
-        assertTrue(degraded.single().detail.contains("DNS blocking"))
+        assertEquals("Page checks work in fewer browsers", degraded.single().title)
+        assertEquals(
+            "Instant page blocking works in Chrome, Brave, Edge and Firefox. Other browsers use website addresses only.",
+            degraded.single().detail,
+        )
 
         assertTrue(
             AccessibilityHealthEvaluator.evaluate(
@@ -149,8 +165,12 @@ class AccessibilityDisclosureAndHealthTest {
         assertTrue(titles.any { it.contains("Safe Mode") })
         assertTrue(titles.any { it.contains("Force Stop") })
         assertTrue(titles.any { it.contains("Private Space") })
-        assertTrue(titles.any { it.contains("WebViews") })
-        assertTrue(AccessibilityDisclosurePolicy.DISCLOSURE_LEAD.contains("not a disability accessibility tool"))
-        assertTrue(AccessibilityDisclosurePolicy.privacySummary.contains("never logged"))
+        assertTrue(titles.any { it.contains("Pages inside other apps") })
+        assertTrue(AccessibilityDisclosurePolicy.DISCLOSURE_LEAD.contains("not a disability tool"))
+        assertTrue(AccessibilityDisclosurePolicy.dataReadSummary.contains("page address"))
+        assertTrue(AccessibilityDisclosurePolicy.privacySummary.contains("never saved or uploaded"))
+        assertEquals("Block apps the moment they open (optional)", AccessibilityDisclosurePolicy.DISCLOSURE_TITLE)
+        assertEquals("Agree and open settings", AccessibilityDisclosurePolicy.CONFIRM_LABEL)
+        assertEquals("Not now", AccessibilityDisclosurePolicy.DECLINE_LABEL)
     }
 }

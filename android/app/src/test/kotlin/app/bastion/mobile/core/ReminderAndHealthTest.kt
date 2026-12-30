@@ -97,6 +97,17 @@ class ReminderAndHealthTest {
     }
 
     @Test
+    fun reminderCopyUsesPlainBlockNameAndTime() {
+        val (title, body) = ReminderPlanner.formatReminderCopy(
+            blockName = "Social media",
+            startEpochSecs = 1_300L,
+            nowEpochSecs = 1_000L,
+        )
+        assertEquals("Social media starts in 5 min", title)
+        assertEquals("Your block starts soon.", body)
+    }
+
+    @Test
     fun reminderSchedulerChoosesExactWhenAllowedAndFallsBackToInexactWhenDeniedOrRevoked() {
         val calls = mutableListOf<String>()
         val exact = scheduleReminderAlarm(
@@ -133,10 +144,13 @@ class ReminderAndHealthTest {
     fun privateDnsDetectorFlagsStrictAndAutomaticModesAndSafeRecoveryProtectsCoreApps() {
         val strict = PrivateDnsDetector.evaluate("hostname", "dns.example.com")
         assertEquals(HealthSeverity.CRITICAL, strict?.severity)
-        assertTrue(strict?.detail?.contains("dns.example.com") == true)
+        assertEquals("Private DNS may skip Bastion", strict?.title)
+        assertTrue(strict?.detail?.contains("website blocking") == true)
+        assertTrue(strict?.detail?.contains("Off") == true)
 
         val auto = PrivateDnsDetector.evaluate("opportunistic", null)
         assertEquals(HealthSeverity.WARN, auto?.severity)
+        assertEquals("Private DNS may skip Bastion", auto?.title)
 
         assertNull(PrivateDnsDetector.evaluate("off", null))
 

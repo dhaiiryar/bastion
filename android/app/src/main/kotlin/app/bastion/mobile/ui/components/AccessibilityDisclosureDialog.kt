@@ -3,6 +3,7 @@ package app.bastion.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,7 +12,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,6 +52,7 @@ fun AccessibilityDisclosureDialog(
 ) {
     val p = LocalBastionPalette.current
     var agreed by remember { mutableStateOf(false) }
+    var showLearnMore by remember { mutableStateOf(restrictedCopy != null) }
 
     Dialog(
         onDismissRequest = onDecline,
@@ -76,19 +80,12 @@ fun AccessibilityDisclosureDialog(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     BastionEmblem(size = 40.dp)
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = AccessibilityDisclosurePolicy.DISCLOSURE_TITLE,
-                            color = p.textPrimary,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Optional feature. Not a disability accessibility tool.",
-                            color = p.textMuted,
-                            fontSize = 12.sp,
-                        )
-                    }
+                    Text(
+                        text = AccessibilityDisclosurePolicy.DISCLOSURE_TITLE,
+                        color = p.textPrimary,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
 
                 Text(
@@ -99,51 +96,58 @@ fun AccessibilityDisclosureDialog(
                 )
 
                 SurfaceCard {
-                    DisclosureRow("What Bastion reads", AccessibilityDisclosurePolicy.dataReadSummary)
-                    HorizontalDivider(color = p.border)
-                    DisclosureRow("On-device privacy", AccessibilityDisclosurePolicy.privacySummary)
-                    HorizontalDivider(color = p.border)
-                    DisclosureRow("Turning it off", AccessibilityDisclosurePolicy.disableSummary)
+                    BulletRow(AccessibilityDisclosurePolicy.dataReadSummary)
+                    BulletRow(AccessibilityDisclosurePolicy.privacySummary)
+                    BulletRow(AccessibilityDisclosurePolicy.disableSummary)
                 }
 
-                if (restrictedCopy != null) {
-                    SurfaceCard(
-                        borderColor = p.warn.copy(alpha = 0.40f),
-                        backgroundColor = p.warn.copy(alpha = 0.08f),
-                    ) {
-                        Text(
-                            text = restrictedCopy.title,
-                            color = p.warn,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = restrictedCopy.summary,
-                            color = p.textSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                        )
-                        restrictedCopy.steps.forEachIndexed { idx, step ->
-                            Text(
-                                text = "${idx + 1}. $step",
-                                color = p.textPrimary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onOpenAppInfo,
-                            modifier = Modifier.fillMaxWidth(),
+                OutlinedButton(
+                    onClick = { showLearnMore = !showLearnMore },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = AccessibilityDisclosurePolicy.LEARN_MORE_LABEL)
+                }
+
+                if (showLearnMore) {
+                    if (restrictedCopy != null) {
+                        SurfaceCard(
+                            borderColor = p.warn.copy(alpha = 0.40f),
+                            backgroundColor = p.warn.copy(alpha = 0.08f),
                         ) {
-                            Text("Open App Info")
+                            Text(
+                                text = restrictedCopy.title,
+                                color = p.warn,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = restrictedCopy.summary,
+                                color = p.textSecondary,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            )
+                            restrictedCopy.steps.forEachIndexed { idx, step ->
+                                Text(
+                                    text = (idx + 1).toString() + ". " + step,
+                                    color = p.textPrimary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onOpenAppInfo,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Open app info")
+                            }
                         }
                     }
-                }
 
-                SectionLabel("Known bypasses on non-root Android")
-                SurfaceCard {
-                    AccessibilityDisclosurePolicy.knownBypasses.forEachIndexed { idx, bypass ->
-                        if (idx > 0) HorizontalDivider(color = p.border)
-                        DisclosureRow(bypass.title, bypass.detail)
+                    SectionLabel("Known limits on Android")
+                    SurfaceCard {
+                        AccessibilityDisclosurePolicy.knownBypasses.forEachIndexed { idx, bypass ->
+                            if (idx > 0) HorizontalDivider(color = p.border)
+                            DisclosureRow(bypass.title, bypass.detail)
+                        }
                     }
                 }
 
@@ -187,7 +191,7 @@ fun AccessibilityDisclosureDialog(
                     onClick = onDecline,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Not now")
+                    Text(AccessibilityDisclosurePolicy.DECLINE_LABEL)
                 }
                 Button(
                     onClick = onAgreeAndOpenSettings,
@@ -200,10 +204,27 @@ fun AccessibilityDisclosureDialog(
                     ),
                     modifier = Modifier.weight(1.4f),
                 ) {
-                    Text("Agree and open settings")
+                    Text(AccessibilityDisclosurePolicy.CONFIRM_LABEL)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BulletRow(text: String) {
+    val p = LocalBastionPalette.current
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 6.dp)
+                .size(5.dp)
+                .background(p.accent, CircleShape),
+        )
+        Text(text = text, color = p.textPrimary, fontSize = 13.sp, lineHeight = 18.sp)
     }
 }
 

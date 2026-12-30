@@ -124,22 +124,28 @@ class VpnDisclosureTest {
         val combined = buildString {
             appendLine(VpnDisclosureCopy.TITLE)
             appendLine(VpnDisclosureCopy.SUMMARY)
-            VpnDisclosureCopy.POINTS.forEach {
+            VpnDisclosureCopy.BULLETS.forEach { appendLine(it) }
+            appendLine(VpnDisclosureCopy.HOW_FILTERING_HEADING)
+            VpnDisclosureCopy.HOW_FILTERING_POINTS.forEach {
                 appendLine(it.heading)
                 appendLine(it.detail)
             }
             appendLine(VpnDisclosureCopy.NEXT_STEP)
         }
+        assertEquals("Block websites on this phone", VpnDisclosureCopy.TITLE)
         assertTrue(combined.contains("VpnService"))
-        assertTrue(combined.contains("local VPN", ignoreCase = true))
-        assertTrue(combined.contains("not sent to a Bastion VPN server", ignoreCase = true))
+        assertTrue(combined.contains("on this phone", ignoreCase = true))
+        assertTrue(combined.contains("Your traffic does not go to Bastion or any server"))
         assertTrue(combined.contains("DNS queries", ignoreCase = true))
         assertTrue(combined.contains("DoT/DoQ"))
         assertTrue(combined.contains("DoH"))
-        assertTrue(combined.contains("does not record, upload, sell, or share", ignoreCase = true))
+        assertTrue(combined.contains("port 443"))
+        assertTrue(combined.contains("port-53") || combined.contains("port 53"))
+        assertTrue(combined.contains("Nothing is recorded, saved, or uploaded"))
+        assertTrue(combined.contains("does not record, save, upload, sell, or share", ignoreCase = true))
         assertTrue(combined.contains("Quick Settings tile", ignoreCase = true))
-        assertTrue(VpnDisclosureCopy.OTHER_VPN_WARNING.contains("Another VPN is active"))
+        assertTrue(VpnDisclosureCopy.OTHER_VPN_WARNING.contains("Another VPN is on"))
         assertEquals("Agree and continue", VpnDisclosureCopy.CONFIRM_LABEL)
-        assertEquals("Cancel", VpnDisclosureCopy.DECLINE_LABEL)
+        assertEquals("Not now", VpnDisclosureCopy.DECLINE_LABEL)
     }
 }

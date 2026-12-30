@@ -305,6 +305,11 @@ class MainActivity : ComponentActivity() {
                                 generateChallenge = { len -> app.repository.generateChallenge(len) },
                                 usageAccessGranted = health.usageStatsGranted,
                                 onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
+                                onRequestVpnForSavedBlock = {
+                                    if (!BastionVpnState.running.get()) {
+                                        requestAndStartVpn(fromExplicitAction = true)
+                                    }
+                                },
                             )
                             NavTab.SETTINGS -> SettingsScreen(
                                 prefs = prefs,
@@ -598,8 +603,7 @@ class MainActivity : ComponentActivity() {
         showDisclosure: () -> Unit,
     ) {
         when (issue.id) {
-            "vpn_consent", "vpn_revoked" -> requestAndStartVpn(fromExplicitAction = true)
-            "vpn_conflict" -> openSettingsSafe(Settings.ACTION_VPN_SETTINGS)
+            "vpn_consent", "vpn_revoked", "vpn_conflict" -> requestAndStartVpn(fromExplicitAction = true)
             "usage_access" -> openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS)
             "private_dns_strict", "private_dns_auto" -> openSettingsSafe(Settings.ACTION_WIRELESS_SETTINGS)
             "battery_optimization" -> openSettingsSafe(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)

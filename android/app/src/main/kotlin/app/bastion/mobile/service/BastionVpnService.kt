@@ -309,7 +309,7 @@ class BastionVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        val reason = "VPN permission was revoked or replaced by another VPN app."
+        val reason = "Android turned off Bastion's VPN permission, or another VPN replaced it."
         val app = application as BastionApplication
         serviceScope.launch {
             app.repository.updatePreferences {
@@ -320,7 +320,12 @@ class BastionVpnService : VpnService() {
                 )
             }
         }
-        NotificationHelper.postAlert(this, NotificationHelper.NOTIF_ID_REVOKED, "Bastion VPN stopped", reason)
+        NotificationHelper.postAlert(
+            this,
+            NotificationHelper.NOTIF_ID_REVOKED,
+            "Website blocking stopped",
+            reason + " Open Bastion and tap Start protection to turn it back on.",
+        )
         stopTunnel()
         BastionTileService.requestUpdate(this)
         EnforcementCoordinator.stopIfIdle(this)
@@ -410,6 +415,11 @@ class BastionVpnService : VpnService() {
 
             if (overrideRulesJson == null) {
                 val bundle = app.repository.loadRuntimeBundle()
+                NotificationHelper.updateServiceNotification(
+                    this,
+                    NotificationHelper.NOTIF_ID_VPN,
+                    bundle.managedBlocks,
+                )
                 if (!ProtectionRoutingPolicy.shouldStartVpn(bundle.hasWebRules, null)) {
                     Log.i(TAG, "Skipping VPN start (trigger=$trigger): no enabled block has website rules")
                     transitionFromVpnToAppGuard(
@@ -677,6 +687,11 @@ class BastionVpnService : VpnService() {
             return
         }
         val bundle = app.repository.loadRuntimeBundle()
+        NotificationHelper.updateServiceNotification(
+            this,
+            NotificationHelper.NOTIF_ID_VPN,
+            bundle.managedBlocks,
+        )
         session.relay.updatePolicy(
             blocksJson = bundle.blocksJson,
             allowanceRemainingIds = bundle.allowanceRemainingIds,
@@ -860,11 +875,7 @@ class BastionVpnService : VpnService() {
     }
 
     private fun startForegroundWithType() {
-        val notification = NotificationHelper.buildServiceNotification(
-            this,
-            "Bastion protection active",
-            "Local DNS sinkhole and app rules are enforcing on this device",
-        )
+        val notification = NotificationHelper.buildServiceNotification(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.NOTIF_ID_VPN,

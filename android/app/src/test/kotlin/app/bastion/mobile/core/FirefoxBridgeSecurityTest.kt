@@ -148,7 +148,7 @@ class FirefoxBridgeSecurityTest {
         )
         assertEquals(listOf("firefox_extension_disconnected"), stale.map { it.id })
         assertTrue(FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_DETAIL.contains("Run in Private Browsing"))
-        assertTrue(FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_DETAIL.contains("DNS blocking"))
+        assertTrue(FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_DETAIL.contains("Website blocking"))
 
         val healthy = FirefoxBridgeFallbackNotices.buildHealthIssues(
             bridgeEnabled = true,

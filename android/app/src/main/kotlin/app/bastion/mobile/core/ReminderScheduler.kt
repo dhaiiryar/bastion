@@ -82,8 +82,8 @@ object ReminderPlanner {
     fun formatReminderCopy(blockName: String, startEpochSecs: Long, nowEpochSecs: Long): Pair<String, String> {
         val remainingSecs = (startEpochSecs - nowEpochSecs).coerceAtLeast(1L)
         val mins = ((remainingSecs + 59L) / 60L).coerceAtLeast(1L)
-        val title = "Bastion: $blockName starts in $mins min"
-        val body = "Scheduled block is starting soon."
+        val title = "$blockName starts in $mins min"
+        val body = "Your block starts soon."
         return title to body
     }
 }

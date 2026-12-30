@@ -84,9 +84,9 @@ class VpnStartupPolicyTest {
         assertFalse(bootPlan.startVpn)
         assertTrue(bootPlan.startAppEnforcement)
         assertEquals("other_vpn_active", bootPlan.logReason)
-        assertNotNull(bootPlan.alertTitle)
-        assertTrue(bootPlan.failureMessage!!.contains("after reboot"))
-        assertTrue(bootPlan.failureMessage!!.contains("another VPN is active"))
+        assertEquals("Website blocking stopped", bootPlan.alertTitle)
+        assertTrue(bootPlan.failureMessage!!.contains("after your phone restarted"))
+        assertTrue(bootPlan.failureMessage!!.contains("another VPN is on"))
 
         val updatePlan = VpnStartupPolicy.evaluateBootStart(
             vpnDesiredEnabled = true,
@@ -97,7 +97,7 @@ class VpnStartupPolicyTest {
         )
         assertFalse(updatePlan.startVpn)
         assertFalse(updatePlan.startAppEnforcement)
-        assertTrue(updatePlan.failureMessage!!.contains("after app update"))
+        assertTrue(updatePlan.failureMessage!!.contains("after an app update"))
     }
 
     @Test
@@ -112,8 +112,8 @@ class VpnStartupPolicyTest {
         assertFalse(plan.startVpn)
         assertTrue(plan.startAppEnforcement)
         assertEquals("missing_vpn_consent", plan.logReason)
-        assertEquals("Open Bastion to resume protection", plan.alertTitle)
-        assertTrue(plan.failureMessage!!.contains("VPN permission is required"))
+        assertEquals("Website blocking stopped", plan.alertTitle)
+        assertTrue(plan.failureMessage!!.contains("Android needs your permission first"))
     }
 
     @Test
@@ -251,29 +251,31 @@ class VpnStartupPolicyTest {
             VpnStartTrigger.BOOT,
             needsUserConsent = true,
         ) as TunnelPrepareDecision.Abort
-        assertEquals("Open Bastion to resume protection", abort.alertTitle)
-        assertTrue(abort.failureMessage.contains("after reboot"))
-        assertTrue(abort.failureMessage.contains("consent"))
+        assertEquals("Website blocking stopped", abort.alertTitle)
+        assertTrue(abort.failureMessage.contains("after your phone restarted"))
+        assertTrue(abort.failureMessage.contains("permission"))
+        assertTrue(abort.failureMessage.contains("Start protection"))
     }
 
     @Test
-    fun failureMessageIncludesCauseAndTruncatesLongDetailsAndGatesOverrides() {
+    fun failureMessageUsesPlainNextStepWithoutCauseDetailsAndGatesOverrides() {
         val msg = VpnStartupPolicy.formatStartupFailureMessage(
             VpnStartTrigger.BOOT,
             IllegalStateException("VpnService.Builder.establish() returned null"),
         )
-        assertTrue(msg.contains("after reboot"))
-        assertTrue(msg.contains("IllegalStateException: VpnService.Builder.establish() returned null"))
-        assertTrue(msg.contains("Turn on VPN"))
+        assertTrue(msg.contains("after your phone restarted"))
+        assertTrue(msg.contains("Start protection"))
+        assertFalse(msg.contains("IllegalStateException"))
+        assertFalse(msg.contains("Turn on VPN"))
 
         val explicitTitle = VpnStartupPolicy.startupAlertTitle(VpnStartTrigger.EXPLICIT)
-        assertEquals("Bastion VPN could not start", explicitTitle)
+        assertEquals("Website blocking did not start", explicitTitle)
 
         val longMsg = VpnStartupPolicy.formatStartupFailureMessage(
             VpnStartTrigger.BOOT,
             RuntimeException("x".repeat(400)),
         )
-        assertTrue(longMsg.length < 240)
+        assertTrue(longMsg.length < 120)
 
         assertTrue(VpnStartupPolicy.shouldPersistAndAlert(null))
         assertFalse(VpnStartupPolicy.shouldPersistAndAlert("[]"))

@@ -42,11 +42,7 @@ class BastionEnforcementService : Service() {
 
         // Enter foreground before any async preference read so Android 12+ never throws
         // ForegroundServiceDidNotStartInTimeException when a start is quickly superseded.
-        val notification = NotificationHelper.buildServiceNotification(
-            this,
-            "Bastion app guard active",
-            "Monitoring foreground app rules and allowances locally",
-        )
+        val notification = NotificationHelper.buildServiceNotification(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.NOTIF_ID_ENFORCEMENT,

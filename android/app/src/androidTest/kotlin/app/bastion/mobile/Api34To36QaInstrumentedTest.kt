@@ -76,7 +76,7 @@ class Api34To36QaInstrumentedTest {
             "Personal profile only. Android isolates Work Profiles and Private Space; install Bastion inside them if needed."
         private const val DISCLOSURE_PRIVATE_SPACE_TITLE = "Private Space and Work Profiles"
         private const val DISCLOSURE_PRIVATE_SPACE_DETAIL =
-            "Android isolates Private Space and Work Profiles from your personal profile; Bastion cannot inspect apps or browsers inside them."
+            "Android keeps Private Space and Work Profiles separate, so Bastion cannot see apps or browsers inside them."
     }
 
     @get:Rule
@@ -200,6 +200,9 @@ class Api34To36QaInstrumentedTest {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
+            if (composeRule.onAllNodesWithText(DISCLOSURE_PRIVATE_SPACE_TITLE).fetchSemanticsNodes().isEmpty()) {
+                composeRule.onNodeWithText("Learn more").performScrollTo().performClick()
+            }
             composeRule.onNodeWithText(DISCLOSURE_PRIVATE_SPACE_TITLE).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText(DISCLOSURE_PRIVATE_SPACE_DETAIL).performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("Not now").performClick()
@@ -218,11 +221,13 @@ class Api34To36QaInstrumentedTest {
         assertNotNull(strict)
         assertEquals("private_dns_strict", strict!!.id)
         assertEquals(HealthSeverity.CRITICAL, strict.severity)
-        assertTrue(strict.detail.contains("dns.google"))
+        assertEquals("Private DNS may skip Bastion", strict.title)
+        assertTrue(strict.detail.contains("website blocking"))
 
         val auto = PrivateDnsDetector.evaluate("opportunistic", null)
         assertNotNull(auto)
         assertEquals("private_dns_auto", auto!!.id)
+        assertEquals("Private DNS may skip Bastion", auto.title)
         assertEquals(HealthSeverity.WARN, auto.severity)
 
         assertNull(PrivateDnsDetector.evaluate("off", null))

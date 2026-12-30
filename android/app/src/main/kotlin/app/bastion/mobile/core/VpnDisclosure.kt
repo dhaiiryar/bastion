@@ -11,41 +11,33 @@ data class VpnDisclosurePoint(
  * Keep every statement aligned with `BastionVpnService` and `crates/platform-common/src/doh.rs`.
  */
 object VpnDisclosureCopy {
-    const val TITLE = "Local VPN protection disclosure"
+    const val TITLE = "Block websites on this phone"
     const val SUMMARY =
-        "Bastion uses Android's VpnService to create a local VPN interface on this device to enforce your website blocking rules."
-    val POINTS = listOf(
+        "Bastion uses Android's VPN feature to check website addresses on this phone and block the ones you chose. Your traffic does not go to Bastion or any server."
+    val BULLETS = listOf(
+        "Checks website addresses against your blocks, on this phone.",
+        "Stops blocked sites and known ways apps try to skip the filter.",
+        "Everything else goes straight to its destination, untouched.",
+        "Nothing is recorded, saved, or uploaded.",
+        "You can turn it off anytime in Bastion, the Quick Settings tile, or Android VPN settings.",
+    )
+    const val HOW_FILTERING_HEADING = "How filtering works"
+    val HOW_FILTERING_POINTS = listOf(
         VpnDisclosurePoint(
-            heading = "On-device only",
-            detail = "Traffic is not sent to a Bastion VPN server, proxy, or cloud service.",
+            heading = "What Bastion checks",
+            detail = "In Android this feature is called VpnService. Website names (DNS queries) are checked in memory on this phone against your blocks. Allowed lookups go to your network's DNS server, or an IP address you chose, and normal traffic goes straight to its destination.",
         ),
         VpnDisclosurePoint(
-            heading = "What is inspected",
-            detail = "DNS queries (domain names) are checked in memory against your local blocking rules.",
-        ),
-        VpnDisclosurePoint(
-            heading = "Blocked and bypass traffic",
-            detail = "Blocked domains are stopped locally. Encrypted DNS bypass paths (DoT/DoQ, listed public DoH resolvers on port 443, and direct port-53 DNS) are dropped while protection is active.",
-        ),
-        VpnDisclosurePoint(
-            heading = "Allowed traffic",
-            detail = "Allowed DNS queries go to your active network resolver (or your configured IP literal). Allowed TCP and UDP traffic goes directly to its destination.",
-        ),
-        VpnDisclosurePoint(
-            heading = "No logging or sharing",
-            detail = "Bastion does not record, upload, sell, or share browsing history or traffic data.",
-        ),
-        VpnDisclosurePoint(
-            heading = "How to stop",
-            detail = "Turn protection off anytime from Overview, the Quick Settings tile, or Android VPN settings.",
+            heading = "Known bypass routes",
+            detail = "Blocked website names are stopped on this phone. Known ways apps try to skip the filter are dropped while protection is on: DoT/DoQ, listed public DoH resolvers on port 443, and direct port-53 DNS. Bastion does not record, save, upload, sell, or share your browsing history or traffic data.",
         ),
     )
     const val OTHER_VPN_WARNING =
-        "Another VPN is active. Android allows one active VPN per profile, so continuing may replace it."
+        "Another VPN is on. Android allows one VPN at a time, so continuing will turn off the other VPN and use Bastion instead."
     const val NEXT_STEP =
-        "After you tap Agree and continue, Android may show its system prompt to allow Bastion's local VPN connection."
+        "After you tap Agree and continue, Android may ask you to let Bastion connect. This is Android's own VPN prompt."
     const val CONFIRM_LABEL = "Agree and continue"
-    const val DECLINE_LABEL = "Cancel"
+    const val DECLINE_LABEL = "Not now"
 }
 
 /** UI state for the standalone VpnService prominent disclosure dialog. */

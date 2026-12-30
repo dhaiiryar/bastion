@@ -29,39 +29,42 @@ data class BypassItem(
 object AccessibilityDisclosurePolicy {
     const val CURRENT_DISCLOSURE_VERSION = 1
 
-    const val DISCLOSURE_TITLE = "Allow Accessibility access?"
+    const val DISCLOSURE_TITLE = "Block apps the moment they open (optional)"
     const val DISCLOSURE_LEAD =
-        "Bastion can optionally use Android's AccessibilityService API to block apps instantly when opened and inspect browser address bars for URL/path rules such as youtube.com/shorts. Bastion is not a disability accessibility tool."
+        "Android calls this an Accessibility service. Bastion would use it only to see which app or browser page is open so it can block it right away. It is not a disability tool."
     const val DISCLOSURE_CHECKBOX_LABEL =
-        "I understand Bastion reads foreground app names and supported browser address-bar URLs on-device only to enforce my blocks."
+        "I understand Bastion will read which app and page are open, only on this phone, to enforce my blocks."
 
     val dataReadSummary =
-        "Foreground app package names and, in Chrome, Brave, Edge, and Firefox, the visible address-bar URL."
+        "Bastion reads the app name on screen and, in Chrome, Brave, Edge and Firefox, the page address."
     val privacySummary =
-        "All inspection runs strictly on-device in memory. URLs are never logged, saved to disk, placed in block screens, or uploaded."
+        "Everything is checked on this phone and never saved or uploaded."
     val disableSummary =
-        "This feature is optional. You can turn it off anytime in Android Settings under Accessibility, or withdraw consent inside Bastion."
+        "You can turn it off anytime here or in Android Accessibility settings."
+    const val CONFIRM_LABEL = "Agree and open settings"
+    const val DECLINE_LABEL = "Not now"
+    const val LEARN_MORE_LABEL = "Learn more"
 
     val knownBypasses: List<BypassItem> = listOf(
         BypassItem(
             title = "Safe Mode",
-            detail = "Booting into Android Safe Mode disables third-party Accessibility services until you restart normally.",
+            detail = "Starting your phone in Safe Mode turns off Bastion's extra blocking until you restart normally.",
         ),
         BypassItem(
             title = "Force Stop",
-            detail = "Force stopping Bastion halts enforcement and Accessibility callbacks until you reopen the app.",
+            detail = "Force stopping Bastion stops blocking and page checks until you open Bastion again.",
         ),
         BypassItem(
             title = "Private Space and Work Profiles",
-            detail = "Android isolates Private Space and Work Profiles from your personal profile; Bastion cannot inspect apps or browsers inside them.",
+            detail = "Android keeps Private Space and Work Profiles separate, so Bastion cannot see apps or browsers inside them.",
         ),
         BypassItem(
-            title = "WebViews and in-app browsers",
-            detail = "Embedded WebViews inside other apps do not expose standard browser address bars, so URL/path rules cannot inspect them.",
+            title = "Pages inside other apps",
+            detail = "Pages opened inside other apps do not show a normal browser address, so page checks cannot see them.",
         ),
         BypassItem(
-            title = "Browser layout updates",
-            detail = "If Chrome, Brave, Edge, or Firefox renames address-bar node IDs, URL/path inspection pauses gracefully while domain-level DNS blocking stays active.",
+            title = "Browser updates",
+            detail = "If a browser update changes its address bar, page checks may pause for that browser while website blocking stays on.",
         ),
     )
 
@@ -94,24 +97,20 @@ object RestrictedSettingsGuide {
         if (status == RestrictedSettingsStatus.NOT_APPLICABLE || status == RestrictedSettingsStatus.UNRESTRICTED_STORE) {
             return null
         }
-        val title = if (sdkInt >= 35) {
-            "Restricted Settings and Enhanced Confirmation Mode"
-        } else {
-            "Android Restricted Settings"
-        }
+        val title = "Allow restricted settings first"
         val summary = if (status == RestrictedSettingsStatus.LIKELY_RESTRICTED) {
             if (sdkInt >= 35) {
-                "Android 15+ Enhanced Confirmation Mode blocks sideloaded APKs from enabling Accessibility until you allow restricted settings in App Info."
+                "Android 15+ Enhanced Confirmation Mode blocks apps installed outside the Play Store from turning on Accessibility until you allow restricted settings in App Info."
             } else {
-                "Android 13+ blocks sideloaded APKs from enabling Accessibility until you allow restricted settings in App Info."
+                "Android 13+ blocks apps installed outside the Play Store from turning on Accessibility until you allow restricted settings in App Info."
             }
         } else {
-            "If the toggle in Accessibility settings appears grayed out or blocked, allow restricted settings for Bastion in App Info."
+            "If the Accessibility switch appears grayed out, allow restricted settings for Bastion in App Info."
         }
         val steps = listOf(
-            "Tap Open App Info below.",
-            "Tap the menu icon (⋮) in the top-right corner and select Allow restricted settings.",
-            "Return here and open Accessibility settings to enable Bastion Instant & URL Guard.",
+            "Tap Open app info below.",
+            "Tap the menu icon (⋮) in the top right and choose Allow restricted settings.",
+            "Come back here and turn on Bastion instant app blocking in Accessibility settings.",
         )
         return RestrictedSettingsCopy(title = title, summary = summary, steps = steps)
     }

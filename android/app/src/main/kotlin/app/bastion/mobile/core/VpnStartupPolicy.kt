@@ -35,7 +35,6 @@ sealed interface TunnelPrepareDecision {
 /** Pure policy rules for VPN startup checks, failure copy, and alert/persistence gating. */
 object VpnStartupPolicy {
     const val VPN_SERVICE_INTERFACE_ACTION = "android.net.VpnService"
-    private const val MAX_ERROR_DETAIL_CHARS = 140
 
     /**
      * Android Always-on VPN launches `BastionVpnService` with a non-null `android.net.VpnService`
@@ -56,7 +55,8 @@ object VpnStartupPolicy {
         hasWebRules: Boolean = true,
         hasAppRules: Boolean = false,
     ): BootStartPlan {
-        val contextLabel = if (isPackageReplaced) "app update" else "reboot"
+        val contextLabel = if (isPackageReplaced) "after an app update" else "after your phone restarted"
+        val alertTitle = startupAlertTitle(if (isPackageReplaced) VpnStartTrigger.PACKAGE_REPLACED else VpnStartTrigger.BOOT)
         val vpnWanted = vpnDesiredEnabled && hasWebRules
         val appGuardWanted = appBlockingDesiredEnabled ||
             (vpnDesiredEnabled && !hasWebRules && hasAppRules)
@@ -64,15 +64,15 @@ object VpnStartupPolicy {
             vpnWanted && otherVpnActive -> BootStartPlan(
                 startVpn = false,
                 startAppEnforcement = appGuardWanted,
-                alertTitle = "Open Bastion to resume protection",
-                failureMessage = "Bastion VPN did not start after $contextLabel because another VPN is active. Open Bastion and tap Turn on VPN to switch protection.",
+                alertTitle = alertTitle,
+                failureMessage = "Website blocking did not start $contextLabel because another VPN is on. Open Bastion and tap Start protection.",
                 logReason = "other_vpn_active",
             )
             vpnWanted && !hasVpnConsent -> BootStartPlan(
                 startVpn = false,
                 startAppEnforcement = appGuardWanted,
-                alertTitle = "Open Bastion to resume protection",
-                failureMessage = "Bastion VPN did not start after $contextLabel because VPN permission is required. Open Bastion and tap Turn on VPN to resume protection.",
+                alertTitle = alertTitle,
+                failureMessage = "Website blocking did not start $contextLabel because Android needs your permission first. Open Bastion and tap Start protection.",
                 logReason = "missing_vpn_consent",
             )
             vpnWanted -> BootStartPlan(
@@ -108,9 +108,10 @@ object VpnStartupPolicy {
         otherVpnActive: Boolean,
     ): TunnelPrepareDecision.Abort? {
         if (!trigger.isAutoStart || !otherVpnActive) return null
+        val suffix = trigger.contextSuffix()
         return TunnelPrepareDecision.Abort(
             alertTitle = startupAlertTitle(trigger),
-            failureMessage = "Bastion VPN paused (${trigger.contextPhrase()}) because another VPN is active. Open Bastion and tap Turn on VPN to switch protection.",
+            failureMessage = "Website blocking stopped$suffix because another VPN is on. Open Bastion and tap Start protection.",
         )
     }
 
@@ -119,33 +120,35 @@ object VpnStartupPolicy {
         needsUserConsent: Boolean,
     ): TunnelPrepareDecision {
         if (!needsUserConsent) return TunnelPrepareDecision.Proceed
+        val suffix = trigger.contextSuffix()
         return TunnelPrepareDecision.Abort(
             alertTitle = startupAlertTitle(trigger),
-            failureMessage = "VPN consent or Always-on VPN preparation is required (${trigger.contextPhrase()}). Open Bastion and tap Turn on VPN to resume protection.",
+            failureMessage = "Website blocking needs your permission first$suffix. Open Bastion and tap Start protection.",
         )
     }
 
     fun startupAlertTitle(trigger: VpnStartTrigger): String =
-        if (trigger.isAutoStart) "Open Bastion to resume protection" else "Bastion VPN could not start"
+        if (trigger.isAutoStart) "Website blocking stopped" else "Website blocking did not start"
 
-    fun formatStartupFailureMessage(trigger: VpnStartTrigger, cause: Throwable): String {
-        val simpleName = cause::class.java.simpleName.ifBlank { "Error" }
-        val message = cause.message?.trim()?.replace('\n', ' ')
-        val detail = if (message.isNullOrEmpty()) {
-            simpleName
+    fun formatStartupFailureMessage(
+        trigger: VpnStartTrigger,
+        @Suppress("UNUSED_PARAMETER") cause: Throwable,
+    ): String {
+        val suffix = trigger.contextSuffix()
+        return if (trigger.isAutoStart) {
+            "Website blocking stopped$suffix. Open Bastion and tap Start protection to try again."
         } else {
-            "$simpleName: $message"
-        }.take(MAX_ERROR_DETAIL_CHARS)
-        return "Bastion VPN failed to start (${trigger.contextPhrase()}): $detail. Tap Turn on VPN to retry."
+            "Website blocking did not start. Open Bastion and tap Start protection to try again."
+        }
     }
 
     fun shouldPersistAndAlert(overrideRulesJson: String?): Boolean = overrideRulesJson == null
 
-    private fun VpnStartTrigger.contextPhrase(): String = when (this) {
-        VpnStartTrigger.BOOT -> "after reboot"
-        VpnStartTrigger.PACKAGE_REPLACED -> "after app update"
-        VpnStartTrigger.SYSTEM_RESTART -> "on service restart"
-        VpnStartTrigger.REBUILD -> "after network change"
-        VpnStartTrigger.EXPLICIT -> "on start"
+    private fun VpnStartTrigger.contextSuffix(): String = when (this) {
+        VpnStartTrigger.BOOT -> " after your phone restarted"
+        VpnStartTrigger.PACKAGE_REPLACED -> " after an app update"
+        VpnStartTrigger.SYSTEM_RESTART -> " after Android restarted it"
+        VpnStartTrigger.REBUILD -> " after a network change"
+        VpnStartTrigger.EXPLICIT -> ""
     }
 }

@@ -30,6 +30,61 @@ class UiAndTileLogicTest {
     }
 
     @Test
+    fun serviceNotificationCopyUsesPlainCounts() {
+        assertEquals("Bastion is on", ServiceNotificationCopy.TITLE)
+        assertEquals("Blocking 2 apps and 1 website", ServiceNotificationCopy.statusLine(2, 1))
+        assertEquals("Blocking 1 app", ServiceNotificationCopy.statusLine(1, 0))
+        assertEquals("Blocking 1 website", ServiceNotificationCopy.statusLine(0, 1))
+        assertEquals("Blocking is on", ServiceNotificationCopy.statusLine(0, 0))
+
+        val enabledWeb = ManagedBlock(
+            block = CoreBlock(
+                id = "web",
+                settings = CoreBlockSettings(
+                    name = "Web",
+                    webRules = listOf("example.com"),
+                ),
+            ),
+            createdAtSecs = 0,
+            updatedAtSecs = 0,
+            breakAnchorEpochSecs = null,
+            sessionStartEpochSecs = null,
+        )
+        val enabledApps = ManagedBlock(
+            block = CoreBlock(
+                id = "apps",
+                settings = CoreBlockSettings(
+                    name = "Apps",
+                    appRules = listOf("android:com.example.one", "android:com.example.two", "desktop:steam"),
+                ),
+            ),
+            createdAtSecs = 0,
+            updatedAtSecs = 0,
+            breakAnchorEpochSecs = null,
+            sessionStartEpochSecs = null,
+        )
+        val disabled = ManagedBlock(
+            block = CoreBlock(
+                id = "off",
+                settings = CoreBlockSettings(
+                    name = "Off",
+                    enabled = false,
+                    appRules = listOf("android:com.example.three"),
+                    webRules = listOf("off.example"),
+                ),
+            ),
+            createdAtSecs = 0,
+            updatedAtSecs = 0,
+            breakAnchorEpochSecs = null,
+            sessionStartEpochSecs = null,
+        )
+        assertEquals(
+            "Bastion is on" to "Blocking 2 apps and 1 website",
+            ServiceNotificationCopy.forBlocks(listOf(enabledWeb, enabledApps, disabled)),
+        )
+    }
+
+    @Test
     fun sentenceCaseMessageCapitalizesLeadingLowercaseLetter() {
         assertEquals(
             "Deleting the block is not allowed: the block is locked until the device restarts",

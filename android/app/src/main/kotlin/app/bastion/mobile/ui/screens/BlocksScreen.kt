@@ -59,9 +59,9 @@ import app.bastion.mobile.core.CoreSchedule
 import app.bastion.mobile.core.CoreTimeSlot
 import app.bastion.mobile.core.CustomTimeRule
 import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.SavedBlockPermissionPolicy
 import app.bastion.mobile.core.SchedulePreset
 import app.bastion.mobile.core.SchedulePresets
-import app.bastion.mobile.core.UsageAccessOnboarding
 import app.bastion.mobile.core.allowancePeriodLabel
 import app.bastion.mobile.core.allowanceResetText
 import app.bastion.mobile.core.blockPlainSummary
@@ -116,6 +116,7 @@ fun BlocksScreen(
     generateChallenge: (Int) -> String,
     usageAccessGranted: Boolean = true,
     onOpenUsageAccessSettings: () -> Unit = {},
+    onRequestVpnForSavedBlock: () -> Unit = {},
 ) {
     val p = LocalBastionPalette.current
     val scope = rememberCoroutineScope()
@@ -125,6 +126,7 @@ fun BlocksScreen(
     var deleteTarget by remember { mutableStateOf<ManagedBlock?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var showUsageAccessPrompt by remember { mutableStateOf(false) }
+    var pendingVpnPrompt by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialEditBlockId, blocks) {
         val targetId = initialEditBlockId ?: return@LaunchedEffect
@@ -135,9 +137,22 @@ fun BlocksScreen(
         }
     }
 
-    fun askForUsageAccessIfNeeded(appRules: List<String>) {
-        if (UsageAccessOnboarding.shouldAskAfterSaving(appRules, usageAccessGranted)) {
+    fun askForPermissionsAfterSaving(settings: CoreBlockSettings) {
+        val needsUsageAccess = SavedBlockPermissionPolicy.needsUsageAccess(settings, usageAccessGranted)
+        val needsVpn = SavedBlockPermissionPolicy.needsVpnConsent(settings)
+        if (needsUsageAccess) {
+            pendingVpnPrompt = needsVpn
             showUsageAccessPrompt = true
+        } else if (needsVpn) {
+            onRequestVpnForSavedBlock()
+        }
+    }
+
+    fun finishUsageAccessPrompt() {
+        showUsageAccessPrompt = false
+        if (pendingVpnPrompt) {
+            pendingVpnPrompt = false
+            onRequestVpnForSavedBlock()
         }
     }
 
@@ -250,7 +265,7 @@ fun BlocksScreen(
                         MutationResult.Success -> {
                             showCreate = false
                             notice = null
-                            askForUsageAccessIfNeeded(settings.appRules)
+                            askForPermissionsAfterSaving(settings)
                         }
                         is MutationResult.Rejected -> onError(res.message)
                         is MutationResult.Error -> onError(res.message)
@@ -277,7 +292,7 @@ fun BlocksScreen(
                         MutationResult.Success -> {
                             editingBlock = null
                             notice = null
-                            askForUsageAccessIfNeeded(settings.appRules)
+                            askForPermissionsAfterSaving(settings)
                         }
                         is MutationResult.Rejected -> {
                             editingBlock = null
@@ -312,10 +327,10 @@ fun BlocksScreen(
                     }
                     when (res) {
                         MutationResult.Success -> {
-                            val updatedRules = (pending as? PendingUnlock.Update)?.settings?.appRules
+                            val updatedSettings = (pending as? PendingUnlock.Update)?.settings
                             pendingUnlock = null
                             notice = null
-                            if (updatedRules != null) askForUsageAccessIfNeeded(updatedRules)
+                            if (updatedSettings != null) askForPermissionsAfterSaving(updatedSettings)
                         }
                         is MutationResult.Rejected -> onRejected(res.message)
                         is MutationResult.Error -> onRejected(res.message)
@@ -327,27 +342,20 @@ fun BlocksScreen(
 
     if (showUsageAccessPrompt) {
         AlertDialog(
-            onDismissRequest = { showUsageAccessPrompt = false },
+            onDismissRequest = { finishUsageAccessPrompt() },
             containerColor = p.bgElevated,
-            title = { Text("Allow Usage access") },
+            title = { Text("Let Bastion see which app is open") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Bastion needs Usage access to see which app is open so it can block the apps you chose.",
-                        color = p.textPrimary,
-                        fontSize = 14.sp,
-                    )
-                    Text(
-                        "Tap Open settings, find Bastion, and turn on Usage access.",
-                        color = p.textSecondary,
-                        fontSize = 13.sp,
-                    )
-                }
+                Text(
+                    "Bastion needs this to block apps and count time limits. It only sees the name of the app on screen, not what you do inside it.",
+                    color = p.textPrimary,
+                    fontSize = 14.sp,
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        showUsageAccessPrompt = false
+                        finishUsageAccessPrompt()
                         onOpenUsageAccessSettings()
                     },
                 ) {
@@ -355,8 +363,8 @@ fun BlocksScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUsageAccessPrompt = false }) {
-                    Text("Later")
+                TextButton(onClick = { finishUsageAccessPrompt() }) {
+                    Text("Not now")
                 }
             },
         )
@@ -657,7 +665,7 @@ private fun BlockEditorDialog(
                     )
                     if (!usageAccessGranted) {
                         Text(
-                            text = "Android will ask you to allow Usage access after you save.",
+                            text = "Android will ask you to let Bastion see which app is open after you save.",
                             color = p.warn,
                             fontSize = 12.sp,
                         )

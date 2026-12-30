@@ -11,8 +11,10 @@ Do not enroll, sign, upload, submit, or publish anything from this guide without
 Resolve these items before uploading a production or closed-test Android App Bundle (`.aab`) to Google Play:
 
 1. **In-app `VpnService` prominent disclosure dialog (implemented).**
-   `MainActivity` now shows a standalone in-app prominent disclosure (`VpnDisclosureDialog`, gated by `VpnDisclosureGate`) before calling `VpnService.prepare()` from **Start protection**, **Enable VPN**, **Turn on VPN**, or the Quick Settings tile without consent.
-   Canceling or dismissing the dialog never invokes `VpnService.prepare()`.
+   `MainActivity` shows a standalone in-app prominent disclosure (`VpnDisclosureDialog`, gated by `VpnDisclosureGate`) titled **Block websites on this phone** before calling `VpnService.prepare()` when the user saves a block with website rules while website blocking is off, taps **Start protection**, acts on a **Turn on website blocking** health notice, or uses the Quick Settings tile without consent.
+   The dialog explains local-only website address checks, that traffic does not go to Bastion or any server, known bypass routes under **How filtering works**, and how to stop protection, with **Agree and continue** and **Not now** buttons.
+   Declining or dismissing the dialog never invokes `VpnService.prepare()`.
+   App-only blocks never ask for VPN; saving an app block asks for Usage Access instead.
 2. **Local VPN relay semantics review risk.**
    Bastion does not route traffic to a remote VPN server and does not create a remote encrypted VPN tunnel.
    It uses `VpnService` as an on-device DNS sinkhole and userspace TCP/UDP relay that forwards allowed DNS queries to the active network resolver (or a user-configured IP literal, falling back to `1.1.1.1`) and forwards allowed TCP/UDP traffic straight to its destination.
@@ -37,7 +39,8 @@ Resolve these items before uploading a production or closed-test Android App Bun
    If publishing from a personal Google Play developer account created on or after November 13, 2023, production access stays locked until at least 12 opted-in testers stay enrolled continuously for 14 days (section 7).
 9. **Standalone `BastionEnforcementService` toggle and demo video.**
    `Settings` now provides a reachable **Block apps automatically** toggle under **App blocking** that persists `AppPreferencesEntity.appBlockingDesiredEnabled` and starts or stops `BastionEnforcementService` when local VPN protection is off.
-   Protection is now routed by rule type: **Start protection**, boot resume, and the Quick Settings tile start `BastionVpnService` only when at least one enabled block contains website rules, and otherwise run `BastionEnforcementService` for app-only blocks without requesting or starting VPN.
+   Protection is now routed by rule type: saving a block with website rules, **Start protection**, boot resume, and the Quick Settings tile start `BastionVpnService` only when at least one enabled block contains website rules, and otherwise run `BastionEnforcementService` for app-only blocks without requesting or starting VPN.
+   Saving an app block prompts for Android Usage Access with plain wording: **Let Bastion see which app is open**, **Open settings**, and **Not now**.
    When VPN protection is running, `BastionVpnService` owns `EnforcementCoordinator` and stops `BastionEnforcementService` so the two services do not duplicate work or notifications.
    Record Part 2 of Video Script 2 (section 6.2) before Play submission.
 10. **Physical API 36 device verification.**
@@ -148,8 +151,8 @@ Verify that each answer matches the exact build uploaded for review.
 > - **Allowed traffic:** Non-blocked DNS queries are forwarded directly over protected sockets to the active network DNS server (or an IP literal chosen by the user, defaulting to `1.1.1.1`).
 >   Allowed TCP and UDP flows are relayed straight to their original destinations over protected sockets.
 > - **No monetization or ad manipulation:** Bastion does not redirect, inspect payloads of, inject into, or monetize traffic from other apps.
-> - **User transparency and control:** Before invoking system VPN consent, Bastion shows a standalone in-app prominent disclosure requiring affirmative user consent (**Agree and continue** / **Cancel**).
->   While active, Bastion displays a persistent foreground notification, and the user can stop protection at any time from the Overview screen, the Quick Settings tile, or Android VPN settings.
+> - **User transparency and control:** Before invoking system VPN consent, Bastion shows a standalone in-app prominent disclosure titled **Block websites on this phone** requiring affirmative user consent (**Agree and continue** / **Not now**).
+>   While active, Bastion displays a persistent foreground notification (**Bastion is on**) with the number of blocked apps and websites, and the user can stop protection at any time from the Overview screen, the Quick Settings tile, or Android VPN settings.
 
 - **Data encrypted in transit check:**
   Note in the form or reviewer notes (if prompted) that Bastion does **not** terminate TLS or transmit traffic to any Bastion server.
@@ -171,7 +174,7 @@ Verify that each answer matches the exact build uploaded for review.
 
 > If the system defers or kills `BastionVpnService` while the user has active website blocks enabled, DNS resolution and relay forwarding stop immediately.
 > Users either lose internet connectivity for routed traffic or lose active website blocking until they reopen Bastion to restart the service.
-> While running, Bastion displays an ongoing notification ("Bastion protection active") and can be stopped immediately from the app or Quick Settings tile.
+> While running, Bastion displays an ongoing notification ("Bastion is on — Blocking 2 apps and 1 website") and can be stopped immediately from the app or Quick Settings tile.
 
 - **User-initiated trigger:** Started explicitly by the user tapping **Start protection** in Overview (or toggling the Quick Settings tile) after granting VPN consent, only when at least one enabled block contains website rules; attempts to resume after reboot only when the user previously enabled VPN protection (`vpnDesiredEnabled = true`) and website rules still exist. App-only blocks run through `BastionEnforcementService` without starting VPN.
 - **Demo video link:** `<UNLISTED_YOUTUBE_URL_SPECIAL_USE_VPN>` (record from section 6.2).
@@ -188,7 +191,7 @@ Verify that each answer matches the exact build uploaded for review.
 - **User impact if deferred or interrupted:**
 
 > If deferred or killed by the system, blocked apps can remain open past their schedule or allowance limit, usage-allowance counters stop updating in real time, and Pomodoro break/focus transitions are delayed.
-> While running, Bastion displays an ongoing notification ("Bastion app guard active") and can be stopped from **Overview → Stop app guard** or **Settings → App blocking → Block apps automatically**.
+> While running, Bastion displays an ongoing notification ("Bastion is on — Blocking 2 apps") and can be stopped from **Overview → Stop app guard** or **Settings → App blocking → Block apps automatically**.
 
 - **User-initiated trigger:** Started automatically when the user taps **Start protection** or the Quick Settings tile with app-only blocks (no website rules), when an existing VPN protection setup loses its last website rules, or when the user turns on **Settings → App blocking → Block apps automatically** (persisting `appBlockingDesiredEnabled = true`).
   When VPN protection is already running for website rules, `EnforcementCoordinator` runs inside `BastionVpnService` instead and `BastionEnforcementService` stops so two enforcement services do not duplicate work.
@@ -222,7 +225,7 @@ Include this declaration and demo video (section 6.3) when submitting a build co
 Before filling out the Play Console Accessibility declaration, confirm:
 
 1. `android:isAccessibilityTool` is **omitted** or explicitly set to `"false"` (never `"true"`, because Bastion is a self-control blocker, not a disability accessibility tool).
-2. A standalone in-app prominent disclosure screen appears *before* opening Android Accessibility settings, requiring affirmative consent (for example, **Agree and open settings** / **Not now**).
+2. A standalone in-app prominent disclosure screen titled **Block apps the moment they open (optional)** appears *before* opening Android Accessibility settings, requiring the user to check **I understand Bastion will read which app and page are open, only on this phone, to enforce my blocks**, then tap **Agree and open settings** or **Not now**.
 3. Address-bar inspection handles only major supported browsers (Chrome, Brave, Edge, Firefox), degrades gracefully when view node IDs change, and keeps all inspected URLs strictly in memory with zero logging or upload.
 4. Safe Mode, Force Stop, Private Space, Work Profiles, and embedded WebViews are documented honestly in-app.
 
@@ -364,9 +367,9 @@ General recording rules for every video:
 | --- | --- | --- |
 | 0:00–0:10 | Fresh launch of Bastion (`Overview` tab, status **Standby**). | "Bastion is an on-device website and app blocker. No account or remote Bastion VPN server is used." |
 | 0:10–0:22 | Open **Blocks**, create a sample block (`Social Demo`) containing `example.com`, and save it. | "The user creates a local rule to block `example.com`." |
-| 0:22–0:38 | Return to **Overview** and tap **Start protection**; show the **standalone prominent disclosure dialog** clearly for 5+ seconds. | "Before requesting VPN consent, Bastion discloses that it uses `VpnService` strictly as a local on-device DNS sinkhole and relay with no remote Bastion servers or logging." |
+| 0:22–0:38 | Hold on the **standalone prominent disclosure dialog** (**Block websites on this phone**) for 5+ seconds and open **How filtering works**. | "Before requesting VPN consent, Bastion discloses that it uses `VpnService` strictly as a local on-device DNS sinkhole and relay with no remote Bastion servers or logging." |
 | 0:38–0:48 | Tap **Agree and continue**; approve Android's system VPN connection request dialog. | "After affirmative user consent, Android displays the standard VPN permission prompt." |
-| 0:48–1:05 | Show **Guarding** status and pull down the notification shade showing **Bastion protection active**; open browser to `example.com` (fails to resolve/blocked) and return to Bastion to show **DNS blocked locally** counter increment. | "Protected locally. Blocked domains increment the on-device counter; allowed traffic goes directly to its destination." |
+| 0:48–1:05 | Show **Guarding** status and pull down the notification shade showing **Bastion is on — Blocking 1 website**; open browser to `example.com` (fails to resolve/blocked) and return to Bastion to show **DNS blocked locally** counter increment. | "Protected locally. Blocked domains increment the on-device counter; allowed traffic goes directly to its destination." |
 | 1:05–1:20 | Tap **Stop protection** (or toggle the Quick Settings tile off); show **Standby** and persistent notification removed. | "Users can stop local VPN protection immediately at any time." |
 
 ### 6.2 Video script 2: `specialUse` foreground service declaration (~55–105 s)
@@ -377,9 +380,9 @@ Part 1 covers `BastionVpnService` and Part 2 covers standalone `BastionEnforceme
 | --- | --- | --- |
 | 0:00–0:12 | Open Bastion **Overview** with one sample web block (`example.com`) and one sample app block (e.g. Calculator) configured. | "Bastion uses `specialUse` foreground service protection for continuous user-configured blocking." |
 | 0:12–0:28 | Tap **Start protection** (complete consent/VPN prompt if fresh). Show **Guarding** status. | "Part 1: `BastionVpnService` starts on explicit user action to keep local DNS filtering and bypass dropping active." |
-| 0:28–0:42 | Pull down notification shade showing **Bastion protection active**; press Home to background Bastion and open a browser or another app. | "The persistent notification stays visible while protection continues in the background." |
+| 0:28–0:42 | Pull down notification shade showing **Bastion is on — Blocking 2 apps and 1 website**; press Home to background Bastion and open a browser or another app. | "The persistent notification stays visible while protection continues in the background." |
 | 0:42–0:55 | Return to Bastion and tap **Stop protection** to show the service and notification stop cleanly. | "The user can stop `BastionVpnService` at any time." |
-| 0:55–1:15 | Open **Settings → App blocking**, grant **Usage access** if not already enabled, and toggle **Block apps automatically** on while VPN is off. Return to **Overview** showing **App guard is active**, then pull down the notification shade showing **Bastion app guard active**. | "Part 2: When VPN filtering is off, `BastionEnforcementService` monitors foreground app rules, allowances, and Pomodoro cycles via `UsageStatsManager`." |
+| 0:55–1:15 | Open **Settings → App blocking**, grant **Usage access** if not already enabled, and toggle **Block apps automatically** on while VPN is off. Return to **Overview** showing **App guard is active**, then pull down the notification shade showing **Bastion is on — Blocking 2 apps**. | "Part 2: When VPN filtering is off, `BastionEnforcementService` monitors foreground app rules, allowances, and Pomodoro cycles via `UsageStatsManager`." |
 | 1:15–1:30 | Press Home, launch the blocked sample app (Calculator), and show Bastion's `BlockedAppActivity` block screen (notification appears only if the screen cannot be shown); return to Bastion and tap **Stop app guard** (or toggle off in Settings). | "If deferred or interrupted, blocking and allowance cutoffs stop. The user retains full stop control." |
 
 ### 6.3 Video script 3: `AccessibilityService` declaration (~75–105 s)
@@ -389,8 +392,8 @@ Part 1 covers `BastionVpnService` and Part 2 covers standalone `BastionEnforceme
 | Time | Action on screen | Caption / narration |
 | --- | --- | --- |
 | 0:00–0:12 | Fresh launch of Bastion installed from internal/closed testing (note: Play Store installs avoid sideload Restricted Settings). Show **Overview** and **Settings**. | "Bastion's Accessibility mode is optional and `isAccessibilityTool` is false. The app works without it." |
-| 0:12–0:28 | Trigger the opt-in Accessibility toggle in Bastion; hold on the **standalone prominent disclosure dialog** for 6+ seconds so reviewers can read every line. | "Before opening Android Accessibility settings, Bastion explains it reads foreground app names and supported browser address-bar URLs transiently on-device with no logging or upload." |
-| 0:28–0:42 | Tap **Agree and open settings**; show Android Accessibility settings, select **Bastion**, and toggle it on (confirm system prompt). | "Only after affirmative consent does Bastion open system Accessibility settings." |
+| 0:12–0:28 | Trigger the opt-in Accessibility toggle in Bastion; hold on the **standalone prominent disclosure dialog** (**Block apps the moment they open (optional)**) for 6+ seconds so reviewers can read every line. | "Before opening Android Accessibility settings, Bastion explains it reads foreground app names and supported browser address-bar URLs transiently on-device with no logging or upload, and is not a disability tool." |
+| 0:28–0:42 | Check the consent checkbox and tap **Agree and open settings**; show Android Accessibility settings, select **Bastion**, and toggle it on (confirm system prompt). | "Only after affirmative consent does Bastion open system Accessibility settings." |
 | 0:42–1:02 | Return to Bastion, confirm Accessibility health shows active, and test a blocked app and a blocked URL path (for example `youtube.com/shorts`) in Chrome. | "Instant blocked-app detection and best-effort browser URL-path blocking run strictly on-device." |
 | 1:02–1:20 | Open Android Accessibility settings (or Bastion's toggle) and turn the service off; show Bastion continues gracefully with DNS/`UsageStatsManager` fallback. | "Users can disable Accessibility mode at any time without losing core DNS and app-usage blocking." |
 
