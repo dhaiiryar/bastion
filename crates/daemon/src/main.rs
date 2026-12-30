@@ -6,6 +6,7 @@ mod platform;
 mod server;
 mod state;
 mod store;
+mod sync_service;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
@@ -256,6 +257,7 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
     let state = Arc::new(Mutex::new(state));
     let apply_lock = Arc::new(AsyncMutex::new(()));
     let schedule_notify = Arc::new(Notify::new());
+    let sync_config_notify = Arc::new(Notify::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn({
         let shutdown_tx = shutdown_tx.clone();
@@ -271,6 +273,7 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         &enforcers,
         &apply_lock,
         &schedule_notify,
+        &sync_config_notify,
         browser_controller,
         tamper_notify,
         clock_jump_notify,
@@ -283,6 +286,7 @@ async fn run_daemon(args: &Args, socket_path: &Path, db_path: &Path) -> Result<E
         enforcers.clone(),
         Arc::clone(&apply_lock),
         schedule_notify,
+        sync_config_notify,
         shutdown_rx,
     )
     .await;
@@ -319,6 +323,7 @@ fn spawn_background_tasks(
     enforcers: &Enforcers,
     apply_lock: &Arc<AsyncMutex<()>>,
     schedule_notify: &Arc<Notify>,
+    sync_config_notify: &Arc<Notify>,
     browser_controller: Arc<dyn BrowserProcessController>,
     tamper_notify: Arc<Notify>,
     clock_jump_notify: Arc<Notify>,
@@ -355,6 +360,17 @@ fn spawn_background_tasks(
                 clock_jump_notify,
                 shutdown_rx.clone(),
                 Duration::from_secs(args.nft_check_secs.max(1)),
+            ),
+        ),
+        (
+            "lan-sync-listener",
+            sync_service::spawn_sync_listener_loop(
+                Arc::clone(state),
+                enforcers.clone(),
+                Arc::clone(apply_lock),
+                Arc::clone(schedule_notify),
+                Arc::clone(sync_config_notify),
+                shutdown_rx.clone(),
             ),
         ),
     ];

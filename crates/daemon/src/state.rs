@@ -10,16 +10,21 @@ use bastion_core::{
     AllowanceStatus, AppIdentity, Block, BlockId, BreakPhase, BreakStatus, Context, DuplicateStrategy, ExportSource,
     FrozenError, FrozenMode, FrozenSession, ImportItemAction, ImportMode, Lock, LockError, Mode, PolicySnapshot, Proof,
     RefillPeriod, RuntimeBlockState, UsageKind, check_change, evaluate_break, export_blocks, format_local_date,
-    format_local_week_key, format_session_key, normalize_app_target, normalize_site_target, parse_and_migrate_export,
-    plan_import, rules::normalize_host, validate_date, validate_usage_duration,
+    format_local_week_key, format_session_key, merge_blocks_strictest_lock_wins, normalize_app_target,
+    normalize_site_target, parse_and_migrate_export, plan_import, rules::normalize_host, validate_date,
+    validate_usage_duration,
 };
 use bastion_ipc::{
     ApiError, AppAllowanceTrackingMode, BlockInfo, ClientProof, DaemonStatus, FrozenStatus, LockSpec, PROTOCOL_VERSION,
-    Request, Response, WebUsageTarget,
+    Request, Response, SyncRunResult, SyncStatus, WebUsageTarget,
 };
 use bastion_platform::{
     ActiveWindow, AppEnforcerStatus, BrowserKind, BrowserPolicyStatus, BrowserProcessController, NoopClockGuard,
     PlatformError, SessionLockerStatus, TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
+};
+use bastion_sync::{
+    DEFAULT_PAIRING_TTL_SECS, PSK_LEN, PairedPeer, PairingOffer, SyncPayload, base64url_encode, build_sync_envelope,
+    validate_endpoint,
 };
 use jiff::{SignedDuration, Timestamp};
 use tracing::{info, warn};
@@ -27,10 +32,18 @@ use uuid::Uuid;
 
 use crate::clock::ClockTracker;
 use crate::heartbeat::{BrowserExtensionState, HeartbeatConfig, HeartbeatTracker};
-use crate::store::Store;
+use crate::store::{PersistedSyncConfig, Store};
 
 /// Unambiguous ASCII alphabet (excludes `0`, `O`, `1`, `l`, `I`).
 const CHALLENGE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+fn default_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Bastion Desktop".to_owned())
+}
 
 #[derive(Debug, Clone)]
 struct PendingChallenge {
@@ -55,6 +68,11 @@ pub struct DaemonState {
     last_external_window_report: Option<Instant>,
     last_proc_fallback_at: Option<Instant>,
     last_foreground_block_credit: HashMap<BlockId, Instant>,
+    sync_config: PersistedSyncConfig,
+    sync_peers: HashMap<Uuid, PairedPeer>,
+    sync_listening: bool,
+    active_pairing: Option<PairingOffer>,
+    last_sync_error: Option<String>,
 }
 
 struct UsageRecordOutcome {
@@ -125,6 +143,22 @@ impl DaemonState {
                 break_anchors.insert(id, now);
             }
         }
+        let sync_config = if let Some(cfg) = store.load_sync_config()? {
+            cfg
+        } else {
+            let default_name = default_device_name();
+            let cfg = PersistedSyncConfig {
+                device_id: Uuid::new_v4(),
+                device_name: default_name,
+                enabled: false,
+                listen_addr: crate::sync_service::DEFAULT_SYNC_LISTEN_ADDR.to_owned(),
+                local_revision: 0,
+            };
+            store.save_sync_config(&cfg)?;
+            cfg
+        };
+        let sync_peers: HashMap<Uuid, PairedPeer> =
+            store.load_sync_peers()?.into_iter().map(|p| (p.peer_id, p)).collect();
         Ok(Self {
             blocks,
             frozen,
@@ -144,6 +178,11 @@ impl DaemonState {
             last_external_window_report: None,
             last_proc_fallback_at: None,
             last_foreground_block_credit: HashMap::new(),
+            sync_config,
+            sync_peers,
+            sync_listening: false,
+            active_pairing: None,
+            last_sync_error: None,
         })
     }
 
@@ -164,8 +203,296 @@ impl DaemonState {
         self.clock.effective_now()
     }
 
+    pub fn effective_now_secs(&self) -> i64 {
+        self.clock.effective_now().as_second()
+    }
+
     pub fn effective_local(&self) -> jiff::civil::DateTime {
         self.clock.effective_local()
+    }
+
+    pub fn all_blocks_vec(&self) -> Vec<Block> {
+        self.blocks.values().cloned().collect()
+    }
+
+    pub fn sync_config(&self) -> &PersistedSyncConfig {
+        &self.sync_config
+    }
+
+    pub fn sync_peer(&self, peer_id: Uuid) -> Option<&PairedPeer> {
+        self.sync_peers.get(&peer_id)
+    }
+
+    pub fn first_sync_peer(&self) -> Option<&PairedPeer> {
+        let mut peers: Vec<&PairedPeer> = self.sync_peers.values().collect();
+        peers.sort_by(|a, b| a.peer_name.cmp(&b.peer_name).then_with(|| a.peer_id.cmp(&b.peer_id)));
+        peers.into_iter().next()
+    }
+
+    pub fn set_sync_listening(&mut self, listening: bool) {
+        self.sync_listening = listening;
+    }
+
+    pub fn set_last_sync_error(&mut self, error: Option<String>) {
+        self.last_sync_error = error;
+    }
+
+    fn bump_sync_revision(&mut self) {
+        self.sync_config.local_revision = self.sync_config.local_revision.saturating_add(1);
+        if let Err(err) = self.store.save_sync_config(&self.sync_config) {
+            warn!(error = %err, "failed to persist bumped sync revision");
+        }
+    }
+
+    pub fn lookup_sync_psk(&self, peer_id: Uuid) -> Option<([u8; PSK_LEN], u64, bool)> {
+        if let Some(peer) = self.sync_peers.get(&peer_id)
+            && let Ok(psk) = peer.psk_bytes()
+        {
+            return Some((psk, peer.last_known_remote_revision, false));
+        }
+        let now_secs = self.effective_now_secs();
+        if let Some(offer) = &self.active_pairing
+            && !offer.is_expired(now_secs)
+            && let Ok(psk) = offer.psk_bytes()
+        {
+            return Some((psk, 0, true));
+        }
+        None
+    }
+
+    fn apply_synced_block_upserts(
+        &mut self,
+        upserts: Vec<Block>,
+        now: Timestamp,
+        local: jiff::civil::DateTime,
+    ) -> Result<bool, ApiError> {
+        if upserts.is_empty() {
+            return Ok(false);
+        }
+        let mut batch = crate::store::BlockMutationBatch::default();
+        let mut effective_blocks: HashMap<BlockId, Block> = self.blocks.clone();
+        let mut planned_break_anchors = self.break_anchors.clone();
+        let mut planned_sessions = self.allowance_sessions.clone();
+        let mut daily_usage_deltas: Vec<(BlockId, u32)> = Vec::new();
+        let today = format_local_date(local);
+        let week_key = format_local_week_key(local);
+
+        for block in upserts {
+            let id = block.id;
+            let prev_block = effective_blocks.get(&id).cloned();
+
+            // Carry over accumulated usage when switching refill periods so syncing cannot reset usage.
+            if let Some(current) = &prev_block
+                && let (Some(old_allowance), Some(new_allowance)) =
+                    (current.settings.allowance, block.settings.allowance)
+                && old_allowance.refill_period != new_allowance.refill_period
+                && (new_allowance.refill_period != RefillPeriod::PerBlockSession || block.is_active(local))
+            {
+                let old_used = self.allowance_used_for(current, now, local);
+                if new_allowance.refill_period == RefillPeriod::PerBlockSession
+                    && block.is_active(local)
+                    && !planned_sessions.contains_key(&id)
+                {
+                    batch.allowance_session_upserts.push((id, now));
+                    planned_sessions.insert(id, now);
+                }
+                if old_used > 0 {
+                    let new_used = self.allowance_used_for(&block, now, local);
+                    if new_used < old_used {
+                        let delta = old_used - new_used;
+                        match new_allowance.refill_period {
+                            RefillPeriod::Daily => {
+                                batch.allowance_usage_adds.push((id, today.clone(), delta));
+                                daily_usage_deltas.push((id, delta));
+                            }
+                            RefillPeriod::Weekly => {
+                                batch.allowance_usage_adds.push((id, week_key.clone(), delta));
+                            }
+                            RefillPeriod::RollingWindow { .. } => {
+                                batch.rolling_allowance_events.push((id, now, delta));
+                            }
+                            RefillPeriod::PerBlockSession => {
+                                let started_at = planned_sessions.get(&id).copied().unwrap_or(now);
+                                batch.allowance_usage_adds.push((id, format_session_key(started_at), delta));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let prev_breaks = prev_block.as_ref().and_then(|b| b.settings.breaks);
+            if block.settings.breaks.is_some() {
+                if prev_breaks != block.settings.breaks || !planned_break_anchors.contains_key(&id) {
+                    batch.break_anchor_upserts.push((id, now));
+                    planned_break_anchors.insert(id, now);
+                }
+            } else if planned_break_anchors.remove(&id).is_some() {
+                batch.break_anchor_deletes.push(id);
+            }
+
+            let needs_session =
+                block.settings.allowance.is_some_and(|a| a.refill_period == RefillPeriod::PerBlockSession)
+                    && block.is_active(local);
+            if needs_session {
+                if let std::collections::hash_map::Entry::Vacant(e) = planned_sessions.entry(id) {
+                    batch.allowance_session_upserts.push((id, now));
+                    e.insert(now);
+                }
+            } else if planned_sessions.remove(&id).is_some() {
+                batch.allowance_session_deletes.push(id);
+            }
+
+            effective_blocks.insert(id, block.clone());
+            batch.upserts.push(block);
+        }
+
+        self.store
+            .apply_block_mutations(&batch)
+            .map_err(|e| ApiError::Internal { message: format!("failed to persist synced blocks: {e}") })?;
+        self.blocks = effective_blocks;
+        self.break_anchors = planned_break_anchors;
+        self.allowance_sessions = planned_sessions;
+        if self.allowance_date == today {
+            for (id, delta) in daily_usage_deltas {
+                let entry = self.allowance_usage.entry(id).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        }
+        self.bump_sync_revision();
+        Ok(true)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "explicitly carries authenticated session metadata and pairing flag")]
+    pub fn apply_incoming_sync_payload(
+        &mut self,
+        peer_id: Uuid,
+        peer_name: &str,
+        sas: &str,
+        peer_addr: &str,
+        matched_psk: Option<[u8; PSK_LEN]>,
+        used_pairing_psk: bool,
+        remote: &SyncPayload,
+    ) -> Result<(SyncPayload, bool), ApiError> {
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let existing_peer = self.sync_peers.get(&peer_id).cloned();
+
+        // Consume a single-use pairing offer atomically here so racing handshakes cannot both pair.
+        let psk_b64 = if let Some(ref peer) = existing_peer {
+            peer.psk_b64.clone()
+        } else if used_pairing_psk {
+            let Some(psk) = matched_psk else {
+                return Err(ApiError::InvalidInput { message: "missing pairing key for incoming peer".to_owned() });
+            };
+            let matches_active = self.active_pairing.as_ref().is_some_and(|offer| {
+                !offer.is_expired(now.as_second()) && offer.psk_bytes().is_ok_and(|active_psk| active_psk == psk)
+            });
+            if !matches_active {
+                return Err(ApiError::InvalidInput { message: "pairing offer was already used or expired".to_owned() });
+            }
+            self.active_pairing = None;
+            base64url_encode(&psk)
+        } else {
+            return Err(ApiError::InvalidInput { message: "unknown peer and no active pairing offer".to_owned() });
+        };
+
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let merge = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            merge_blocks_strictest_lock_wins(&existing, &remote.envelope, &ctx)
+        };
+        let mutated = self.apply_synced_block_upserts(merge.upserts, now, local)?;
+
+        let auth_name = {
+            let candidate = remote.device_name.trim();
+            if candidate.is_empty() { peer_name.to_owned() } else { candidate.to_owned() }
+        };
+        let updated_peer = PairedPeer {
+            peer_id,
+            peer_name: auth_name,
+            endpoint: existing_peer.as_ref().map_or_else(|| peer_addr.to_owned(), |p| p.endpoint.clone()),
+            psk_b64,
+            last_sas: sas.to_owned(),
+            last_known_remote_revision: existing_peer
+                .as_ref()
+                .map_or(remote.revision, |p| p.last_known_remote_revision.max(remote.revision)),
+            last_local_revision_sent: self.sync_config.local_revision,
+            last_synced_at: Some(now),
+            created_at: existing_peer.as_ref().map_or(now, |p| p.created_at),
+        };
+        self.store
+            .upsert_sync_peer(&updated_peer)
+            .map_err(|e| ApiError::Internal { message: format!("failed to save sync peer: {e}") })?;
+        self.sync_peers.insert(peer_id, updated_peer);
+
+        let reply = SyncPayload {
+            device_id: self.sync_config.device_id,
+            device_name: self.sync_config.device_name.clone(),
+            revision: self.sync_config.local_revision,
+            acked_peer_revision: remote.revision,
+            envelope: build_sync_envelope(&merge.merged_blocks, now, ExportSource::Desktop),
+        };
+        Ok((reply, mutated))
+    }
+
+    pub fn apply_outbound_sync_result(
+        &mut self,
+        peer_id: Uuid,
+        peer_name: &str,
+        endpoint: &str,
+        psk: [u8; PSK_LEN],
+        sas: &str,
+        remote: &SyncPayload,
+    ) -> Result<(SyncRunResult, bool), ApiError> {
+        let now = self.clock.effective_now();
+        let local = self.clock.effective_local();
+        let existing: Vec<Block> = self.blocks.values().cloned().collect();
+        let merge = {
+            let ctx = Context { now, local, boot_id: &self.boot_id };
+            merge_blocks_strictest_lock_wins(&existing, &remote.envelope, &ctx)
+        };
+        let mutated = self.apply_synced_block_upserts(merge.upserts, now, local)?;
+
+        let auth_name = {
+            let candidate = remote.device_name.trim();
+            if candidate.is_empty() { peer_name.to_owned() } else { candidate.to_owned() }
+        };
+        let existing_peer = self.sync_peers.get(&peer_id).cloned();
+        let updated_peer = PairedPeer {
+            peer_id,
+            peer_name: auth_name.clone(),
+            endpoint: endpoint.to_owned(),
+            psk_b64: base64url_encode(&psk),
+            last_sas: sas.to_owned(),
+            last_known_remote_revision: existing_peer
+                .as_ref()
+                .map_or(remote.revision, |p| p.last_known_remote_revision.max(remote.revision)),
+            last_local_revision_sent: self.sync_config.local_revision,
+            last_synced_at: Some(now),
+            created_at: existing_peer.as_ref().map_or(now, |p| p.created_at),
+        };
+        self.store
+            .upsert_sync_peer(&updated_peer)
+            .map_err(|e| ApiError::Internal { message: format!("failed to save sync peer: {e}") })?;
+        self.sync_peers.insert(peer_id, updated_peer);
+        self.last_sync_error = None;
+
+        Ok((
+            SyncRunResult {
+                peer_id,
+                peer_name: auth_name,
+                endpoint: endpoint.to_owned(),
+                sas: sas.to_owned(),
+                remote_revision: remote.revision,
+                local_revision: self.sync_config.local_revision,
+                created_count: merge.created_count,
+                updated_count: merge.updated_count,
+                unchanged_count: merge.unchanged_count,
+                preserved_lock_count: merge.preserved_lock_count,
+                warnings: merge.warnings,
+            },
+            mutated,
+        ))
     }
 
     pub fn ensure_allowance_date(&mut self, date: &str) {
@@ -667,7 +994,7 @@ impl DaemonState {
         window_tracker: WindowTrackerStatus,
     ) -> Result<(Response, bool), ApiError> {
         let _today = self.ensure_current_allowance_date();
-        match request {
+        let result = match request {
             Request::Status => Ok((
                 self.handle_status(
                     web_enforcer,
@@ -736,7 +1063,130 @@ impl DaemonState {
             Request::ImportBlocks { json, mode, duplicate_strategy } => {
                 self.handle_import_blocks(&json, mode, duplicate_strategy)
             }
+            Request::GetSyncStatus => Ok((self.handle_get_sync_status(), false)),
+            Request::ConfigureSync { enabled, listen_addr, device_name } => {
+                self.handle_configure_sync(enabled, listen_addr, device_name).map(|r| (r, false))
+            }
+            Request::CreateSyncPairing { endpoint, ttl_secs } => {
+                self.handle_create_sync_pairing(endpoint, ttl_secs).map(|r| (r, false))
+            }
+            Request::RemoveSyncPeer { peer_id } => self.handle_remove_sync_peer(peer_id).map(|r| (r, false)),
+            Request::PairSyncPeer { .. } | Request::SyncWithPeer { .. } => {
+                Err(ApiError::Internal { message: "outbound sync requests must run via async server loop".to_owned() })
+            }
+        };
+        if let Ok((_, true)) = result {
+            self.bump_sync_revision();
         }
+        result
+    }
+
+    fn handle_get_sync_status(&mut self) -> Response {
+        let now_secs = self.effective_now_secs();
+        if self.active_pairing.as_ref().is_some_and(|o| o.is_expired(now_secs)) {
+            self.active_pairing = None;
+        }
+        let mut peers: Vec<_> = self.sync_peers.values().map(PairedPeer::summary).collect();
+        peers.sort_by(|a, b| a.peer_name.cmp(&b.peer_name).then_with(|| a.peer_id.cmp(&b.peer_id)));
+        Response::SyncStatus(SyncStatus {
+            enabled: self.sync_config.enabled,
+            listening: self.sync_listening,
+            listen_addr: self.sync_config.listen_addr.clone(),
+            device_id: self.sync_config.device_id,
+            device_name: self.sync_config.device_name.clone(),
+            local_revision: self.sync_config.local_revision,
+            active_pairing_uri: self.active_pairing.as_ref().map(PairingOffer::to_uri),
+            active_pairing_expires_at: self.active_pairing.as_ref().and_then(|o| o.expires_at),
+            last_sync_error: self.last_sync_error.clone(),
+            peers,
+        })
+    }
+
+    fn handle_configure_sync(
+        &mut self,
+        enabled: bool,
+        listen_addr: Option<String>,
+        device_name: Option<String>,
+    ) -> Result<Response, ApiError> {
+        let next_addr = match listen_addr {
+            Some(addr) => {
+                let trimmed = addr.trim().to_owned();
+                trimmed.parse::<std::net::SocketAddr>().map_err(|e| ApiError::InvalidInput {
+                    message: format!("invalid listen address `{trimmed}`: {e}"),
+                })?;
+                trimmed
+            }
+            None => self.sync_config.listen_addr.clone(),
+        };
+        let next_name = match device_name {
+            Some(name) => {
+                let trimmed = name.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(ApiError::InvalidInput { message: "device name must not be empty".to_owned() });
+                }
+                trimmed
+            }
+            None => self.sync_config.device_name.clone(),
+        };
+        self.sync_config.enabled = enabled;
+        self.sync_config.listen_addr = next_addr;
+        self.sync_config.device_name = next_name;
+        if !enabled {
+            self.active_pairing = None;
+            self.sync_listening = false;
+        }
+        self.last_sync_error = None;
+        self.store
+            .save_sync_config(&self.sync_config)
+            .map_err(|e| ApiError::Internal { message: format!("failed to save sync config: {e}") })?;
+        Ok(self.handle_get_sync_status())
+    }
+
+    fn handle_create_sync_pairing(
+        &mut self,
+        endpoint: Option<String>,
+        ttl_secs: Option<i64>,
+    ) -> Result<Response, ApiError> {
+        if !self.sync_config.enabled {
+            return Err(ApiError::InvalidInput {
+                message: "enable encrypted LAN sync before creating a pairing code".to_owned(),
+            });
+        }
+        let endpoints = if let Some(ep) = endpoint.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            validate_endpoint(&ep).map_err(|e| ApiError::InvalidInput { message: e.to_string() })?;
+            vec![ep]
+        } else {
+            let addr = self.sync_config.listen_addr.trim().to_owned();
+            // Do not advertise wildcard bind addresses (0.0.0.0 or [::]) inside pairing URIs.
+            let is_unspecified = addr.parse::<std::net::SocketAddr>().is_ok_and(|sa| sa.ip().is_unspecified());
+            if !is_unspecified && validate_endpoint(&addr).is_ok() { vec![addr] } else { Vec::new() }
+        };
+        let ttl = ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS).clamp(30, 3600);
+        let offer = PairingOffer::generate(
+            self.sync_config.device_id,
+            self.sync_config.device_name.clone(),
+            endpoints.clone(),
+            self.effective_now_secs(),
+            ttl,
+        )
+        .map_err(|e| ApiError::Internal { message: e.to_string() })?;
+        let uri = offer.to_uri();
+        let expires_at = offer.expires_at;
+        self.active_pairing = Some(offer);
+        Ok(Response::SyncPairing {
+            offer_uri: uri,
+            expires_at,
+            device_name: self.sync_config.device_name.clone(),
+            endpoints,
+        })
+    }
+
+    fn handle_remove_sync_peer(&mut self, peer_id: Uuid) -> Result<Response, ApiError> {
+        self.store
+            .delete_sync_peer(peer_id)
+            .map_err(|e| ApiError::Internal { message: format!("failed to remove sync peer: {e}") })?;
+        self.sync_peers.remove(&peer_id);
+        Ok(self.handle_get_sync_status())
     }
 
     fn handle_status(

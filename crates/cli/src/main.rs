@@ -112,6 +112,59 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Manage opt-in encrypted local-network (LAN) sync with Bastion Android or another desktop.
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SyncAction {
+    /// Show LAN sync status, device info, and paired peers.
+    Status,
+    /// Enable the opt-in encrypted LAN sync listener.
+    Enable {
+        /// Local bind address (host:port), for example `127.0.0.1:45821` or `0.0.0.0:45821`.
+        #[arg(long)]
+        listen: Option<String>,
+        /// Human-readable device name shown during pairing.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Disable the opt-in LAN sync listener.
+    Disable,
+    /// Generate a short-lived pairing URI (for QR code or manual copy-paste).
+    PairCode {
+        /// LAN host:port advertised inside the pairing URI.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Offer lifetime in seconds (30..=3600).
+        #[arg(long)]
+        ttl_secs: Option<i64>,
+    },
+    /// Pair with a peer using a pairing URI/JSON and run an initial encrypted sync.
+    Pair {
+        /// Pairing URI (`bastion-sync://v1?...`) or pairing JSON from the peer.
+        uri: String,
+        /// Manual `host:port` override if the advertised address is unreachable.
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Run an encrypted LAN sync with a paired peer.
+    Now {
+        /// Peer device UUID (defaults to the first paired peer).
+        #[arg(long)]
+        peer: Option<Uuid>,
+        /// Manual `host:port` fallback endpoint.
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Remove a paired peer and revoke its shared pairing key.
+    Remove {
+        /// Peer device UUID to revoke.
+        peer_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -468,6 +521,22 @@ async fn run(cli: Cli) -> Result<bool> {
                 Request::PreviewImportBlocks { json: raw, mode: mode.into(), duplicate_strategy: on_duplicate.into() }
             } else {
                 Request::ImportBlocks { json: raw, mode: mode.into(), duplicate_strategy: on_duplicate.into() }
+            };
+            client.call(&req).await?
+        }
+        Command::Sync { action } => {
+            let req = match action {
+                SyncAction::Status => Request::GetSyncStatus,
+                SyncAction::Enable { listen, name } => {
+                    Request::ConfigureSync { enabled: true, listen_addr: listen, device_name: name }
+                }
+                SyncAction::Disable => Request::ConfigureSync { enabled: false, listen_addr: None, device_name: None },
+                SyncAction::PairCode { endpoint, ttl_secs } => Request::CreateSyncPairing { endpoint, ttl_secs },
+                SyncAction::Pair { uri, endpoint } => {
+                    Request::PairSyncPeer { pairing_uri: uri, endpoint_override: endpoint }
+                }
+                SyncAction::Now { peer, endpoint } => Request::SyncWithPeer { peer_id: peer, endpoint },
+                SyncAction::Remove { peer_id } => Request::RemoveSyncPeer { peer_id },
             };
             client.call(&req).await?
         }
@@ -936,8 +1005,69 @@ fn print_response(response: &Response, json: bool) {
         }
         Response::ImportPreview(preview) => println!("{}", format_import_preview(preview, true)),
         Response::ImportApplied { preview } => println!("{}", format_import_preview(preview, false)),
+        Response::SyncStatus(status) => println!("{}", format_sync_status(status)),
+        Response::SyncPairing { offer_uri, expires_at, device_name, endpoints } => {
+            println!("Pairing offer for {device_name}");
+            if !endpoints.is_empty() {
+                println!("Addresses: {}", endpoints.join(", "));
+            }
+            if let Some(exp) = expires_at {
+                println!("Expires at (unix): {exp}");
+            }
+            println!("{offer_uri}");
+        }
+        Response::SyncCompleted(result) => println!("{}", format_sync_completed(result)),
         Response::Error { error } => eprintln!("error: {error}"),
     }
+}
+
+fn format_sync_status(status: &bastion_ipc::SyncStatus) -> String {
+    let mut lines = vec![
+        format!("LAN sync: {}", if status.enabled { "enabled" } else { "disabled" }),
+        format!("Listening: {} ({})", if status.listening { "yes" } else { "no" }, status.listen_addr),
+        format!("Device: {} ({})", status.device_name, status.device_id),
+        format!("Local revision: {}", status.local_revision),
+    ];
+    if let Some(err) = &status.last_sync_error {
+        lines.push(format!("Last error: {err}"));
+    }
+    if let Some(uri) = &status.active_pairing_uri {
+        lines.push(format!("Active pairing URI: {uri}"));
+    }
+    if status.peers.is_empty() {
+        lines.push("Paired peers: none".to_owned());
+    } else {
+        lines.push(format!("Paired peers ({}):", status.peers.len()));
+        for peer in &status.peers {
+            let sas = if peer.last_sas.is_empty() { "-" } else { &peer.last_sas };
+            lines.push(format!(
+                "  - {} ({}) endpoint={} sas={} remote_rev={} local_rev_sent={}",
+                peer.peer_name,
+                peer.peer_id,
+                peer.endpoint,
+                sas,
+                peer.last_known_remote_revision,
+                peer.last_local_revision_sent
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_sync_completed(result: &bastion_ipc::SyncRunResult) -> String {
+    let mut lines = vec![format!(
+        "Synced with {} ({}) via {} · SAS {}",
+        result.peer_name, result.peer_id, result.endpoint, result.sas
+    )];
+    lines.push(format!(
+        "Changes: {} created, {} updated, {} unchanged, {} lock(s) preserved",
+        result.created_count, result.updated_count, result.unchanged_count, result.preserved_lock_count
+    ));
+    lines.push(format!("Revisions: local={} remote={}", result.local_revision, result.remote_revision));
+    for warning in &result.warnings {
+        lines.push(format!("Warning: {warning}"));
+    }
+    lines.join("\n")
 }
 
 fn handle_export_response(response: Response, output: Option<&std::path::Path>, json: bool) -> Result<bool> {

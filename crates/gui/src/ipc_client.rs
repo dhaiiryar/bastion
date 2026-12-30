@@ -9,6 +9,7 @@ use bastion_core::{
 };
 use bastion_ipc::{
     ActiveWindow, ApiError, BlockInfo, Client, ClientProof, DaemonStatus, FrozenStatus, LockSpec, Request, Response,
+    SyncRunResult, SyncStatus,
 };
 use uuid::Uuid;
 
@@ -433,6 +434,77 @@ pub async fn import_blocks(
 ) -> Result<ImportPreview, String> {
     call_once(socket_path, &Request::ImportBlocks { json, mode, duplicate_strategy }, |resp| match resp {
         Response::ImportApplied { preview } => Ok(preview),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Fetches the current opt-in LAN sync status and paired peer summaries from `bastiond`.
+pub async fn get_sync_status(socket_path: &Path) -> Result<SyncStatus, String> {
+    call_once(socket_path, &Request::GetSyncStatus, |resp| match resp {
+        Response::SyncStatus(status) => Ok(status),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Updates opt-in LAN sync configuration on `bastiond`.
+pub async fn configure_sync(
+    socket_path: &Path,
+    enabled: bool,
+    listen_addr: Option<String>,
+    device_name: Option<String>,
+) -> Result<SyncStatus, String> {
+    call_once(socket_path, &Request::ConfigureSync { enabled, listen_addr, device_name }, |resp| match resp {
+        Response::SyncStatus(status) => Ok(status),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Generates a short-lived pairing URI (for QR code or manual copy-paste).
+pub async fn create_sync_pairing(
+    socket_path: &Path,
+    endpoint: Option<String>,
+    ttl_secs: Option<i64>,
+) -> Result<String, String> {
+    call_once(socket_path, &Request::CreateSyncPairing { endpoint, ttl_secs }, |resp| match resp {
+        Response::SyncPairing { offer_uri, .. } => Ok(offer_uri),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Pairs with a remote peer using a pairing URI/JSON and optional manual `host:port` override.
+pub async fn pair_sync_peer(
+    socket_path: &Path,
+    pairing_uri: String,
+    endpoint_override: Option<String>,
+) -> Result<SyncRunResult, String> {
+    call_once(socket_path, &Request::PairSyncPeer { pairing_uri, endpoint_override }, |resp| match resp {
+        Response::SyncCompleted(result) => Ok(result),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Runs an encrypted LAN sync exchange with an existing paired peer.
+pub async fn sync_with_peer(
+    socket_path: &Path,
+    peer_id: Option<Uuid>,
+    endpoint: Option<String>,
+) -> Result<SyncRunResult, String> {
+    call_once(socket_path, &Request::SyncWithPeer { peer_id, endpoint }, |resp| match resp {
+        Response::SyncCompleted(result) => Ok(result),
+        other => unexpected(other),
+    })
+    .await
+}
+
+/// Removes a paired peer and revokes its pairing key.
+pub async fn remove_sync_peer(socket_path: &Path, peer_id: Uuid) -> Result<SyncStatus, String> {
+    call_once(socket_path, &Request::RemoveSyncPeer { peer_id }, |resp| match resp {
+        Response::SyncStatus(status) => Ok(status),
         other => unexpected(other),
     })
     .await

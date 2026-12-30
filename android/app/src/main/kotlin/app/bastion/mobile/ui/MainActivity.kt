@@ -123,6 +123,7 @@ class MainActivity : ComponentActivity() {
             val app = application as BastionApplication
             val scope = rememberCoroutineScope()
             val prefs by app.repository.observePreferences().collectAsState(initial = AppPreferencesEntity())
+            val syncPeers by app.repository.observeSyncPeers().collectAsState(initial = emptyList())
             var currentTab by remember { mutableStateOf(NavTab.DASHBOARD) }
             var blocks by remember { mutableStateOf<List<ManagedBlock>>(emptyList()) }
             var hasWebRules by remember { mutableStateOf(false) }
@@ -362,6 +363,16 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onStartLockTask = { DeviceOwnerBackendFactory.get().startLockTaskIfAllowed(this@MainActivity) },
                                 onStopLockTask = { DeviceOwnerBackendFactory.get().stopLockTaskIfActive(this@MainActivity) },
+                                syncPeers = syncPeers,
+                                onPairAndSync = { uri, endpoint ->
+                                    app.repository.pairAndSyncWithDesktop(uri, endpoint)
+                                },
+                                onSyncWithPeer = { peerId, endpoint ->
+                                    app.repository.syncWithPeer(peerId, endpoint)
+                                },
+                                onRemoveSyncPeer = { peerId ->
+                                    app.repository.removeSyncPeer(peerId)
+                                },
                             )
                         }
                     }

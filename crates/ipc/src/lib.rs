@@ -13,7 +13,7 @@ pub use client::{Client, server_handshake};
 pub use codec::{IpcError, MAX_FRAME_BYTES, read_frame, write_frame};
 pub use protocol::{
     ApiError, AppAllowanceTrackingMode, BlockInfo, ClientHello, ClientProof, DaemonStatus, FrozenStatus, LockInfo,
-    LockSpec, PROTOCOL_VERSION, Request, Response, ServerHello, WebUsageTarget,
+    LockSpec, PROTOCOL_VERSION, Request, Response, ServerHello, SyncRunResult, SyncStatus, WebUsageTarget,
 };
 
 #[cfg(test)]

@@ -17,8 +17,14 @@ use jiff::{SignedDuration, Timestamp};
 
 #[path = "../../platform-common/src/doh.rs"]
 mod doh;
+mod sync_ffi;
 mod tun_dns;
 mod tun_relay;
+
+pub use sync_ffi::{
+    FfiSyncPairingOffer, FfiSyncResult, sync_create_pairing_offer, sync_default_port, sync_merge_blocks_json,
+    sync_pair_with_peer, sync_parse_pairing_offer, sync_validate_endpoint, sync_with_paired_peer,
+};
 
 pub use tun_dns::{
     TunDnsEngine, TunPacketAction, TunPacketResult, build_tcp_rst_reply, build_tun_dns_reply, process_tun_packet,

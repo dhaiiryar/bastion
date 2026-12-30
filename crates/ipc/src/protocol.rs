@@ -9,6 +9,7 @@ use bastion_platform::{
     ActiveWindow, AppEnforcerStatus, BrowserEnforcerStatus, BrowserKind, ClockGuardStatus, SessionLockerStatus,
     TamperGuardStatus, WebEnforcerStatus, WindowTrackerStatus,
 };
+use bastion_sync::PairedPeerSummary;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -206,6 +207,42 @@ pub struct WebUsageTarget {
     pub url: Option<String>,
 }
 
+/// Redacted LAN sync status returned by [`Request::GetSyncStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub enabled: bool,
+    pub listening: bool,
+    pub listen_addr: String,
+    pub device_id: Uuid,
+    pub device_name: String,
+    pub local_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pairing_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pairing_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_error: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<PairedPeerSummary>,
+}
+
+/// Summary returned after an encrypted LAN sync exchange completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRunResult {
+    pub peer_id: Uuid,
+    pub peer_name: String,
+    pub endpoint: String,
+    pub sas: String,
+    pub remote_revision: u64,
+    pub local_revision: u64,
+    pub created_count: usize,
+    pub updated_count: usize,
+    pub unchanged_count: usize,
+    pub preserved_lock_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Request sent from a client to `bastiond`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -343,6 +380,34 @@ pub enum Request {
         #[serde(default)]
         duplicate_strategy: DuplicateStrategy,
     },
+    GetSyncStatus,
+    ConfigureSync {
+        enabled: bool,
+        #[serde(default)]
+        listen_addr: Option<String>,
+        #[serde(default)]
+        device_name: Option<String>,
+    },
+    CreateSyncPairing {
+        #[serde(default)]
+        endpoint: Option<String>,
+        #[serde(default)]
+        ttl_secs: Option<i64>,
+    },
+    PairSyncPeer {
+        pairing_uri: String,
+        #[serde(default)]
+        endpoint_override: Option<String>,
+    },
+    SyncWithPeer {
+        #[serde(default)]
+        peer_id: Option<Uuid>,
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+    RemoveSyncPeer {
+        peer_id: Uuid,
+    },
 }
 
 /// Response sent from `bastiond` to a client.
@@ -420,6 +485,15 @@ pub enum Response {
     ImportApplied {
         preview: ImportPreview,
     },
+    SyncStatus(SyncStatus),
+    SyncPairing {
+        offer_uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        device_name: String,
+        endpoints: Vec<String>,
+    },
+    SyncCompleted(SyncRunResult),
     Error {
         error: ApiError,
     },

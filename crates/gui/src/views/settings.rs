@@ -31,6 +31,7 @@ pub fn view(app: &BastionApp) -> Element<'_, Message> {
         view_block_reminders_section(app, p),
         view_extension_prompt_section(app, p),
         view_transfer_section(app, p),
+        view_lan_sync_section(app, p),
         view_daemon_section(app, p),
     ]
     .spacing(22)
@@ -464,6 +465,154 @@ fn view_transfer_preview(p: Palette, preview: &bastion_core::ImportPreview, busy
     .align_y(Alignment::Center);
 
     preview_col.push(actions).into()
+}
+
+#[expect(clippy::too_many_lines, reason = "renders opt-in LAN sync toggle, config, pairing, and peer rows")]
+fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
+    let section_head = row![
+        text("ENCRYPTED LAN SYNC").size(11).font(theme::FONT_SEMIBOLD).color(p.text_muted),
+        space::horizontal(),
+        text("Opt-in · direct local network · no cloud relay").size(12).color(p.text_muted),
+    ]
+    .align_y(Alignment::Center);
+
+    let s = &app.sync_ui;
+    let enabled = s.status.as_ref().is_some_and(|st| st.enabled);
+    let state_label = match &s.status {
+        Some(st) if st.enabled && st.listening => format!("Listening on {}", st.listen_addr),
+        Some(st) if st.enabled => "Enabled (starting listener)".to_owned(),
+        Some(_) => "Off".to_owned(),
+        None => "Status not loaded".to_owned(),
+    };
+
+    let toggle_row = row![
+        column![
+            checkbox(enabled)
+                .label("Enable encrypted LAN sync")
+                .on_toggle(Message::SyncEnabledToggled)
+                .style(theme::checkbox_style(p)),
+            text(state_label).size(12).color(p.text_muted),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        button(text(if s.busy { "Working..." } else { "Refresh" }).size(12).font(theme::FONT_MEDIUM))
+            .padding([6, 12])
+            .style(theme::secondary_button_style(p))
+            .on_press_maybe((!s.busy).then_some(Message::SyncRefreshRequested)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let config_row = row![
+        text_input("Device name", &s.device_name_input)
+            .on_input(Message::SyncDeviceNameChanged)
+            .padding([7, 10])
+            .style(theme::input_style(p))
+            .width(Length::Fill),
+        text_input("127.0.0.1:45821", &s.listen_addr_input)
+            .on_input(Message::SyncListenAddrChanged)
+            .padding([7, 10])
+            .style(theme::input_style(p))
+            .width(Length::Fill),
+        button(text("Save").size(12).font(theme::FONT_MEDIUM))
+            .padding([7, 13])
+            .style(theme::secondary_button_style(p))
+            .on_press_maybe((!s.busy).then_some(Message::SyncSaveConfigPressed)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut body = column![
+        toggle_row,
+        config_row,
+        rule::horizontal(1).style(theme::rule_style(p)),
+        row![
+            text("Pair another device").size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+            space::horizontal(),
+            button(text("Create pairing code").size(12).font(theme::FONT_MEDIUM))
+                .padding([6, 12])
+                .style(theme::secondary_button_style(p))
+                .on_press_maybe((enabled && !s.busy).then_some(Message::SyncCreatePairingPressed)),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    if let Some(uri) = &s.active_pairing_uri {
+        body = body.push(
+            column![
+                text("Share this one-time pairing URI with Bastion Android (expires automatically):")
+                    .size(12)
+                    .color(p.text_secondary),
+                text(uri)
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(p.accent)
+                    .wrapping(text::Wrapping::Glyph)
+                    .width(Length::Fill),
+            ]
+            .spacing(4),
+        );
+    }
+
+    let pair_inputs = row![
+        text_input("Paste pairing URI (bastion-sync://v1?...)", &s.pairing_uri_input)
+            .on_input(Message::SyncPairingUriChanged)
+            .padding([7, 10])
+            .style(theme::input_style(p))
+            .width(Length::Fill),
+        text_input("Manual host:port (optional)", &s.endpoint_override_input)
+            .on_input(Message::SyncEndpointOverrideChanged)
+            .padding([7, 10])
+            .style(theme::input_style(p))
+            .width(Length::Fixed(250.0)),
+        button(text("Pair and sync").size(12).font(theme::FONT_SEMIBOLD))
+            .padding([7, 13])
+            .style(theme::primary_button_style(p))
+            .on_press_maybe((!s.busy).then_some(Message::SyncPairPeerPressed)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    body = body.push(pair_inputs);
+
+    if let Some(msg) = &s.status_message {
+        body = body.push(text(msg).size(12).color(p.ok));
+    }
+    if let Some(err) = &s.error {
+        body = body.push(text(err).size(12).color(p.danger));
+    }
+
+    if let Some(status) = &s.status
+        && !status.peers.is_empty()
+    {
+        body = body.push(rule::horizontal(1).style(theme::rule_style(p)));
+        body = body.push(text("Paired devices").size(13).font(theme::FONT_MEDIUM).color(p.text_primary));
+        for peer in &status.peers {
+            let sas = if peer.last_sas.is_empty() { "not verified yet" } else { &peer.last_sas };
+            let peer_row = row![
+                column![
+                    text(&peer.peer_name).size(13).font(theme::FONT_MEDIUM).color(p.text_primary),
+                    text(format!("{} · code {sas}", peer.endpoint)).size(11).color(p.text_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("Sync now").size(12).font(theme::FONT_MEDIUM))
+                    .padding([6, 11])
+                    .style(theme::secondary_button_style(p))
+                    .on_press_maybe((!s.busy).then_some(Message::SyncRunPeerPressed(peer.peer_id))),
+                button(text("Remove").size(12).font(theme::FONT_MEDIUM))
+                    .padding([6, 11])
+                    .style(theme::quiet_button_style(p))
+                    .on_press_maybe((!s.busy).then_some(Message::SyncRemovePeerPressed(peer.peer_id))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            body = body.push(peer_row);
+        }
+    }
+
+    let group = container(body).width(Length::Fill).padding([16, 18]).style(theme::list_container_style(p));
+    column![section_head, group].spacing(10).width(Length::Fill).into()
 }
 
 fn view_daemon_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {

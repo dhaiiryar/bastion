@@ -525,6 +525,7 @@ dependencies = [
  "bastion-platform-linux",
  "bastion-platform-macos",
  "bastion-platform-windows",
+ "bastion-sync",
  "clap",
  "getrandom 0.4.4",
  "jiff",
@@ -571,6 +572,7 @@ version = "0.1.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
+ "bastion-sync",
  "jiff",
  "serde",
  "serde_json",
@@ -584,6 +586,7 @@ name = "bastion-mobile-ffi"
 version = "0.1.0"
 dependencies = [
  "bastion-core",
+ "bastion-sync",
  "hickory-proto",
  "jiff",
  "serde",
@@ -704,6 +707,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bastion-sync"
+version = "0.1.0"
+dependencies = [
+ "bastion-core",
+ "jiff",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "uuid",
 ]
 

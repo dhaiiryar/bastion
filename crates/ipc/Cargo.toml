@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 bastion-core.workspace = true
 bastion-platform.workspace = true
+bastion-sync.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

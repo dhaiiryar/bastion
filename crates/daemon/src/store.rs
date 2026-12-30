@@ -5,12 +5,14 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use bastion_core::{Block, BlockId, DailyReport, FrozenSession, MAX_WEEKLY_SECS, UsageEntry, UsageKind};
+use bastion_sync::PairedPeer;
 use jiff::Timestamp;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
+use uuid::Uuid;
 
 use crate::heartbeat::BrowserExtensionState;
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 const SCHEMA_TABLES_SQL: &str = "
     CREATE TABLE IF NOT EXISTS blocks (
         id TEXT PRIMARY KEY,
@@ -71,7 +73,36 @@ const SCHEMA_TABLES_SQL: &str = "
         profiles TEXT NOT NULL,
         PRIMARY KEY (uid, browser)
     );
+    CREATE TABLE IF NOT EXISTS sync_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        device_id TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        listen_addr TEXT NOT NULL,
+        local_revision INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sync_peers (
+        peer_id TEXT PRIMARY KEY,
+        peer_name TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        psk_b64 TEXT NOT NULL,
+        last_sas TEXT NOT NULL,
+        last_known_remote_revision INTEGER NOT NULL,
+        last_local_revision_sent INTEGER NOT NULL,
+        last_synced_at INTEGER,
+        created_at INTEGER NOT NULL
+    );
 ";
+
+/// Persisted opt-in LAN sync configuration and monotonic local revision counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSyncConfig {
+    pub device_id: Uuid,
+    pub device_name: String,
+    pub enabled: bool,
+    pub listen_addr: String,
+    pub local_revision: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedClockAnchor {
@@ -119,7 +150,7 @@ impl Store {
 
         let version = read_schema_version(&conn)?;
         match version {
-            0..=5 => {
+            0..=6 => {
                 conn.execute_batch(&format!(
                     "{SCHEMA_TABLES_SQL}
                     PRAGMA user_version = {SCHEMA_VERSION};"
@@ -144,15 +175,175 @@ impl Store {
             .with_context(|| format!("failed to open SQLite database `{}` read-only", path.display()))?;
         let version = read_schema_version(&conn)?;
         match version {
-            1..=5 | SCHEMA_VERSION => Ok(Some(Self { conn })),
+            1..=6 | SCHEMA_VERSION => Ok(Some(Self { conn })),
             other => {
-                bail!("unsupported SQLite schema version {other} (supported versions: 1, 2, 3, 4, 5, {SCHEMA_VERSION})")
+                bail!(
+                    "unsupported SQLite schema version {other} (supported versions: 1, 2, 3, 4, 5, 6, {SCHEMA_VERSION})"
+                )
             }
         }
     }
 
     fn schema_version(&self) -> Result<i32> {
         read_schema_version(&self.conn)
+    }
+
+    /// Loads persisted opt-in LAN sync configuration if initialized.
+    pub fn load_sync_config(&self) -> Result<Option<PersistedSyncConfig>> {
+        self.conn
+            .query_row(
+                "SELECT device_id, device_name, enabled, listen_addr, local_revision FROM sync_config WHERE id = 1",
+                [],
+                |row| {
+                    let id_str: String = row.get(0)?;
+                    let device_name: String = row.get(1)?;
+                    let enabled: i64 = row.get(2)?;
+                    let listen_addr: String = row.get(3)?;
+                    let local_revision: i64 = row.get(4)?;
+                    Ok((id_str, device_name, enabled, listen_addr, local_revision))
+                },
+            )
+            .optional()
+            .context("failed to read sync_config")?
+            .map(|(id_str, device_name, enabled, listen_addr, local_revision)| {
+                let device_id =
+                    Uuid::parse_str(&id_str).with_context(|| format!("invalid device_id `{id_str}` in sync_config"))?;
+                Ok(PersistedSyncConfig {
+                    device_id,
+                    device_name,
+                    enabled: enabled != 0,
+                    listen_addr,
+                    local_revision: u64::try_from(local_revision.max(0)).unwrap_or(0),
+                })
+            })
+            .transpose()
+    }
+
+    /// Saves the opt-in LAN sync configuration and monotonic local revision counter.
+    pub fn save_sync_config(&self, config: &PersistedSyncConfig) -> Result<()> {
+        let rev = i64::try_from(config.local_revision).unwrap_or(i64::MAX);
+        self.conn
+            .execute(
+                "INSERT INTO sync_config (id, device_id, device_name, enabled, listen_addr, local_revision)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                   device_id = excluded.device_id,
+                   device_name = excluded.device_name,
+                   enabled = excluded.enabled,
+                   listen_addr = excluded.listen_addr,
+                   local_revision = excluded.local_revision",
+                params![
+                    config.device_id.to_string(),
+                    config.device_name,
+                    i64::from(config.enabled),
+                    config.listen_addr,
+                    rev
+                ],
+            )
+            .context("failed to save sync_config")?;
+        Ok(())
+    }
+
+    /// Loads all paired LAN sync peers ordered by display name then ID.
+    pub fn load_sync_peers(&self) -> Result<Vec<PairedPeer>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT peer_id, peer_name, endpoint, psk_b64, last_sas,
+                        last_known_remote_revision, last_local_revision_sent, last_synced_at, created_at
+                 FROM sync_peers
+                 ORDER BY peer_name ASC, peer_id ASC",
+            )
+            .context("failed to prepare sync_peers query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id_str: String = row.get(0)?;
+                let peer_name: String = row.get(1)?;
+                let endpoint: String = row.get(2)?;
+                let psk_b64: String = row.get(3)?;
+                let last_sas: String = row.get(4)?;
+                let last_remote: i64 = row.get(5)?;
+                let last_local: i64 = row.get(6)?;
+                let last_synced_at: Option<i64> = row.get(7)?;
+                let created_at: i64 = row.get(8)?;
+                Ok((
+                    id_str,
+                    peer_name,
+                    endpoint,
+                    psk_b64,
+                    last_sas,
+                    last_remote,
+                    last_local,
+                    last_synced_at,
+                    created_at,
+                ))
+            })
+            .context("failed to query sync_peers")?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id_str, peer_name, endpoint, psk_b64, last_sas, last_remote, last_local, last_synced_at, created_at) =
+                row.context("failed to decode sync_peers row")?;
+            let peer_id =
+                Uuid::parse_str(&id_str).with_context(|| format!("invalid peer_id `{id_str}` in sync_peers"))?;
+            let last_synced_at = last_synced_at.and_then(|s| Timestamp::from_second(s).ok());
+            let created_at = Timestamp::from_second(created_at).unwrap_or(Timestamp::UNIX_EPOCH);
+            out.push(PairedPeer {
+                peer_id,
+                peer_name,
+                endpoint,
+                psk_b64,
+                last_sas,
+                last_known_remote_revision: u64::try_from(last_remote.max(0)).unwrap_or(0),
+                last_local_revision_sent: u64::try_from(last_local.max(0)).unwrap_or(0),
+                last_synced_at,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Inserts or updates a paired LAN sync peer.
+    pub fn upsert_sync_peer(&self, peer: &PairedPeer) -> Result<()> {
+        let last_remote = i64::try_from(peer.last_known_remote_revision).unwrap_or(i64::MAX);
+        let last_local = i64::try_from(peer.last_local_revision_sent).unwrap_or(i64::MAX);
+        let last_synced = peer.last_synced_at.map(Timestamp::as_second);
+        self.conn
+            .execute(
+                "INSERT INTO sync_peers (
+                    peer_id, peer_name, endpoint, psk_b64, last_sas,
+                    last_known_remote_revision, last_local_revision_sent, last_synced_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(peer_id) DO UPDATE SET
+                    peer_name = excluded.peer_name,
+                    endpoint = excluded.endpoint,
+                    psk_b64 = excluded.psk_b64,
+                    last_sas = excluded.last_sas,
+                    last_known_remote_revision = excluded.last_known_remote_revision,
+                    last_local_revision_sent = excluded.last_local_revision_sent,
+                    last_synced_at = excluded.last_synced_at",
+                params![
+                    peer.peer_id.to_string(),
+                    peer.peer_name,
+                    peer.endpoint,
+                    peer.psk_b64,
+                    peer.last_sas,
+                    last_remote,
+                    last_local,
+                    last_synced,
+                    peer.created_at.as_second()
+                ],
+            )
+            .context("failed to upsert sync_peer")?;
+        Ok(())
+    }
+
+    /// Deletes a paired LAN sync peer by ID.
+    pub fn delete_sync_peer(&self, peer_id: Uuid) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM sync_peers WHERE peer_id = ?1", params![peer_id.to_string()])
+            .context("failed to delete sync_peer")?;
+        Ok(changed > 0)
     }
 
     /// Loads all persisted browser extension episodes ordered by `(uid, browser)`.
