@@ -1,7 +1,8 @@
 package app.bastion.mobile
 
 import android.content.Context
-import android.net.VpnService
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
@@ -31,12 +32,11 @@ import app.bastion.mobile.core.HealthSeverity
 import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.core.PrivateDnsDetector
-import app.bastion.mobile.core.VpnStartTrigger
-import app.bastion.mobile.core.VpnStartupPolicy
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.service.BastionVpnService
+import app.bastion.mobile.service.BastionVpnState
 import app.bastion.mobile.ui.MainActivity
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -49,13 +49,21 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.bastion_mobile_ffi.FfiProof
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.ByteBuffer
 
 /**
  * Repeatable API 34-36 emulator QA checks covering BAST-16 gaps and newly merged Android features:
- * Private Space notices, Private DNS strict/automatic health detection, LAN bypass route plan,
- * Always-on VPN start-trigger classification, JSON export/import round-trip with lock protection,
- * and opt-in shell-coordinated seeding helpers for BAL, Always-on, and BOOT_COMPLETED checks.
+ * Private Space notices rendered in real dialogs, Private DNS strict/automatic health detection
+ * plus live DoT-853 drop/sinkhole check, LAN bypass route plan, JSON export/import round-trip
+ * fidelity with secret and boot_id stripping, and opt-in shell-coordinated helpers.
  */
 @RunWith(AndroidJUnit4::class)
 class Api34To36QaInstrumentedTest {
@@ -63,6 +71,9 @@ class Api34To36QaInstrumentedTest {
         private const val TAG = "BastionApiQa"
         private const val DASHBOARD_ISOLATION_NOTICE =
             "Personal profile only. Android isolates Work Profiles and Private Space; install Bastion inside them if needed."
+        private const val DISCLOSURE_PRIVATE_SPACE_TITLE = "Private Space and Work Profiles"
+        private const val DISCLOSURE_PRIVATE_SPACE_DETAIL =
+            "Android isolates Private Space and Work Profiles from your personal profile; Bastion cannot inspect apps or browsers inside them."
     }
 
     @get:Rule
@@ -78,17 +89,68 @@ class Api34To36QaInstrumentedTest {
         override fun bootCount(): Int = boot
     }
 
+    private fun buildDnsQuery(domain: String, id: Int = 0x4242): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write((id shr 8) and 0xff)
+        out.write(id and 0xff)
+        out.write(byteArrayOf(0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+        for (label in domain.split('.')) {
+            out.write(label.length)
+            out.write(label.toByteArray(Charsets.US_ASCII))
+        }
+        out.write(byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01))
+        return out.toByteArray()
+    }
+
+    private fun parseFirstARecord(msg: ByteArray): String {
+        var idx = 12
+        while (idx < msg.size && msg[idx].toInt() != 0) {
+            idx += 1 + (msg[idx].toInt() and 0xff)
+        }
+        val qEnd = idx + 5
+        val anCount = ((msg[6].toInt() and 0xff) shl 8) or (msg[7].toInt() and 0xff)
+        assertTrue("Expected at least one DNS answer record", anCount >= 1)
+        var nameEnd = qEnd
+        while (nameEnd < msg.size) {
+            val len = msg[nameEnd].toInt() and 0xff
+            if (len == 0) {
+                nameEnd += 1
+                break
+            }
+            if ((len and 0xc0) == 0xc0) {
+                nameEnd += 2
+                break
+            }
+            nameEnd += 1 + len
+        }
+        val rdOffset = nameEnd + 8
+        val rdLen = ByteBuffer.wrap(msg, rdOffset, 2).short.toInt() and 0xffff
+        assertEquals(4, rdLen)
+        return "${msg[rdOffset + 2].toInt() and 0xff}.${msg[rdOffset + 3].toInt() and 0xff}." +
+            "${msg[rdOffset + 4].toInt() and 0xff}.${msg[rdOffset + 5].toInt() and 0xff}"
+    }
+
+    private fun assertBlockedDomainSinkholed(domain: String = "blocked.test") {
+        DatagramSocket().use { socket ->
+            socket.soTimeout = 3000
+            val query = buildDnsQuery(domain)
+            socket.send(
+                DatagramPacket(
+                    query,
+                    query.size,
+                    InetAddress.getByName(BastionVpnService.VPN_DNS_IPV4),
+                    53,
+                ),
+            )
+            val buf = ByteArray(512)
+            val reply = DatagramPacket(buf, buf.size)
+            socket.receive(reply)
+            assertEquals("0.0.0.0", parseFirstARecord(buf.copyOf(reply.length)))
+        }
+    }
+
     @Test
     fun privateSpaceIsolationNoticesAreVisibleOnDashboardAndDisclosure() {
-        val bypass = AccessibilityDisclosurePolicy.knownBypasses.firstOrNull {
-            it.title == "Private Space and Work Profiles"
-        }
-        assertNotNull("Expected Private Space bypass entry in AccessibilityDisclosurePolicy", bypass)
-        assertTrue(
-            "Expected isolation explanation to mention Private Space",
-            bypass!!.detail.contains("Private Space"),
-        )
-
         ActivityScenario.launch(MainActivity::class.java).use {
             composeRule.waitUntil(timeoutMillis = 8_000L) {
                 composeRule.onAllNodesWithText(DASHBOARD_ISOLATION_NOTICE).fetchSemanticsNodes().isNotEmpty()
@@ -101,8 +163,29 @@ class Api34To36QaInstrumentedTest {
             }
             composeRule.onNodeWithText("Export JSON").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("Import JSON").performScrollTo().assertIsDisplayed()
+
+            // Open the actual AccessibilityDisclosureDialog UI and assert the Private Space notice renders.
+            val triggerText = if (composeRule.onAllNodesWithText("Review disclosure").fetchSemanticsNodes().isNotEmpty()) {
+                "Review disclosure"
+            } else {
+                "Enable Accessibility guard"
+            }
+            composeRule.onNodeWithText(triggerText).performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
+                composeRule.onAllNodesWithText(AccessibilityDisclosurePolicy.DISCLOSURE_TITLE)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            composeRule.onNodeWithText(DISCLOSURE_PRIVATE_SPACE_TITLE).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText(DISCLOSURE_PRIVATE_SPACE_DETAIL).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Not now").performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                composeRule.onAllNodesWithText(AccessibilityDisclosurePolicy.DISCLOSURE_TITLE)
+                    .fetchSemanticsNodes()
+                    .isEmpty()
+            }
         }
-        Log.i(TAG, "PRIVATE_SPACE_AND_TRANSFER_UI_PASS sdk=${Build.VERSION.SDK_INT}")
+        Log.i(TAG, "PRIVATE_SPACE_AND_DISCLOSURE_DIALOG_UI_PASS sdk=${Build.VERSION.SDK_INT}")
     }
 
     @Test
@@ -120,7 +203,6 @@ class Api34To36QaInstrumentedTest {
 
         assertNull(PrivateDnsDetector.evaluate("off", null))
 
-        // When invoked by run-emulator-qa.sh after toggling Settings.Global, verify the live inspector.
         val expectedLiveMode = InstrumentationRegistry.getArguments().getString("expected_private_dns_mode")
         if (!expectedLiveMode.isNullOrBlank()) {
             val context = ApplicationProvider.getApplicationContext<Context>()
@@ -188,33 +270,15 @@ class Api34To36QaInstrumentedTest {
     }
 
     @Test
-    fun alwaysOnVpnStartTriggerAndLockdownStateCheck() {
-        assertEquals(
-            VpnStartTrigger.SYSTEM_RESTART,
-            VpnStartupPolicy.resolveStartTrigger(VpnService.SERVICE_INTERFACE, null),
-        )
-        assertEquals(
-            VpnStartTrigger.SYSTEM_RESTART,
-            VpnStartupPolicy.resolveStartTrigger(null, null),
-        )
-        assertEquals(
-            VpnStartTrigger.EXPLICIT,
-            VpnStartupPolicy.resolveStartTrigger(BastionVpnService.ACTION_START, null),
-        )
-        assertEquals(
-            VpnStartTrigger.BOOT,
-            VpnStartupPolicy.resolveStartTrigger(BastionVpnService.ACTION_START, "BOOT"),
-        )
-        Log.i(TAG, "ALWAYS_ON_TRIGGER_PASS sdk=${Build.VERSION.SDK_INT}")
-    }
-
-    @Test
     fun jsonExportImportRoundTripAndLockProtection(): Unit = runBlocking<Unit> {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dbFile = File(context.cacheDir, "bastion_qa_json_roundtrip.db")
-        dbFile.delete()
-        File(dbFile.path + "-wal").delete()
-        File(dbFile.path + "-shm").delete()
+        val dbReimportFile = File(context.cacheDir, "bastion_qa_json_reimport.db")
+        for (f in listOf(dbFile, dbReimportFile)) {
+            f.delete()
+            File(f.path + "-wal").delete()
+            File(f.path + "-shm").delete()
+        }
         val db = Room.databaseBuilder(context, BastionDatabase::class.java, dbFile.path).build()
         val clock = ClockGuard(FixedClock(), null)
         val repo = BlockRepository(context, db, clock, reminderScheduler = { false })
@@ -259,16 +323,26 @@ class Api34To36QaInstrumentedTest {
             val applied = repo.applyImport(desktopEnvelope, ImportMode.MERGE, DuplicateStrategy.SKIP).getOrThrow()
             assertEquals(1, applied.createCount)
 
-            // Duplicate with SKIP leaves 1 block; RENAME creates a second copy.
+            // Duplicate with SKIP leaves 1 block.
             val dupSkip = repo.applyImport(desktopEnvelope, ImportMode.MERGE, DuplicateStrategy.SKIP).getOrThrow()
             assertEquals(1, dupSkip.skipCount)
             assertEquals(1, repo.loadRuntimeBundle().managedBlocks.size)
 
+            // Duplicate with UPDATE updates the existing unlocked block in place without duplicating.
+            val updatedEnvelope = desktopEnvelope.replace("\"reddit.com\"", "\"news.ycombinator.com\"")
+            val dupUpdate = repo.applyImport(updatedEnvelope, ImportMode.MERGE, DuplicateStrategy.UPDATE).getOrThrow()
+            assertEquals(1, dupUpdate.updateCount)
+            val afterUpdate = repo.loadRuntimeBundle().managedBlocks
+            assertEquals(1, afterUpdate.size)
+            assertTrue(afterUpdate.single().block.settings.webRules.contains("news.ycombinator.com"))
+            assertFalse(afterUpdate.single().block.settings.webRules.contains("reddit.com"))
+
+            // Duplicate with RENAME creates a second copy.
             val dupRename = repo.applyImport(desktopEnvelope, ImportMode.MERGE, DuplicateStrategy.RENAME).getOrThrow()
             assertEquals(1, dupRename.renameCount)
             assertEquals(2, repo.loadRuntimeBundle().managedBlocks.size)
 
-            // Add a password-locked block and verify export strips the hash while replace rejects deletion.
+            // Add a password-locked block and a restart-locked block; verify export strips secrets and boot_id.
             val pwLock = repo.buildPasswordLock("roundtrip-secret")
             assertEquals(
                 MutationResult.Success,
@@ -284,14 +358,53 @@ class Api34To36QaInstrumentedTest {
                     pwLock,
                 ),
             )
+            assertEquals(
+                MutationResult.Success,
+                repo.createBlock(
+                    CoreBlockSettings(
+                        name = "Restart Guard",
+                        webRules = listOf("restart.test"),
+                        schedule = CoreSchedule("always"),
+                    ),
+                    repo.buildRestartLock(),
+                ),
+            )
             val (exported, count) = repo.exportBlocks().getOrThrow()
-            assertEquals(3, count)
+            assertEquals(4, count)
             assertTrue(exported.contains("\"format\": \"bastion.blocks\""))
             assertTrue(exported.contains("\"source\": \"android\""))
             assertTrue(exported.contains("desktop:steam"))
             assertTrue(exported.contains("youtube.com/shorts"))
             assertFalse("Password hash must be stripped on export", exported.contains("argon2"))
             assertFalse("Password plaintext must never appear in export", exported.contains("roundtrip-secret"))
+            assertTrue("Restart lock kind must be preserved on export", exported.contains("\"kind\": \"restart\""))
+            assertFalse("Restart lock boot_id must be stripped on export", exported.contains("\"boot_id\""))
+
+            // Re-import the exported JSON into a fresh Room DB and verify full field fidelity.
+            val db2 = Room.databaseBuilder(context, BastionDatabase::class.java, dbReimportFile.path).build()
+            try {
+                val repo2 = BlockRepository(context, db2, ClockGuard(FixedClock(boot = 9), null), reminderScheduler = { false })
+                val reimport = repo2.applyImport(exported, ImportMode.MERGE, DuplicateStrategy.SKIP).getOrThrow()
+                assertEquals(4, reimport.createCount)
+                val deepWork = repo2.loadRuntimeBundle().managedBlocks.first { it.name == "Deep Work" }.block.settings
+                assertEquals("blocklist", deepWork.mode)
+                assertTrue(deepWork.enabled)
+                assertFalse(deepWork.scheduleLock)
+                assertEquals("weekly", deepWork.schedule.kind)
+                assertEquals(listOf(CoreTimeSlot("mon", 540, 1020)), deepWork.schedule.slots)
+                assertEquals(listOf("android:com.example.social", "desktop:steam"), deepWork.appRules)
+                assertEquals(900L, deepWork.allowance?.dailyLimitSecs)
+                assertEquals(false, deepWork.allowance?.countBackground)
+                assertEquals("daily", deepWork.allowance?.refillPeriod?.kind)
+                assertEquals(1500L, deepWork.breaks?.workSecs)
+                assertEquals(300L, deepWork.breaks?.breakSecs)
+
+                val restartCopy = repo2.loadRuntimeBundle().managedBlocks.first { it.name == "Restart Guard" }.block
+                assertEquals("restart", restartCopy.lock.kind)
+                assertEquals("9", restartCopy.lock.bootId)
+            } finally {
+                db2.close()
+            }
 
             // Attempting to replace all blocks with a file missing the locked block must be rejected atomically.
             val rejectPreview = repo.previewImport(desktopEnvelope, ImportMode.REPLACE, DuplicateStrategy.UPDATE).getOrThrow()
@@ -299,32 +412,56 @@ class Api34To36QaInstrumentedTest {
             assertTrue(rejectPreview.rejectedCount >= 1)
             val rejectApply = repo.applyImport(desktopEnvelope, ImportMode.REPLACE, DuplicateStrategy.UPDATE)
             assertTrue("applyImport must reject lock-weakening replace", rejectApply.isFailure)
-            assertEquals(3, repo.loadRuntimeBundle().managedBlocks.size)
+            assertEquals(4, repo.loadRuntimeBundle().managedBlocks.size)
 
             // Malformed JSON must fail cleanly without touching Room.
             val bad = repo.previewImport("{not-valid-json", ImportMode.MERGE, DuplicateStrategy.SKIP)
             assertTrue(bad.isFailure)
-            assertEquals(3, repo.loadRuntimeBundle().managedBlocks.size)
+            assertEquals(4, repo.loadRuntimeBundle().managedBlocks.size)
 
-            // Clean up password lock check only inside temp DB (file deleted in finally).
+            // Clean up password lock inside temp DB (file deleted in finally).
             val lockedId = repo.loadRuntimeBundle().managedBlocks.first { it.name == "Locked Focus" }.id
             assertEquals(MutationResult.Success, repo.deleteBlock(lockedId, FfiProof.Password("roundtrip-secret")))
             Log.i(TAG, "JSON_ROUNDTRIP_PASS sdk=${Build.VERSION.SDK_INT} exportedBytes=${exported.length}")
         } finally {
             db.close()
-            dbFile.delete()
+            for (f in listOf(dbFile, dbReimportFile)) {
+                f.delete()
+                File(f.path + "-wal").delete()
+                File(f.path + "-shm").delete()
+            }
+        }
+    }
+
+    private fun hasActiveVpnTransport(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return cm.allNetworks.any { net ->
+            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
     }
 
     /**
-     * Opt-in helper invoked exclusively by `android/scripts/run-emulator-qa.sh` to seed real app
-     * state for shell-driven BAL, Always-on VPN lockdown, and BOOT_COMPLETED checks.
+     * Opt-in shell-orchestrated helper invoked by `android/scripts/run-emulator-qa.sh`.
+     * Covers seeding, cleanup, live TCP/UDP echo checks, sinkhole verification, opportunistic
+     * Private DNS DoT-853 drop, and Always-on VPN lockdown verification without baking test hooks into `src/main`.
      */
     @Test
     fun seedQaStateForShellTests(): Unit = runBlocking<Unit> {
         val args = InstrumentationRegistry.getArguments()
         val action = args.getString("qa_shell_action")
-        assumeTrue("Skipped outside run-emulator-qa.sh shell orchestration", action == "seed" || action == "cleanup" || action == "consent_accessibility")
+        assumeTrue(
+            "Skipped outside run-emulator-qa.sh shell orchestration",
+            action in setOf(
+                "seed",
+                "cleanup",
+                "consent_accessibility",
+                "check_echo",
+                "check_sinkhole",
+                "check_opportunistic_dns",
+                "check_always_on_lockdown",
+                "check_lockdown_blocks_direct",
+            ),
+        )
 
         val app = ApplicationProvider.getApplicationContext<BastionApplication>()
         when (action) {
@@ -359,6 +496,77 @@ class Api34To36QaInstrumentedTest {
             "consent_accessibility" -> {
                 app.repository.recordAccessibilityConsent()
                 Log.i(TAG, "QA_ACCESSIBILITY_CONSENT_DONE")
+            }
+            "check_echo" -> {
+                val host = args.getString("echo_host") ?: "10.0.2.2"
+                val port = args.getString("echo_port")?.toIntOrNull() ?: 45678
+                val label = args.getString("echo_label") ?: "echo"
+                val tcpPayload = "bastion-tcp-$label"
+                Socket().use { s ->
+                    s.soTimeout = 3000
+                    s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
+                    s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
+                    val buf = ByteArray(128)
+                    val n = s.getInputStream().read(buf)
+                    assertTrue("Expected TCP echo bytes from $host:$port, got $n", n > 0)
+                    assertEquals(tcpPayload, String(buf, 0, n, Charsets.US_ASCII))
+                }
+                val udpPayload = "bastion-udp-$label".toByteArray(Charsets.US_ASCII)
+                DatagramSocket().use { d ->
+                    d.soTimeout = 3000
+                    d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
+                    val rbuf = ByteArray(128)
+                    val rp = DatagramPacket(rbuf, rbuf.size)
+                    d.receive(rp)
+                    assertEquals(String(udpPayload, Charsets.US_ASCII), String(rbuf, 0, rp.length, Charsets.US_ASCII))
+                }
+                Log.i(TAG, "QA_ECHO_PASS host=$host port=$port label=$label")
+            }
+            "check_sinkhole" -> {
+                assertBlockedDomainSinkholed("blocked.test")
+                Log.i(TAG, "QA_SINKHOLE_PASS")
+            }
+            "check_opportunistic_dns" -> {
+                val mode = Settings.Global.getString(app.contentResolver, "private_dns_mode") ?: "off"
+                assertEquals("opportunistic", mode)
+                assertTrue("Expected active VPN transport under opportunistic Private DNS", hasActiveVpnTransport(app))
+                val beforeDot = BastionVpnState.snapshot().droppedDot
+                assertBlockedDomainSinkholed("blocked.test")
+                try {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress(InetAddress.getByName("9.9.9.9"), 853), 1500)
+                    }
+                    throw AssertionError("Expected DoT TCP/853 to 9.9.9.9 to be dropped under opportunistic mode")
+                } catch (_: IOException) {
+                }
+                val deadline = System.currentTimeMillis() + 3000L
+                var afterDot = BastionVpnState.snapshot().droppedDot
+                while (afterDot <= beforeDot && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(50)
+                    afterDot = BastionVpnState.snapshot().droppedDot
+                }
+                assertTrue("Expected droppedDot to increment (before=$beforeDot, after=$afterDot)", afterDot > beforeDot)
+                Log.i(TAG, "QA_OPPORTUNISTIC_DOT_DROP_PASS before=$beforeDot after=$afterDot")
+            }
+            "check_always_on_lockdown" -> {
+                assertEquals(app.packageName, Settings.Secure.getString(app.contentResolver, "always_on_vpn_app"))
+                assertEquals("1", Settings.Secure.getString(app.contentResolver, "always_on_vpn_lockdown"))
+                assertTrue("Expected active VPN transport under Always-on lockdown", hasActiveVpnTransport(app))
+                assertBlockedDomainSinkholed("blocked.test")
+                Log.i(TAG, "QA_ALWAYS_ON_LOCKDOWN_PASS")
+            }
+            "check_lockdown_blocks_direct" -> {
+                assertEquals("1", Settings.Secure.getString(app.contentResolver, "always_on_vpn_lockdown"))
+                var connected = false
+                try {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress(InetAddress.getByName("8.8.8.8"), 53), 1500)
+                        connected = true
+                    }
+                } catch (_: IOException) {
+                }
+                assertFalse("Expected Always-on lockdown to block direct 8.8.8.8:53 while VPN is stopped", connected)
+                Log.i(TAG, "QA_LOCKDOWN_BLOCKS_DIRECT_PASS")
             }
             "cleanup" -> {
                 val existing = app.repository.loadRuntimeBundle().managedBlocks
