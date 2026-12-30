@@ -10,6 +10,10 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.CidrPrefix
@@ -185,6 +189,7 @@ class BastionVpnService : VpnService() {
         const val VPN_DNS_IPV6 = "fd00:b457:10::1"
 
         private const val MAX_PACKET_BYTES = 4096
+        private const val READ_POLL_TIMEOUT_MS = 250
         private const val UPSTREAM_TIMEOUT_MS = 2500
         private const val DEFAULT_UPSTREAM_DNS = "1.1.1.1"
 
@@ -702,12 +707,33 @@ class BastionVpnService : VpnService() {
     }
 
     private fun runReaderLoop(session: TunnelSession) {
-        val input = FileInputStream(session.pfd.fileDescriptor)
-        val output = FileOutputStream(session.pfd.fileDescriptor)
+        val tunFd = session.pfd
+        val input = FileInputStream(tunFd.fileDescriptor)
+        val output = FileOutputStream(tunFd.fileDescriptor)
         val buffer = ByteArray(MAX_PACKET_BYTES)
+        val pollFds = arrayOf(
+            StructPollfd().apply {
+                fd = tunFd.fileDescriptor
+                events = OsConstants.POLLIN.toShort()
+            },
+        )
 
         try {
             while (session.active.get()) {
+                val pollFd = pollFds[0]
+                pollFd.revents = 0.toShort()
+                val ready = try {
+                    // Poll with a short timeout so closing the descriptor on stop wakes this loop
+                    // even when a blocking tun read would otherwise hold the interface open.
+                    Os.poll(pollFds, READ_POLL_TIMEOUT_MS)
+                } catch (e: ErrnoException) {
+                    if (!session.active.get()) break else throw IOException(e)
+                }
+                if (!session.active.get()) break
+                if (ready == 0) continue
+                val revents = pollFd.revents.toInt()
+                if (revents and OsConstants.POLLNVAL != 0) break
+                if (revents and (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR) == 0) continue
                 val read = try {
                     input.read(buffer)
                 } catch (e: IOException) {
