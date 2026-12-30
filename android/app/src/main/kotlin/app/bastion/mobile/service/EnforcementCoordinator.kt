@@ -40,6 +40,7 @@ object EnforcementCoordinator {
     private val lastTickWallMs = AtomicLong(0L)
     private val lastBlockLaunchElapsedMs = AtomicLong(0L)
     private val lastBreakPhases = mutableMapOf<String, String>()
+    private val lastActiveBlockIds = AtomicReference<Set<String>?>(null)
     private var lastAnchorPersistElapsedMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -101,6 +102,7 @@ object EnforcementCoordinator {
     fun stop(context: Context) {
         running.set(false)
         updateForegroundPackage(null)
+        lastActiveBlockIds.set(null)
         lastTickElapsedMs.set(0L)
         loopJob?.cancel()
         loopJob = null
@@ -138,6 +140,7 @@ object EnforcementCoordinator {
         val deltaSecs = if (prevElapsedMs <= 0L) 0L else ((nowElapsedMs - prevElapsedMs) / 1000L).coerceIn(0L, 5L)
 
         val bundle = app.repository.loadRuntimeBundle()
+        notifyIfActiveBlocksChanged(app, bundle.managedBlocks.filter { it.activeNow }.map { it.id }.toSet())
         val prefs = app.repository.getPreferences()
         val homePackages = SafeRecovery.resolveHomePackages(app)
 
@@ -157,7 +160,6 @@ object EnforcementCoordinator {
                     "Focus resumed: ${block.name}" to "Break ended; blocking is active again."
                 }
                 NotificationHelper.postReminder(app, block.id.hashCode(), title, body)
-                BastionVpnService.notifyPolicyChanged()
             }
         }
 
@@ -198,11 +200,10 @@ object EnforcementCoordinator {
             }
         }
 
-        if (updatedBundle.allowanceRemainingIds != bundle.allowanceRemainingIds ||
-            updatedBundle.onBreakIds != bundle.onBreakIds
-        ) {
-            BastionVpnService.notifyPolicyChanged()
-        }
+        notifyIfActiveBlocksChanged(
+            app,
+            updatedBundle.managedBlocks.filter { it.activeNow }.map { it.id }.toSet(),
+        )
 
         if (!SafeRecovery.isExemptPackage(fgPkg, homePackages)) {
             val match = inspectAndroidAppPolicy(
@@ -257,6 +258,12 @@ object EnforcementCoordinator {
             } else if (!match.blocked) {
                 BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(fgPkg))
             }
+        }
+    }
+
+    private fun notifyIfActiveBlocksChanged(app: BastionApplication, activeBlockIds: Set<String>) {
+        if (lastActiveBlockIds.getAndSet(activeBlockIds) != activeBlockIds) {
+            app.notifyPolicyChanged()
         }
     }
 

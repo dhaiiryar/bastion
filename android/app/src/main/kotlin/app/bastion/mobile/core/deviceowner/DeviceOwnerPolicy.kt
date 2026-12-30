@@ -1,12 +1,13 @@
 package app.bastion.mobile.core.deviceowner
 
+import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.SafeRecovery
 
 /** Shared identifiers and Android UserManager restriction keys for Bastion Device Owner mode. */
 object DeviceOwnerConstants {
     const val PACKAGE_NAME = "app.bastion.mobile"
-    const val RECEIVER_CLASS = "app.bastion.mobile.dpc.BastionDeviceAdminReceiver"
     const val COMPONENT_NAME = "$PACKAGE_NAME/.dpc.BastionDeviceAdminReceiver"
+    const val SCHEDULE_LOCK_KIND = "schedule_lock"
 
     const val DISALLOW_UNINSTALL_APPS = "no_uninstall_apps"
     const val DISALLOW_SAFE_BOOT = "no_safe_boot"
@@ -31,16 +32,7 @@ data class DeviceOwnerDesiredPolicies(
     val alwaysOnVpnLockdown: Boolean = false,
     val lockTaskEnabled: Boolean = false,
     val lockTaskAllowlist: Set<String> = emptySet(),
-) {
-    fun hasAnyEnforcementEnabled(): Boolean =
-        blockBastionUninstall ||
-            disallowUninstallApps ||
-            disallowSafeBoot ||
-            disallowConfigDateTime ||
-            suspendBlockedApps ||
-            alwaysOnVpnLockdown ||
-            lockTaskEnabled
-}
+)
 
 /** Concrete policy mutations computed only after verifying flavor, Device Owner, and opt-in gates. */
 data class DeviceOwnerPlan(
@@ -170,6 +162,32 @@ object DeviceOwnerPolicyPlanner {
             alwaysOnVpnLockdown = desired.alwaysOnVpnLockdown,
             lockTaskPackages = lockTaskPackages,
         )
+    }
+
+    /**
+     * Maps a block to its escape-hatch lock. An active schedule slot takes precedence because the
+     * core rejects weakening edits for schedule-locked blocks until the slot ends, with no proof.
+     */
+    fun engagedLockFor(managed: ManagedBlock, scheduleSlotActive: Boolean): LockEngagement? {
+        if (managed.block.settings.scheduleLock && scheduleSlotActive) {
+            return LockEngagement(
+                blockId = managed.id,
+                blockName = managed.name,
+                lockKind = DeviceOwnerConstants.SCHEDULE_LOCK_KIND,
+                engaged = true,
+                lockLength = null,
+            )
+        }
+        if (managed.lockedNow && managed.block.lock.kind != "none") {
+            return LockEngagement(
+                blockId = managed.id,
+                blockName = managed.name,
+                lockKind = managed.block.lock.kind,
+                engaged = true,
+                lockLength = managed.block.lock.length,
+            )
+        }
+        return null
     }
 
     /** Selects fully managed Device Owner mode only when offered by ManagedProvisioning. */

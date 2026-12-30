@@ -170,7 +170,4 @@ object QrProvisioningGenerator {
         val jsonText = if (pretty) prettyJson.encodeToString(payload) else payload.toString()
         return Result.success(jsonText)
     }
-
-    fun adbSetDeviceOwnerCommand(componentName: String = DeviceOwnerConstants.COMPONENT_NAME): String =
-        "adb shell dpm set-device-owner ${componentName.trim()}"
 }

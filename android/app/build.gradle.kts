@@ -30,11 +30,9 @@ android {
         create("standard") {
             dimension = "distribution"
             isDefault = true
-            buildConfigField("boolean", "DEVICE_OWNER_SUPPORTED", "false")
         }
         create("deviceOwner") {
             dimension = "distribution"
-            buildConfigField("boolean", "DEVICE_OWNER_SUPPORTED", "true")
         }
     }
 

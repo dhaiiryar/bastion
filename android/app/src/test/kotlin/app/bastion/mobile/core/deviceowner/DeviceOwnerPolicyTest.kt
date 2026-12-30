@@ -1,16 +1,19 @@
 package app.bastion.mobile.core.deviceowner
 
+import app.bastion.mobile.core.CoreBlock
+import app.bastion.mobile.core.CoreBlockSettings
+import app.bastion.mobile.core.CoreLock
+import app.bastion.mobile.core.ManagedBlock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
-import java.security.MessageDigest
-import java.util.Base64
 
 /** Covers BAST-32 intent: Device Owner policy gating, SafeRecovery exemptions, escape-hatch state rules, provisioning mode, and QR checksum JSON generation. */
 class DeviceOwnerPolicyTest {
@@ -286,11 +289,53 @@ class DeviceOwnerPolicyTest {
     }
 
     @Test
+    fun scheduleLockedBlockGatesEscapeHatchDuringActiveSlot() {
+        fun block(settings: CoreBlockSettings, lock: CoreLock = CoreLock(kind = "none")) = ManagedBlock(
+            block = CoreBlock(id = "schedule-block", settings = settings, lock = lock),
+            createdAtSecs = 0L,
+            updatedAtSecs = 0L,
+            breakAnchorEpochSecs = null,
+            sessionStartEpochSecs = null,
+        )
+        val scheduleLocked = block(CoreBlockSettings(name = "Late-night focus", scheduleLock = true))
+        val scheduleUnlocked = block(CoreBlockSettings(name = "Late-night focus", scheduleLock = false))
+
+        assertEquals(
+            LockEngagement(
+                blockId = "schedule-block",
+                blockName = "Late-night focus",
+                lockKind = DeviceOwnerConstants.SCHEDULE_LOCK_KIND,
+                engaged = true,
+                lockLength = null,
+            ),
+            DeviceOwnerPolicyPlanner.engagedLockFor(scheduleLocked, scheduleSlotActive = true),
+        )
+        assertNull(DeviceOwnerPolicyPlanner.engagedLockFor(scheduleLocked, scheduleSlotActive = false))
+        assertNull(DeviceOwnerPolicyPlanner.engagedLockFor(scheduleUnlocked, scheduleSlotActive = true))
+
+        val passwordLocked = block(
+            CoreBlockSettings(name = "Exam week", scheduleLock = true),
+            CoreLock(kind = "password", length = 12),
+        )
+        val passwordEngaged = passwordLocked.copy(lockedNow = true)
+        // An active schedule slot outranks a proof-verifiable password lock, matching core weakening checks.
+        assertEquals(
+            DeviceOwnerConstants.SCHEDULE_LOCK_KIND,
+            DeviceOwnerPolicyPlanner.engagedLockFor(passwordEngaged, scheduleSlotActive = true)?.lockKind,
+        )
+        val passwordOnly = DeviceOwnerPolicyPlanner.engagedLockFor(passwordEngaged, scheduleSlotActive = false)
+        assertEquals("password", passwordOnly?.lockKind)
+        assertEquals(12, passwordOnly?.lockLength)
+    }
+
+    @Test
     fun qrProvisioningChecksumMatchesSha256UnpaddedBase64UrlAndValidatesInputs() {
-        // Known bytes producing '+' and '/' in standard base64 when chosen arbitrarily, plus '=' padding (32 bytes -> 44 padded, 43 unpadded).
-        val sample = "bastion-device-owner-apk-fixture".toByteArray(Charsets.UTF_8)
-        val expectedDigest = MessageDigest.getInstance("SHA-256").digest(sample)
-        val expectedChecksum = Base64.getUrlEncoder().withoutPadding().encodeToString(expectedDigest)
+        // Fixture digest computed independently (sha256sum + openssl base64 -A) and chosen to
+        // contain both base64url-only characters '-' and '_' (32-byte digest -> 43 chars unpadded).
+        val sample = "bastion-device-owner-fixture-0".toByteArray(Charsets.UTF_8)
+        val expectedChecksum = "baFjKpKuagCHup9e5cFnfJiDTx_n6vDMlCSz72GkX-c"
+        assertTrue(expectedChecksum.contains('-'))
+        assertTrue(expectedChecksum.contains('_'))
 
         val computedBytes = QrProvisioningGenerator.computeSha256Base64Url(sample)
         val computedStream = QrProvisioningGenerator.computeSha256Base64Url(ByteArrayInputStream(sample))
@@ -356,7 +401,7 @@ class DeviceOwnerPolicyTest {
         assertFalse(obj.containsKey("android.app.extra.PROVISIONING_ADMIN_EXTRAS_BUNDLE"))
         assertEquals(
             "adb shell dpm set-device-owner app.bastion.mobile/.dpc.BastionDeviceAdminReceiver",
-            QrProvisioningGenerator.adbSetDeviceOwnerCommand(),
+            DeviceOwnerConstants.ADB_SET_DEVICE_OWNER_COMMAND,
         )
     }
 }

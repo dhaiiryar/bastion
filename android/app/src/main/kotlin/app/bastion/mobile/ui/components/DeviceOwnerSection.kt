@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.deviceowner.DeviceOwnerApplyResult
 import app.bastion.mobile.core.deviceowner.DeviceOwnerConstants
 import app.bastion.mobile.core.deviceowner.DeviceOwnerReleaseResult
@@ -79,7 +80,7 @@ fun DeviceOwnerSection(
                 PillBadge(text = "Not included", color = p.idle)
             }
             Text(
-                text = "This Play and F-Droid build excludes BIND_DEVICE_ADMIN. To use managed Device Owner mode on a spare factory-reset Android 15 or 16 device, install the separate deviceOwner APK build.",
+                text = "This Play and F-Droid build leaves out managed phone controls. To use managed Device Owner mode on a spare factory-reset Android 15 or 16 device, install the separate Device Owner build.",
                 color = p.textMuted,
                 fontSize = 12.sp,
             )
@@ -149,13 +150,13 @@ fun DeviceOwnerSection(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    "Device Owner DPC",
+                    "Managed phone control",
                     color = p.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    "Android 15/16 managed enforcement for dedicated or spare factory-reset devices.",
+                    "Extra controls for a dedicated or spare factory-reset phone running Android 15 or 16.",
                     color = p.textMuted,
                     fontSize = 12.sp,
                 )
@@ -205,14 +206,14 @@ fun DeviceOwnerSection(
                 OutlinedTextField(
                     value = apkUrl,
                     onValueChange = { apkUrl = it },
-                    label = { Text("HTTPS deviceOwner APK URL") },
+                    label = { Text("APK download link (HTTPS)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = apkChecksum,
                     onValueChange = { apkChecksum = it },
-                    label = { Text("Unpadded base64url SHA-256 checksum (43 chars)") },
+                    label = { Text("APK checksum (43 characters)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -295,57 +296,57 @@ fun DeviceOwnerSection(
         } else {
             HorizontalDivider(color = p.border)
             DeviceOwnerToggleRow(
-                title = "Enable managed enforcement",
-                subtitle = "Master opt-in gate. Turning off clears active restrictions and suspensions.",
+                title = "Enable managed controls",
+                subtitle = "Turns all managed controls on or off. Turning it off clears active restrictions and paused apps.",
                 checked = prefs.deviceOwnerOptInEnabled,
                 enabled = !busy,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerOptInEnabled = on) } },
             )
             DeviceOwnerToggleRow(
                 title = "Block uninstalling Bastion",
-                subtitle = "Calls setUninstallBlocked for app.bastion.mobile.",
+                subtitle = "Stops people from removing Bastion from this phone.",
                 checked = prefs.deviceOwnerBlockUninstall,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerBlockUninstall = on) } },
             )
             DeviceOwnerToggleRow(
-                title = "Disallow uninstalling apps",
-                subtitle = "Sets DISALLOW_UNINSTALL_APPS.",
+                title = "Block app uninstalls",
+                subtitle = "Stops people from uninstalling any app.",
                 checked = prefs.deviceOwnerDisallowUninstallApps,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerDisallowUninstallApps = on) } },
             )
             DeviceOwnerToggleRow(
-                title = "Block Safe Boot",
-                subtitle = "Sets DISALLOW_SAFE_BOOT.",
+                title = "Block Safe Mode",
+                subtitle = "Stops the phone starting in Safe Mode.",
                 checked = prefs.deviceOwnerDisallowSafeBoot,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerDisallowSafeBoot = on) } },
             )
             DeviceOwnerToggleRow(
                 title = "Lock date and time",
-                subtitle = "Sets DISALLOW_CONFIG_DATE_TIME.",
+                subtitle = "Stops people changing the date, time, or time zone.",
                 checked = prefs.deviceOwnerDisallowConfigDateTime,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerDisallowConfigDateTime = on) } },
             )
             DeviceOwnerToggleRow(
-                title = "Suspend blocked apps",
-                subtitle = "Calls setPackagesSuspended; Settings, SystemUI, launcher, and Bastion stay exempt.",
+                title = "Pause blocked apps",
+                subtitle = "Pauses apps blocked by an active block. Settings, the home screen, and Bastion are never paused.",
                 checked = prefs.deviceOwnerSuspendBlockedApps,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerSuspendBlockedApps = on) } },
             )
             DeviceOwnerToggleRow(
-                title = "Always-on VPN lockdown",
-                subtitle = "Locks traffic through Bastion local VPN (setAlwaysOnVpnPackage with lockdown).",
+                title = "Always-on VPN",
+                subtitle = "Sends all traffic through Bastion's VPN and blocks other traffic if the VPN stops.",
                 checked = prefs.deviceOwnerAlwaysOnVpnLockdown,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerAlwaysOnVpnLockdown = on) } },
             )
             DeviceOwnerToggleRow(
-                title = "LockTask kiosk mode (optional)",
-                subtitle = "Permits pinning Bastion and allowlisted packages via setLockTaskPackages.",
+                title = "Kiosk mode (optional)",
+                subtitle = "Lets you pin Bastion and chosen apps to the screen for kiosk use.",
                 checked = prefs.deviceOwnerLockTaskEnabled,
                 enabled = !busy && prefs.deviceOwnerOptInEnabled,
                 onCheckedChange = { on -> applyChange { it.copy(deviceOwnerLockTaskEnabled = on) } },
@@ -354,7 +355,8 @@ fun DeviceOwnerSection(
                 OutlinedTextField(
                     value = allowlistInput,
                     onValueChange = { allowlistInput = it },
-                    label = { Text("Extra LockTask packages (comma-separated)") },
+                    label = { Text("Extra apps allowed in kiosk mode") },
+                    supportingText = { Text("Package names separated by commas.") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -366,7 +368,7 @@ fun DeviceOwnerSection(
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Save allowlist")
+                        Text("Save list")
                     }
                     OutlinedButton(
                         onClick = {
@@ -403,7 +405,7 @@ fun DeviceOwnerSection(
 
             HorizontalDivider(color = p.border)
             Text(
-                "Recovery and release escape hatch",
+                "Release and recovery",
                 color = p.textPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -423,7 +425,7 @@ fun DeviceOwnerSection(
                 decision.unverifiedLocks.forEach { lock ->
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "${lock.blockName} (${lock.lockKind})",
+                            "${lock.blockName} (${lockKindLabel(lock.lockKind)})",
                             color = p.textPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -499,6 +501,13 @@ fun DeviceOwnerSection(
                                     }
                                 }
                             }
+                            DeviceOwnerConstants.SCHEDULE_LOCK_KIND -> {
+                                Text(
+                                    "Wait for the current schedule slot to end before releasing Device Owner.",
+                                    color = p.textMuted,
+                                    fontSize = 11.sp,
+                                )
+                            }
                             else -> {
                                 Text(
                                     "Wait for this lock to expire or restart before releasing Device Owner.",
@@ -517,14 +526,14 @@ fun DeviceOwnerSection(
                     onCheckedChange = { releaseConfirmed = it },
                 )
                 Text(
-                    "I understand releasing Device Owner clears all restrictions, suspensions, LockTask, and VPN lockdown first.",
+                    "I understand releasing Device Owner clears all restrictions, paused apps, kiosk mode, and VPN settings first.",
                     color = p.textSecondary,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),
                 )
             }
 
-            Button(
+            OutlinedButton(
                 onClick = {
                     scope.launch {
                         busy = true
@@ -582,6 +591,13 @@ private fun DeviceOwnerToggleRow(
         }
         Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
+}
+
+private fun lockKindLabel(kind: String): String = when (kind) {
+    "password" -> "Password lock"
+    "random_text" -> "Typing challenge"
+    DeviceOwnerConstants.SCHEDULE_LOCK_KIND -> "Schedule lock"
+    else -> CoreLock(kind = kind).label()
 }
 
 private fun copyText(context: Context, label: String, text: String) {

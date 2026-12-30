@@ -991,18 +991,31 @@ class BlockRepository(
     /** Lists currently engaged locks for the Device Owner release escape hatch. */
     suspend fun listEngagedLocks(): List<LockEngagement> = withContext(Dispatchers.IO) {
         val bundle = loadRuntimeBundle()
-        bundle.managedBlocks
-            .filter { it.lockedNow && it.block.lock.kind != "none" }
-            .map { managed ->
-                LockEngagement(
-                    blockId = managed.id,
-                    blockName = managed.name,
-                    lockKind = managed.block.lock.kind,
-                    engaged = true,
-                    lockLength = managed.block.lock.length,
-                )
+        val activeScheduleIds = activeScheduleBlockIds(bundle.blocksJson, bundle.nowEpochSecs, bundle.tzId)
+        bundle.managedBlocks.mapNotNull { managed ->
+            val scheduleSlotActive = if (activeScheduleIds != null) {
+                managed.id in activeScheduleIds
+            } else {
+                // Fail closed: a schedule-locked block still gates release if schedule evaluation fails.
+                managed.enabled && managed.block.settings.scheduleLock
             }
+            DeviceOwnerPolicyPlanner.engagedLockFor(managed, scheduleSlotActive)
+        }
     }
+
+    /** Returns enabled blocks inside an active schedule slot when exemptions are ignored; null on failure. */
+    private fun activeScheduleBlockIds(blocksJson: String, nowSecs: Long, tzId: String): Set<String>? =
+        try {
+            evaluatePolicyActiveBlockIds(
+                blocksJson = blocksJson,
+                allowanceRemainingIds = emptyList(),
+                onBreakIds = emptyList(),
+                nowEpochSecs = nowSecs,
+                tzId = tzId,
+            ).toSet()
+        } catch (_: Throwable) {
+            null
+        }
 
     /** Verifies proof for one engaged block lock before allowing Device Owner release. */
     suspend fun verifyBlockLockProof(blockId: String, proof: FfiProof): Result<Boolean> =
@@ -1013,9 +1026,16 @@ class BlockRepository(
                 val block = json.decodeFromString<CoreBlock>(entity.json)
                 val lockJson = json.encodeToString(block.lock)
                 val clockGuard = clockGuardProvider()
+                val nowSecs = clockGuard.effectiveNowSecs()
                 val tzId = TimeZone.getDefault().id
+                if (block.settings.scheduleLock) {
+                    val activeSchedule = activeScheduleBlockIds(json.encodeToString(listOf(block)), nowSecs, tzId)
+                    if (activeSchedule == null || activeSchedule.isNotEmpty()) {
+                        return@runCatching false
+                    }
+                }
                 val bootId = clockGuard.status().bootCount.toString()
-                if (!isLockEngaged(lockJson, clockGuard.effectiveNowSecs(), tzId, bootId)) {
+                if (!isLockEngaged(lockJson, nowSecs, tzId, bootId)) {
                     return@runCatching true
                 }
                 verifyLockProof(lockJson, proof)
