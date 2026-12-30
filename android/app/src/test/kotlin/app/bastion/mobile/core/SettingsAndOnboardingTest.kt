@@ -44,7 +44,9 @@ class SettingsAndOnboardingTest {
             "block_reminders",
             "reminder_lead_time",
             "allowance_warnings",
+            "permissions",
             "app_blocking",
+            "backup_transfer",
             "advanced_settings",
         )
         val expectedAdvanced = setOf(
@@ -53,12 +55,13 @@ class SettingsAndOnboardingTest {
             "private_dns",
             "vpn_settings",
             "battery_settings",
-            "backup_transfer",
             "accessibility_guard",
             "accessibility_url_inspection",
             "firefox_companion",
             "device_owner",
             "lan_sync",
+            "check_site_app",
+            "diagnostics",
             "privacy_recovery",
         )
         assertEquals(

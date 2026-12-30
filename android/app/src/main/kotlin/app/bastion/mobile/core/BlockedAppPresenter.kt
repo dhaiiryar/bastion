@@ -5,6 +5,7 @@ data class BlockedAppRequest(
     val packageName: String,
     val appLabel: String,
     val blockNames: List<String>,
+    val cause: String = "schedule",
 )
 
 object BlockedPresentationPolicy {

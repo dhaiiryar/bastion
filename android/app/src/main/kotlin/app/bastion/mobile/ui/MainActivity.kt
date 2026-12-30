@@ -18,9 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.FactCheck
-import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Icon
@@ -61,9 +59,7 @@ import app.bastion.mobile.ui.components.AccessibilityDisclosureDialog
 import app.bastion.mobile.ui.components.VpnDisclosureDialog
 import app.bastion.mobile.ui.screens.BlocksScreen
 import app.bastion.mobile.ui.screens.DashboardScreen
-import app.bastion.mobile.ui.screens.ScheduleScreen
 import app.bastion.mobile.ui.screens.SettingsScreen
-import app.bastion.mobile.ui.screens.TesterScreen
 import app.bastion.mobile.ui.theme.BastionTheme
 import app.bastion.mobile.ui.theme.BastionThemePreset
 import app.bastion.mobile.ui.theme.BastionUiScale
@@ -72,16 +68,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class NavTab(val label: String, val icon: ImageVector) {
-    DASHBOARD("Overview", Icons.Outlined.Dashboard),
+    HOME("Home", Icons.Outlined.Home),
     BLOCKS("Blocks", Icons.Outlined.Shield),
-    SCHEDULE("Schedule", Icons.Outlined.CalendarMonth),
-    TESTER("Tester", Icons.AutoMirrored.Outlined.FactCheck),
     SETTINGS("Settings", Icons.Outlined.Settings),
 }
 
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PROMPT_VPN = "prompt_vpn"
+        const val EXTRA_EDIT_BLOCK_ID = "edit_block_id"
         private const val KEY_VPN_DISCLOSURE_VISIBLE = "vpn_disclosure_visible"
         private const val KEY_VPN_DISCLOSURE_OTHER_ACTIVE = "vpn_disclosure_other_active"
 
@@ -89,6 +84,7 @@ class MainActivity : ComponentActivity() {
         internal var vpnPrepareLauncherForTest: ((Activity) -> Unit)? = null
     }
 
+    private val pendingEditBlockId = mutableStateOf<String?>(null)
     private var vpnDisclosureState by mutableStateOf(VpnDisclosureState())
     private val vpnDisclosureGate = VpnDisclosureGate(
         isOtherVpnActive = { PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get()) },
@@ -120,13 +116,17 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_PROMPT_VPN)
             requestAndStartVpn(fromExplicitAction = false)
         }
+        intent?.getStringExtra(EXTRA_EDIT_BLOCK_ID)?.takeIf { it.isNotBlank() }?.let { blockId ->
+            pendingEditBlockId.value = blockId
+            intent.removeExtra(EXTRA_EDIT_BLOCK_ID)
+        }
 
         setContent {
             val app = application as BastionApplication
             val scope = rememberCoroutineScope()
             val prefs by app.repository.observePreferences().collectAsState(initial = AppPreferencesEntity())
             val syncPeers by app.repository.observeSyncPeers().collectAsState(initial = emptyList())
-            var currentTab by remember { mutableStateOf(NavTab.DASHBOARD) }
+            var currentTab by remember { mutableStateOf(NavTab.HOME) }
             var blocks by remember { mutableStateOf<List<ManagedBlock>>(emptyList()) }
             var hasWebRules by remember { mutableStateOf(false) }
             var hasAppRules by remember { mutableStateOf(false) }
@@ -141,6 +141,13 @@ class MainActivity : ComponentActivity() {
 
             val theme = BastionThemePreset.fromId(prefs.themeId)
             val uiScale = BastionUiScale.fromId(prefs.uiScaleId)
+            val pendingEditId = pendingEditBlockId.value
+
+            LaunchedEffect(pendingEditId) {
+                if (pendingEditId != null) {
+                    currentTab = NavTab.BLOCKS
+                }
+            }
 
             LaunchedEffect(Unit) {
                 while (true) {
@@ -254,12 +261,14 @@ class MainActivity : ComponentActivity() {
                             .padding(innerPadding),
                     ) {
                         when (currentTab) {
-                            NavTab.DASHBOARD -> DashboardScreen(
+                            NavTab.HOME -> DashboardScreen(
                                 blocks = blocks,
                                 vpnSnapshot = vpnSnapshot,
                                 appGuardRunning = appGuardRunning,
                                 health = health,
                                 clockStatus = clockStatus,
+                                accessibilitySnapshot = accessibilitySnapshot,
+                                nowEpochSecs = nowEpochSecs,
                                 onStartVpn = startProtection,
                                 onStopVpn = {
                                     scope.launch { stopVpnService(app) }
@@ -274,6 +283,8 @@ class MainActivity : ComponentActivity() {
                             )
                             NavTab.BLOCKS -> BlocksScreen(
                                 blocks = blocks,
+                                initialEditBlockId = pendingEditId,
+                                onInitialEditHandled = { pendingEditBlockId.value = null },
                                 onCreateBlock = { settings, lock ->
                                     app.repository.createBlock(settings, lock).also { refreshToken += 1 }
                                 },
@@ -295,18 +306,6 @@ class MainActivity : ComponentActivity() {
                                 usageAccessGranted = health.usageStatsGranted,
                                 onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
                             )
-                            NavTab.SCHEDULE -> ScheduleScreen(
-                                blocks = blocks,
-                                nowEpochSecs = nowEpochSecs,
-                                onUpdateBlock = { id, settings, lock, proof ->
-                                    app.repository.updateBlock(id, settings, lock, proof).also { refreshToken += 1 }
-                                },
-                            )
-                            NavTab.TESTER -> TesterScreen(
-                                onTestDomain = { host -> app.repository.testDomain(host) },
-                                onTestUrl = { url -> app.repository.testUrl(url) },
-                                onTestApp = { pkg -> app.repository.testApp(pkg) },
-                            )
                             NavTab.SETTINGS -> SettingsScreen(
                                 prefs = prefs,
                                 health = health,
@@ -314,6 +313,12 @@ class MainActivity : ComponentActivity() {
                                 appGuardRunning = appGuardRunning,
                                 firefoxBridgeSnapshot = firefoxBridgeSnapshot,
                                 nowEpochSecs = nowEpochSecs,
+                                vpnSnapshot = vpnSnapshot,
+                                clockStatus = clockStatus,
+                                blocks = blocks,
+                                onTestDomain = { host -> app.repository.testDomain(host) },
+                                onTestUrl = { url -> app.repository.testUrl(url) },
+                                onTestApp = { pkg -> app.repository.testApp(pkg) },
                                 onUpdatePrefs = { transform ->
                                     scope.launch {
                                         app.repository.updatePreferences(transform)
@@ -327,6 +332,19 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
+                                onOpenNotificationSettings = {
+                                    try {
+                                        startActivity(
+                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                .putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName),
+                                        )
+                                    } catch (_: Throwable) {
+                                        openSettingsSafe(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            "package:${app.packageName}".toUri(),
+                                        )
+                                    }
+                                },
                                 onSetFirefoxBridgeEnabled = { enabled ->
                                     scope.launch {
                                         BastionFirefoxBridgeState.lastError.set(null)
@@ -461,6 +479,10 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(EXTRA_PROMPT_VPN, false)) {
             intent.removeExtra(EXTRA_PROMPT_VPN)
             requestAndStartVpn(fromExplicitAction = false)
+        }
+        intent.getStringExtra(EXTRA_EDIT_BLOCK_ID)?.takeIf { it.isNotBlank() }?.let { blockId ->
+            pendingEditBlockId.value = blockId
+            intent.removeExtra(EXTRA_EDIT_BLOCK_ID)
         }
     }
 

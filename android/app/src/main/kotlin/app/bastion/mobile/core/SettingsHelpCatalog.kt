@@ -46,8 +46,15 @@ object SettingsHelpCatalog {
 
     val ALLOWANCE_WARNINGS = SettingsHelp(
         id = "allowance_warnings",
-        title = "Warn me before time runs out",
-        explanation = "Shows a warning before a time limit runs out, so you can save some time for later.",
+        title = "Warn me when time is almost up",
+        explanation = "Warns you before a time limit runs out, at 5 minutes and 1 minute left.",
+        placement = SettingsHelpPlacement.MAIN,
+    )
+
+    val PERMISSIONS = SettingsHelp(
+        id = "permissions",
+        title = "Permissions",
+        explanation = "Lets Bastion see which app is open so it can block apps and count time limits. Bastion never reads what you do inside an app. Notifications warn you before time runs out.",
         placement = SettingsHelpPlacement.MAIN,
     )
 
@@ -61,21 +68,21 @@ object SettingsHelpCatalog {
     val ADVANCED_SETTINGS = SettingsHelp(
         id = "advanced_settings",
         title = "Advanced settings",
-        explanation = "Extra options for VPN and DNS, backups, browser extras, device management, syncing and troubleshooting. Most people can leave these alone.",
+        explanation = "Extra options for network and VPN, Firefox, syncing, managed phones, checking a site or app, diagnostics and recovery. Most people can leave these alone.",
         placement = SettingsHelpPlacement.MAIN,
     )
 
     val BYPASS_LAN = SettingsHelp(
         id = "bypass_lan",
         title = "Keep home Wi-Fi and hotel logins working",
-        explanation = "Lets local network devices and public Wi-Fi sign-in pages load normally while website blocking stays on.",
+        explanation = "Keeps home Wi-Fi devices and public Wi-Fi login pages working while Bastion is on. Turn it off only if you want Bastion to block devices on your own network.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
     val CUSTOM_DNS = SettingsHelp(
         id = "custom_dns",
         title = "Custom DNS server",
-        explanation = "Sends website lookups to a DNS server you choose. Leave it blank to use your internet provider automatically.",
+        explanation = "Sends allowed website lookups to the DNS server you type here. Leave this blank unless you know you need it.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
@@ -102,15 +109,15 @@ object SettingsHelpCatalog {
 
     val BACKUP_TRANSFER = SettingsHelp(
         id = "backup_transfer",
-        title = "Backup and transfer",
-        explanation = "Saves your blocks to a file, or brings blocks in from another phone or computer. Password hashes and device IDs are not included.",
-        placement = SettingsHelpPlacement.ADVANCED,
+        title = "Back up and restore blocks",
+        explanation = "Saves your blocks to a file you can keep or move to another phone. Lock passwords are not included.",
+        placement = SettingsHelpPlacement.MAIN,
     )
 
     val ACCESSIBILITY_GUARD = SettingsHelp(
         id = "accessibility_guard",
         title = "Extra app and website blocking",
-        explanation = "Optional extra blocking that stops apps the moment they open and checks web addresses in supported browsers. Off by default and stays on this phone.",
+        explanation = "Blocks apps the moment they open and checks browser page addresses. Android calls this an Accessibility service. Bastion uses it only for blocking on this phone.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
@@ -123,29 +130,43 @@ object SettingsHelpCatalog {
 
     val FIREFOX_COMPANION = SettingsHelp(
         id = "firefox_companion",
-        title = "Firefox browser add-on",
-        explanation = "Lets the Bastion Firefox add-on on this phone talk to Bastion so Firefox can block pages and track tab time. Other devices on your network cannot connect.",
+        title = "Firefox on this phone",
+        explanation = "Lets the Bastion extension in Firefox check page rules and count time in Firefox. Everything stays on this phone.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
     val DEVICE_OWNER = SettingsHelp(
         id = "device_owner",
-        title = "Managed phone control",
-        explanation = "Extra controls for a spare or shared phone managed by an administrator. Only needed with the separate Device Owner build.",
+        title = "Managed phone",
+        explanation = "For a spare phone set up only for blocking. Do not turn this on for your everyday phone.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
     val LAN_SYNC = SettingsHelp(
         id = "lan_sync",
-        title = "Sync with another device",
-        explanation = "Copies blocks to or from another device running Bastion on the same Wi-Fi. Nothing goes through the cloud.",
+        title = "Sync with another computer",
+        explanation = "Copies blocks to or from Bastion on your computer over home Wi-Fi. No cloud server is used.",
+        placement = SettingsHelpPlacement.ADVANCED,
+    )
+
+    val CHECK_SITE_APP = SettingsHelp(
+        id = "check_site_app",
+        title = "Check a site or app",
+        explanation = "Checks whether a website, web address or app would be blocked right now, without opening it.",
+        placement = SettingsHelpPlacement.ADVANCED,
+    )
+
+    val DIAGNOSTICS = SettingsHelp(
+        id = "diagnostics",
+        title = "Diagnostics",
+        explanation = "Shows traffic counts, clock status and a troubleshooting check. These details help confirm that blocking is working.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
     val PRIVACY_RECOVERY = SettingsHelp(
         id = "privacy_recovery",
-        title = "Privacy and recovery",
-        explanation = "Explains what Bastion can and cannot block, how to turn it off in an emergency, and shows a troubleshooting check.",
+        title = "Limits and recovery",
+        explanation = "Explains what Bastion can and cannot block and how to turn it off in an emergency.",
         placement = SettingsHelpPlacement.ADVANCED,
     )
 
@@ -155,6 +176,7 @@ object SettingsHelpCatalog {
         BLOCK_REMINDERS,
         REMINDER_LEAD_TIME,
         ALLOWANCE_WARNINGS,
+        PERMISSIONS,
         APP_BLOCKING,
         ADVANCED_SETTINGS,
         BYPASS_LAN,
@@ -168,6 +190,8 @@ object SettingsHelpCatalog {
         FIREFOX_COMPANION,
         DEVICE_OWNER,
         LAN_SYNC,
+        CHECK_SITE_APP,
+        DIAGNOSTICS,
         PRIVACY_RECOVERY,
     )
 

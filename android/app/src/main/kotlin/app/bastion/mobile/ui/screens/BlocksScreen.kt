@@ -1,9 +1,14 @@
 package app.bastion.mobile.ui.screens
 
+import android.app.TimePickerDialog
+import android.content.Context
 import android.content.Intent
+import android.text.format.DateFormat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -12,12 +17,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -25,6 +36,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,34 +55,56 @@ import app.bastion.mobile.core.CoreBlockSettings
 import app.bastion.mobile.core.CoreBreakConfig
 import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.CoreRefillPeriod
+import app.bastion.mobile.core.CoreSchedule
+import app.bastion.mobile.core.CoreTimeSlot
+import app.bastion.mobile.core.CustomTimeRule
 import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.SchedulePreset
+import app.bastion.mobile.core.SchedulePresets
 import app.bastion.mobile.core.UsageAccessOnboarding
+import app.bastion.mobile.core.allowancePeriodLabel
+import app.bastion.mobile.core.allowanceResetText
+import app.bastion.mobile.core.blockPlainSummary
 import app.bastion.mobile.core.formatCountdownClock
-import app.bastion.mobile.core.formatDurationShort
+import app.bastion.mobile.core.formatDurationCompact
+import app.bastion.mobile.core.formatMinuteOfDay12h
 import app.bastion.mobile.core.partitionAppRules
-import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.core.sentenceCaseMessage
-import app.bastion.mobile.core.summarizeSchedule
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
-import app.bastion.mobile.ui.components.ScrollableChipRow
 import app.bastion.mobile.ui.components.StatusDot
 import app.bastion.mobile.ui.components.SurfaceCard
 import app.bastion.mobile.ui.theme.LocalBastionPalette
 import kotlinx.coroutines.launch
 import uniffi.bastion_mobile_ffi.FfiProof
 
-private data class InstalledAppItem(val label: String, val packageName: String)
+import java.text.SimpleDateFormat
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.util.Date
+import java.util.Locale
+
+internal data class InstalledAppItem(val label: String, val packageName: String)
 
 private sealed interface PendingUnlock {
-    data class Update(val block: ManagedBlock, val settings: CoreBlockSettings, val lock: CoreLock, val error: String) : PendingUnlock
+    data class Update(
+        val block: ManagedBlock,
+        val settings: CoreBlockSettings,
+        val lock: CoreLock,
+        val error: String,
+    ) : PendingUnlock
+
     data class Delete(val block: ManagedBlock, val error: String) : PendingUnlock
 }
+
+private val ALLOWANCE_PRESETS = listOf(15L to "15 min", 30L to "30 min", 60L to "1 hour")
 
 @Composable
 fun BlocksScreen(
     blocks: List<ManagedBlock>,
+    initialEditBlockId: String? = null,
+    onInitialEditHandled: () -> Unit = {},
     onCreateBlock: suspend (CoreBlockSettings, CoreLock) -> MutationResult,
     onUpdateBlock: suspend (String, CoreBlockSettings, CoreLock, FfiProof) -> MutationResult,
     onDeleteBlock: suspend (String, FfiProof) -> MutationResult,
@@ -88,12 +122,32 @@ fun BlocksScreen(
     var showCreate by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<ManagedBlock?>(null) }
     var pendingUnlock by remember { mutableStateOf<PendingUnlock?>(null) }
+    var deleteTarget by remember { mutableStateOf<ManagedBlock?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var showUsageAccessPrompt by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialEditBlockId, blocks) {
+        val targetId = initialEditBlockId ?: return@LaunchedEffect
+        if (blocks.isNotEmpty()) {
+            val target = blocks.firstOrNull { it.id == targetId }
+            if (target != null) editingBlock = target
+            onInitialEditHandled()
+        }
+    }
 
     fun askForUsageAccessIfNeeded(appRules: List<String>) {
         if (UsageAccessOnboarding.shouldAskAfterSaving(appRules, usageAccessGranted)) {
             showUsageAccessPrompt = true
+        }
+    }
+
+    fun deleteBlock(managed: ManagedBlock) {
+        scope.launch {
+            when (val res = onDeleteBlock(managed.id, FfiProof.None)) {
+                MutationResult.Success -> notice = null
+                is MutationResult.Rejected -> pendingUnlock = PendingUnlock.Delete(managed, res.message)
+                is MutationResult.Error -> notice = res.message
+            }
         }
     }
 
@@ -106,7 +160,7 @@ fun BlocksScreen(
     ) {
         PageHeader(
             title = "Blocks",
-            subtitle = "Choose apps and websites to block, and when they are blocked",
+            subtitle = "Apps and websites you block",
             trailing = {
                 Button(
                     onClick = { showCreate = true },
@@ -125,138 +179,58 @@ fun BlocksScreen(
             SurfaceCard {
                 Text("No blocks yet", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Add a block to choose apps or websites to block, and set when they are blocked.",
+                    "Add a block to choose the apps and websites you want to block.",
                     color = p.textSecondary,
                     fontSize = 13.sp,
                 )
             }
         } else {
             blocks.forEach { managed ->
-                val settings = managed.block.settings
-                SurfaceCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(
-                            color = when {
-                                managed.lockedNow -> p.accent
-                                managed.activeNow -> p.ok
-                                managed.enabled -> p.warn
-                                else -> p.idle
-                            },
-                            size = 8.dp,
-                        )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = managed.name,
-                                color = p.textPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = summarizeSchedule(settings.schedule),
-                                color = p.textSecondary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        Switch(
-                            checked = managed.enabled,
-                            onCheckedChange = { enabled ->
-                                scope.launch {
-                                    val next = settings.copy(enabled = enabled)
-                                    when (val res = onUpdateBlock(managed.id, next, managed.block.lock, FfiProof.None)) {
-                                        MutationResult.Success -> notice = null
-                                        is MutationResult.Rejected -> {
-                                            pendingUnlock = PendingUnlock.Update(managed, next, managed.block.lock, res.message)
-                                        }
-                                        is MutationResult.Error -> notice = res.message
-                                    }
+                BlockCard(
+                    managed = managed,
+                    onOpen = { editingBlock = managed },
+                    onToggle = { enabled ->
+                        scope.launch {
+                            val next = managed.block.settings.copy(enabled = enabled)
+                            when (val res = onUpdateBlock(managed.id, next, managed.block.lock, FfiProof.None)) {
+                                MutationResult.Success -> notice = null
+                                is MutationResult.Rejected -> {
+                                    pendingUnlock = PendingUnlock.Update(managed, next, managed.block.lock, res.message)
                                 }
-                            },
-                        )
-                    }
-
-                    ScrollableChipRow(fadeColor = p.bgSurface, horizontalSpacing = 6.dp) {
-                        PillBadge(
-                            text = if (settings.mode == "allowlist") "Allowlist" else "Blocklist",
-                            color = if (settings.mode == "allowlist") p.warn else p.textSecondary,
-                        )
-                        PillBadge(text = "${settings.webRules.size} web", color = p.textSecondary)
-                        PillBadge(text = pluralize(settings.appRules.size, "app"), color = p.textSecondary)
-                        if (managed.lockedNow || managed.block.lock.kind != "none") {
-                            PillBadge(text = managed.block.lock.label(), color = if (managed.lockedNow) p.accent else p.idle)
-                        }
-                        if (settings.scheduleLock) {
-                            PillBadge(text = "Schedule lock", color = p.warn)
-                        }
-                    }
-
-                    managed.allowance?.let { al ->
-                        val frac = (al.usedSecs.toFloat() / al.limitSecs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                        LinearProgressIndicator(
-                            progress = { frac },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = if (al.exhausted) p.danger else p.warn,
-                            trackColor = p.bgHover,
-                        )
-                        Text(
-                            text = "${settings.allowance?.refillPeriod?.displayLabel() ?: "Daily"} budget: ${formatDurationShort(al.usedSecs)} of ${formatDurationShort(al.limitSecs)}",
-                            color = p.textSecondary,
-                            fontSize = 12.sp,
-                        )
-                    }
-
-                    managed.breakPhase?.let { phase ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = if (phase == "break") "Break" else "Focus",
-                                    color = if (phase == "break") p.ok else p.textSecondary,
-                                    fontSize = 12.sp,
-                                )
-                                Text(
-                                    text = managed.breakRemainingSecs?.let(::formatCountdownClock) ?: "00:00",
-                                    color = if (phase == "break") p.ok else p.textPrimary,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            TextButton(onClick = { scope.launch { onResetBreak(managed.id) } }) {
-                                Text("Restart cycle", fontSize = 12.sp)
+                                is MutationResult.Error -> notice = res.message
                             }
                         }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { editingBlock = managed }, modifier = Modifier.weight(1f)) {
-                            Text("Edit")
-                        }
-                        TextButton(
-                            onClick = {
-                                scope.launch {
-                                    when (val res = onDeleteBlock(managed.id, FfiProof.None)) {
-                                        MutationResult.Success -> notice = null
-                                        is MutationResult.Rejected -> pendingUnlock = PendingUnlock.Delete(managed, res.message)
-                                        is MutationResult.Error -> notice = res.message
-                                    }
-                                }
-                            },
-                        ) {
-                            Text("Delete", color = p.danger)
-                        }
-                    }
-                }
+                    },
+                    onRestartBreak = { scope.launch { onResetBreak(managed.id) } },
+                    onDelete = { deleteTarget = managed },
+                )
             }
         }
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = p.bgElevated,
+            title = { Text("Delete this block?") },
+            text = { Text("This removes ${target.name} and its settings from this phone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        deleteTarget = null
+                        deleteBlock(target)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.danger, contentColor = p.accentFg),
+                ) {
+                    Text("Delete block")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (showCreate) {
@@ -390,6 +364,153 @@ fun BlocksScreen(
 }
 
 @Composable
+private fun BlockCard(
+    managed: ManagedBlock,
+    onOpen: () -> Unit,
+    onToggle: (Boolean) -> Unit,
+    onRestartBreak: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val p = LocalBastionPalette.current
+    val settings = managed.block.settings
+    var menuOpen by remember(managed.id) { mutableStateOf(false) }
+    val lock = managed.block.lock
+    val statusColor = when {
+        managed.lockedNow -> p.accent
+        managed.activeNow -> p.ok
+        managed.enabled -> p.warn
+        else -> p.idle
+    }
+    SurfaceCard(modifier = Modifier.clickable(onClick = onOpen)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusDot(color = statusColor, size = 8.dp)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = managed.name,
+                    color = p.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = blockPlainSummary(settings),
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                )
+                managed.allowance?.let { allowance ->
+                    val refillKind = settings.allowance?.refillPeriod?.kind ?: "daily"
+                    val windowSecs = settings.allowance?.refillPeriod?.windowSecs
+                    Text(
+                        text = if (allowance.exhausted) {
+                            "Time's up · ${allowanceResetText(refillKind, windowSecs)}"
+                        } else {
+                            "${formatDurationCompact(allowance.remainingSecs)} left · ${allowanceResetText(refillKind, windowSecs)}"
+                        },
+                        color = if (allowance.exhausted) p.danger else p.warn,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val frac = (allowance.usedSecs.toFloat() / allowance.limitSecs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = if (allowance.exhausted) p.danger else p.warn,
+                        trackColor = p.bgHover,
+                    )
+                }
+                managed.breakPhase?.let { phase ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val remaining = managed.breakRemainingSecs?.let(::formatCountdownClock) ?: "00:00"
+                        val breakEndLabel = formatClockTime(
+                            System.currentTimeMillis() / 1000L + (managed.breakRemainingSecs ?: 0L),
+                        )
+                        Text(
+                            text = if (phase == "break") "Break until $breakEndLabel" else "Focus time · $remaining left",
+                            color = if (phase == "break") p.ok else p.textSecondary,
+                            fontSize = 12.sp,
+                        )
+                        TextButton(onClick = onRestartBreak) {
+                            Text("Restart break", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            IconButton(onClick = { menuOpen = true }) {
+                Icon(
+                    imageVector = Icons.Outlined.MoreVert,
+                    contentDescription = "More options for ${managed.name}",
+                    tint = p.textSecondary,
+                )
+            }
+            Switch(
+                checked = managed.enabled,
+                onCheckedChange = onToggle,
+            )
+        }
+        if (managed.lockedNow || lock.kind != "none" || settings.scheduleLock) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (managed.lockedNow || lock.kind != "none") {
+                    PillBadge(
+                        text = plainLockLabel(managed),
+                        color = if (managed.lockedNow) p.accent else p.idle,
+                    )
+                }
+                if (settings.scheduleLock) {
+                    PillBadge(text = "Schedule fixed", color = p.warn)
+                }
+            }
+        }
+        DropdownMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+        ) {
+            DropdownMenuItem(
+                text = { Text("Delete block", color = p.danger) },
+                onClick = {
+                    menuOpen = false
+                    onDelete()
+                },
+            )
+        }
+    }
+}
+
+private fun plainLockLabel(managed: ManagedBlock): String {
+    val lock = managed.block.lock
+    if (managed.lockedNow && lock.kind == "until") {
+        return formatLockEnd(lock.end)?.let { "Locked until $it" } ?: "Locked"
+    }
+    if (managed.lockedNow) return "Locked"
+    return when (lock.kind) {
+        "until" -> "Locked for a set time"
+        "random_text" -> "Typing challenge lock"
+        "restart" -> "Locked until restart"
+        "password" -> "Password lock"
+        else -> "No lock"
+    }
+}
+
+private fun formatClockTime(epochSecs: Long): String =
+    SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(epochSecs * 1000L))
+
+private fun formatLockEnd(end: String?): String? {
+    if (end.isNullOrBlank()) return null
+    return runCatching {
+        OffsetDateTime.parse(end)
+            .atZoneSameInstant(ZoneId.systemDefault())
+            .format(java.time.format.DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()))
+    }.getOrNull()
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun BlockEditorDialog(
     title: String,
     initial: CoreBlockSettings,
@@ -406,6 +527,8 @@ private fun BlockEditorDialog(
     val p = LocalBastionPalette.current
     val dialogScope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
     var name by remember { mutableStateOf(initial.name) }
     var mode by remember { mutableStateOf(initial.mode) }
     var webText by remember { mutableStateOf(initial.webRules.joinToString("\n")) }
@@ -413,8 +536,21 @@ private fun BlockEditorDialog(
     var appPackages by remember(initial.appRules) { mutableStateOf(initialAppRules.androidPackages) }
     var showAppPicker by remember { mutableStateOf(false) }
 
+    var schedule by remember { mutableStateOf(initial.schedule) }
+    var scheduleLock by remember { mutableStateOf(initial.scheduleLock) }
+    var customRules by remember {
+        mutableStateOf(
+            SchedulePresets.rulesFrom(initial.schedule).ifEmpty { listOf(SchedulePresets.defaultCustomRule()) },
+        )
+    }
+    val preset = SchedulePresets.detect(schedule)
+
     var allowanceEnabled by remember { mutableStateOf(initial.allowance != null) }
-    var allowanceMins by remember { mutableStateOf(((initial.allowance?.dailyLimitSecs ?: 1800L) / 60L).toString()) }
+    val initialLimitMins = (initial.allowance?.dailyLimitSecs ?: 1800L) / 60L
+    var allowanceMins by remember { mutableStateOf(initialLimitMins.toString()) }
+    var allowanceCustom by remember {
+        mutableStateOf(initial.allowance != null && ALLOWANCE_PRESETS.none { it.first == initialLimitMins })
+    }
     var refillKind by remember { mutableStateOf(initial.allowance?.refillPeriod?.kind ?: "daily") }
     var rollingHours by remember {
         mutableStateOf(((initial.allowance?.refillPeriod?.windowSecs ?: 86_400L) / 3600L).toString())
@@ -429,7 +565,37 @@ private fun BlockEditorDialog(
     var timerMins by remember { mutableStateOf(if (initialLock.kind == "until") "" else "60") }
     var randomLen by remember { mutableStateOf((initialLock.length ?: 16).toString()) }
     var passwordInput by remember { mutableStateOf("") }
-    var localError by remember { mutableStateOf<String?>(null) }
+    var showMoreOptions by remember { mutableStateOf(false) }
+
+    fun selectPreset(target: SchedulePreset) {
+        when (target) {
+            SchedulePreset.ALWAYS -> {
+                schedule = SchedulePresets.forPreset(target)
+                scheduleLock = false
+            }
+            SchedulePreset.CUSTOM -> {
+                if (customRules.isEmpty()) customRules = listOf(SchedulePresets.defaultCustomRule())
+                schedule = SchedulePresets.fromRules(customRules)
+            }
+            else -> {
+                schedule = SchedulePresets.forPreset(target)
+                customRules = SchedulePresets.rulesFrom(schedule)
+                    .ifEmpty { listOf(SchedulePresets.defaultCustomRule()) }
+            }
+        }
+    }
+
+    fun applyAdvancedSchedule(next: CoreSchedule) {
+        schedule = next
+        customRules = SchedulePresets.rulesFrom(next)
+            .ifEmpty { listOf(SchedulePresets.defaultCustomRule()) }
+        if (next.kind == "always") scheduleLock = false
+    }
+
+    fun updateCustomRules(nextRules: List<CustomTimeRule>) {
+        customRules = nextRules
+        schedule = SchedulePresets.fromRules(nextRules)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -438,7 +604,7 @@ private fun BlockEditorDialog(
         text = {
             Column(
                 modifier = Modifier
-                    .heightIn(max = 460.dp)
+                    .heightIn(max = 500.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -451,35 +617,24 @@ private fun BlockEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Text("Websites", color = p.textSecondary, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = mode == "blocklist",
-                        onClick = { mode = "blocklist" },
-                        label = { Text("Block listed sites") },
-                    )
-                    FilterChip(
-                        selected = mode == "allowlist",
-                        onClick = {
-                            mode = "allowlist"
-                            allowanceEnabled = false
-                        },
-                        label = { Text("Only allow listed sites") },
-                    )
-                }
-
+                HorizontalDivider(color = p.border)
+                Text("What to block", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(
                     value = webText,
                     onValueChange = { webText = it },
                     label = {
-                        Text(if (mode == "allowlist") "Websites to allow (one per line)" else "Websites to block (one per line)")
+                        Text(if (mode == "allowlist") "Only allow these websites" else "Block these websites")
                     },
-                    placeholder = { Text("reddit.com\n*.youtube.com\nkeyword:news", fontFamily = FontFamily.Monospace) },
+                    placeholder = { Text("instagram.com\nyoutube.com", fontFamily = FontFamily.Monospace) },
                     minLines = 3,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth(),
                 )
-
+                Text(
+                    text = "One per line, like instagram.com or youtube.com.",
+                    color = p.textMuted,
+                    fontSize = 11.sp,
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -508,21 +663,6 @@ private fun BlockEditorDialog(
                         )
                     }
                 }
-                if (initialAppRules.otherRules.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Other app rules kept as they are (${initialAppRules.otherRules.size})",
-                            color = p.textSecondary,
-                            fontSize = 12.sp,
-                        )
-                        Text(
-                            text = initialAppRules.otherRules.joinToString(", "),
-                            color = p.textMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                }
 
                 HorizontalDivider(color = p.border)
                 Row(
@@ -530,40 +670,190 @@ private fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Time limit", fontSize = 13.sp)
+                    Text("Time limit", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Switch(
-                        checked = allowanceEnabled,
+                        checked = allowanceEnabled && mode != "allowlist",
                         onCheckedChange = { allowanceEnabled = it },
                         enabled = mode != "allowlist",
                     )
                 }
-                if (allowanceEnabled && mode != "allowlist") {
-                    ScrollableChipRow(fadeColor = p.bgElevated, horizontalSpacing = 6.dp) {
-                        listOf(
-                            "daily" to "Per day",
-                            "weekly" to "Per week",
-                            "rolling_window" to "Rolling window",
-                            "per_block_session" to "Per session",
-                        ).forEach { (k, lbl) ->
-                            FilterChip(selected = refillKind == k, onClick = { refillKind = k }, label = { Text(lbl) })
-                        }
-                    }
-                    OutlinedTextField(
-                        value = allowanceMins,
-                        onValueChange = { allowanceMins = it },
-                        label = { Text("Time limit (minutes)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
+                if (mode == "allowlist") {
+                    Text(
+                        text = "Time limits are not used with Only allow these websites.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
                     )
-                    if (refillKind == "rolling_window") {
+                } else if (allowanceEnabled) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ALLOWANCE_PRESETS.forEach { (mins, label) ->
+                            FilterChip(
+                                selected = !allowanceCustom && allowanceMins.trim() == mins.toString(),
+                                onClick = {
+                                    allowanceCustom = false
+                                    allowanceMins = mins.toString()
+                                    allowanceEnabled = true
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                        FilterChip(
+                            selected = allowanceCustom,
+                            onClick = {
+                                allowanceCustom = true
+                                allowanceEnabled = true
+                            },
+                            label = { Text("Custom") },
+                        )
+                    }
+                    if (allowanceCustom) {
                         OutlinedTextField(
-                            value = rollingHours,
-                            onValueChange = { rollingHours = it },
-                            label = { Text("Rolling window size (hours)") },
+                            value = allowanceMins,
+                            onValueChange = { allowanceMins = it },
+                            label = { Text("Minutes allowed") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                    val hours = rollingHours.toLongOrNull()?.coerceIn(1L, 168L) ?: 24L
+                    Text(
+                        text = "${allowancePeriodLabel(refillKind, hours * 3600L)} · ${allowanceResetText(refillKind, hours * 3600L)}",
+                        color = p.textSecondary,
+                        fontSize = 12.sp,
+                    )
+                } else {
+                    Text(
+                        text = "Limit how long the blocked apps and websites can be used each day.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+
+                HorizontalDivider(color = p.border)
+                Text("When should it block?", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SchedulePreset.entries.forEach { option ->
+                        FilterChip(
+                            selected = preset == option,
+                            onClick = { selectPreset(option) },
+                            label = { Text(option.label) },
+                        )
+                    }
+                }
+                Text(
+                    text = when (preset) {
+                        SchedulePreset.ALWAYS -> "This block stays on all day."
+                        SchedulePreset.WEEKDAYS_9_TO_5 -> "Turns on Monday to Friday, 9:00 AM to 5:00 PM."
+                        SchedulePreset.BEDTIME_10_TO_7 -> "Turns on every night from 10:00 PM to 7:00 AM."
+                        SchedulePreset.CUSTOM -> "Pick the days and times below. Times follow your phone's time zone."
+                    },
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                )
+                if (preset == SchedulePreset.CUSTOM) {
+                    customRules.forEachIndexed { index, rule ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        openTimePicker(context, rule.startMinute) { picked ->
+                                            updateCustomRules(
+                                                customRules.toMutableList().also {
+                                                    it[index] = rule.copy(startMinute = picked)
+                                                },
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    Text("Starts ${formatMinuteOfDay12h(rule.startMinute)}")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        openTimePicker(context, rule.endMinute) { picked ->
+                                            updateCustomRules(
+                                                customRules.toMutableList().also {
+                                                    it[index] = rule.copy(endMinute = picked)
+                                                },
+                                            )
+                                        }
+                                    },
+                                ) {
+                                    Text("Ends ${formatMinuteOfDay12h(rule.endMinute)}")
+                                }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                CoreTimeSlot.WEEKDAY_LABELS.forEachIndexed { dayIdx, dayLabel ->
+                                    FilterChip(
+                                        selected = dayIdx in rule.days,
+                                        onClick = {
+                                            val nextDays = if (dayIdx in rule.days) {
+                                                rule.days - dayIdx
+                                            } else {
+                                                rule.days + dayIdx
+                                            }
+                                            updateCustomRules(
+                                                customRules.toMutableList().also {
+                                                    it[index] = rule.copy(days = nextDays)
+                                                },
+                                            )
+                                        },
+                                        label = { Text(dayLabel) },
+                                    )
+                                }
+                            }
+                            if (customRules.size > 1) {
+                                TextButton(
+                                    onClick = {
+                                        updateCustomRules(customRules.toMutableList().also { it.removeAt(index) })
+                                    },
+                                ) {
+                                    Text("Remove this time", color = p.danger, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            val previous = customRules.lastOrNull() ?: SchedulePresets.defaultCustomRule()
+                            updateCustomRules(customRules + previous.copy())
+                        },
+                    ) {
+                        Text("Add another time")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Keep this schedule fixed while it is on",
+                            color = p.textPrimary,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = "Stops changes while this schedule is running.",
+                            color = p.textMuted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(
+                        checked = scheduleLock,
+                        onCheckedChange = { scheduleLock = it },
+                        enabled = schedule.kind == "weekly" || scheduleLock,
+                    )
                 }
 
                 HorizontalDivider(color = p.border)
@@ -572,7 +862,7 @@ private fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Focus breaks", fontSize = 13.sp)
+                    Text("Automatic breaks", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Switch(checked = breaksEnabled, onCheckedChange = { breaksEnabled = it })
                 }
                 if (breaksEnabled) {
@@ -580,62 +870,203 @@ private fun BlockEditorDialog(
                         OutlinedTextField(
                             value = workMins,
                             onValueChange = { workMins = it },
-                            label = { Text("Focus (min)") },
+                            label = { Text("Use for (minutes)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
                         OutlinedTextField(
                             value = breakMins,
                             onValueChange = { breakMins = it },
-                            label = { Text("Break (min)") },
+                            label = { Text("Break for (minutes)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    Text(
+                        text = "Bastion pauses for the break and starts again on its own.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
+                    )
+                } else {
+                    Text(
+                        text = "Pause this block for a few minutes after each session.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
+                    )
                 }
 
                 HorizontalDivider(color = p.border)
-                Text("Change lock", color = p.textSecondary, fontSize = 12.sp)
-                ScrollableChipRow(fadeColor = p.bgElevated, horizontalSpacing = 6.dp) {
+                Text("Lock changes", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Stop yourself from undoing this block.",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     listOf(
-                        "none" to "None",
-                        "until" to "Timer",
-                        "random_text" to "Random",
-                        "password" to "Password",
-                        "restart" to "Restart",
-                    ).forEach { (k, lbl) ->
-                        FilterChip(selected = lockKind == k, onClick = { lockKind = k }, label = { Text(lbl) })
+                        "none" to "No lock",
+                        "until" to "For a set time",
+                        "random_text" to "With a typing challenge",
+                        "password" to "With a password",
+                        "restart" to "Until phone restarts",
+                    ).forEach { (kind, label) ->
+                        FilterChip(
+                            selected = lockKind == kind,
+                            onClick = { lockKind = kind },
+                            label = { Text(label) },
+                        )
                     }
                 }
                 when (lockKind) {
-                    "until" -> OutlinedTextField(
-                        value = timerMins,
-                        onValueChange = { timerMins = it },
-                        label = {
-                            Text(if (initialLock.kind == "until") "New duration (blank keeps current)" else "Lock duration (minutes)")
-                        },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    "random_text" -> OutlinedTextField(
-                        value = randomLen,
-                        onValueChange = { randomLen = it },
-                        label = { Text("Challenge length (8–4096)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    "password" -> OutlinedTextField(
-                        value = passwordInput,
-                        onValueChange = { passwordInput = it },
-                        label = { Text("New lock password") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    "restart" -> Text(
-                        "Unlocks automatically after the device restarts.",
+                    "until" -> {
+                        OutlinedTextField(
+                            value = timerMins,
+                            onValueChange = { timerMins = it },
+                            label = { Text(if (initialLock.kind == "until") "New lock time (minutes)" else "Lock for (minutes)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (initialLock.kind == "until") {
+                            Text(
+                                text = "Leave blank to keep the current lock time.",
+                                color = p.textMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                    "random_text" -> Text(
+                        text = "You will type a random set of letters to unlock. Change its length in More options.",
                         color = p.textMuted,
                         fontSize = 12.sp,
+                    )
+                    "password" -> {
+                        OutlinedTextField(
+                            value = passwordInput,
+                            onValueChange = { passwordInput = it },
+                            label = { Text(if (initialLock.kind == "password") "New lock password" else "Lock password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (initialLock.kind == "password") {
+                            Text(
+                                text = "Leave blank to keep the current password.",
+                                color = p.textMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                    "restart" -> Text(
+                        text = "Unlocks automatically when the phone restarts.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+
+                TextButton(onClick = { showMoreOptions = !showMoreOptions }) {
+                    Text(if (showMoreOptions) "Hide more options" else "More options")
+                }
+                if (showMoreOptions) {
+                    HorizontalDivider(color = p.border)
+                    Text("Website options", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Only allow these websites", color = p.textPrimary, fontSize = 13.sp)
+                            Text(
+                                text = "Block every other website instead of blocking this list.",
+                                color = p.textMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                        Switch(
+                            checked = mode == "allowlist",
+                            onCheckedChange = { allow ->
+                                mode = if (allow) "allowlist" else "blocklist"
+                                if (allow) allowanceEnabled = false
+                            },
+                        )
+                    }
+                    Text(
+                        text = "Website pattern help: type a plain website like youtube.com, use *.youtube.com to include subdomains, or keyword:news to match a word in the address.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
+                    )
+                    if (initialAppRules.otherRules.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Other app rules kept unchanged (${initialAppRules.otherRules.size})",
+                                color = p.textSecondary,
+                                fontSize = 12.sp,
+                            )
+                            Text(
+                                text = initialAppRules.otherRules.joinToString(", "),
+                                color = p.textMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = p.border)
+                    Text(
+                        text = "When the time limit resets",
+                        color = p.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            "daily" to "Each day",
+                            "weekly" to "Each week",
+                            "rolling_window" to "In any number of hours",
+                            "per_block_session" to "Each session",
+                        ).forEach { (kind, label) ->
+                            FilterChip(
+                                selected = refillKind == kind,
+                                onClick = { refillKind = kind },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    if (refillKind == "rolling_window") {
+                        OutlinedTextField(
+                            value = rollingHours,
+                            onValueChange = { rollingHours = it },
+                            label = { Text("Hours in the window (1–168)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    if (lockKind == "random_text") {
+                        OutlinedTextField(
+                            value = randomLen,
+                            onValueChange = { randomLen = it },
+                            label = { Text("Typing challenge length (8–4096)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    HorizontalDivider(color = p.border)
+                    Text(
+                        text = "Advanced schedule",
+                        color = p.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    AdvancedScheduleEditor(
+                        schedule = schedule,
+                        onScheduleChange = { applyAdvancedSchedule(it) },
                     )
                 }
 
@@ -650,20 +1081,28 @@ private fun BlockEditorDialog(
                 onClick = {
                     val trimmedName = name.trim()
                     if (trimmedName.isEmpty()) {
-                        localError = "Block name cannot be empty."
+                        localError = "Enter a name for this block."
+                        return@Button
+                    }
+                    if (schedule.kind == "weekly" && schedule.slots.orEmpty().isEmpty()) {
+                        localError = "Pick at least one day and time for this block."
                         return@Button
                     }
                     val webRules = webText.lines().map { it.trim() }.filter { it.isNotEmpty() }
                     val appRules = initialAppRules.mergeWith(appPackages)
                     val allowance = if (allowanceEnabled && mode != "allowlist") {
-                        val mins = allowanceMins.toLongOrNull() ?: 0L
+                        val mins = allowanceMins.trim().toLongOrNull() ?: 0L
                         if (mins <= 0L) {
-                            localError = "Allowance minutes must be positive."
+                            localError = "Enter how many minutes are allowed."
                             return@Button
                         }
                         val refill = if (refillKind == "rolling_window") {
-                            val hrs = rollingHours.toLongOrNull() ?: 24L
-                            CoreRefillPeriod(kind = refillKind, windowSecs = (hrs.coerceIn(1L, 168L)) * 3600L)
+                            val hrs = rollingHours.trim().toLongOrNull()
+                            if (hrs == null || hrs !in 1L..168L) {
+                                localError = "Enter how many hours the window lasts (1 to 168)."
+                                return@Button
+                            }
+                            CoreRefillPeriod(kind = refillKind, windowSecs = hrs * 3600L)
                         } else {
                             CoreRefillPeriod(kind = refillKind)
                         }
@@ -672,10 +1111,10 @@ private fun BlockEditorDialog(
                         null
                     }
                     val breaks = if (breaksEnabled) {
-                        val w = workMins.toLongOrNull() ?: 0L
-                        val b = breakMins.toLongOrNull() ?: 0L
+                        val w = workMins.trim().toLongOrNull() ?: 0L
+                        val b = breakMins.trim().toLongOrNull() ?: 0L
                         if (w <= 0L || b <= 0L) {
-                            localError = "Work and break durations must be positive."
+                            localError = "Enter how many minutes each session and break last."
                             return@Button
                         }
                         CoreBreakConfig(workSecs = w * 60L, breakSecs = b * 60L)
@@ -692,9 +1131,9 @@ private fun BlockEditorDialog(
                                     if (timerMins.trim().isEmpty() && initialLock.kind == "until") {
                                         initialLock
                                     } else {
-                                        val mins = timerMins.toLongOrNull() ?: 0L
+                                        val mins = timerMins.trim().toLongOrNull() ?: 0L
                                         if (mins <= 0L) {
-                                            localError = "Timer lock minutes must be positive."
+                                            localError = "Enter how many minutes the lock should last."
                                             saving = false
                                             return@launch
                                         }
@@ -702,13 +1141,18 @@ private fun BlockEditorDialog(
                                     }
                                 }
                                 "random_text" -> {
-                                    val len = randomLen.toIntOrNull() ?: 16
+                                    val len = randomLen.trim().toIntOrNull() ?: 16
                                     buildRandomTextLock(len)
                                 }
                                 "password" -> {
                                     if (passwordInput.isEmpty() && initialLock.kind == "password") {
                                         initialLock
                                     } else {
+                                        if (passwordInput.isEmpty()) {
+                                            localError = "Enter a password for this lock."
+                                            saving = false
+                                            return@launch
+                                        }
                                         buildPasswordLock(passwordInput)
                                     }
                                 }
@@ -729,6 +1173,8 @@ private fun BlockEditorDialog(
                                 mode = mode,
                                 webRules = webRules,
                                 appRules = appRules,
+                                schedule = schedule,
+                                scheduleLock = if (schedule.kind == "always") false else scheduleLock,
                                 allowance = allowance,
                                 breaks = breaks,
                             ),
@@ -784,6 +1230,23 @@ private fun BlockEditorDialog(
             },
         )
     }
+}
+
+private fun openTimePicker(
+    context: Context,
+    initialMinute: Int,
+    onPicked: (Int) -> Unit,
+) {
+    val normalized = ((initialMinute % 1440) + 1440) % 1440
+    TimePickerDialog(
+        context,
+        { _, hourOfDay, minute ->
+            onPicked(hourOfDay * 60 + minute)
+        },
+        normalized / 60,
+        normalized % 60,
+        DateFormat.is24HourFormat(context),
+    ).show()
 }
 
 @Composable
@@ -861,7 +1324,7 @@ private fun UnlockProofDialog(
     )
 }
 
-private fun queryLaunchableApps(context: android.content.Context): List<InstalledAppItem> {
+internal fun queryLaunchableApps(context: android.content.Context): List<InstalledAppItem> {
     val pm = context.packageManager
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     return pm.queryIntentActivities(intent, 0)

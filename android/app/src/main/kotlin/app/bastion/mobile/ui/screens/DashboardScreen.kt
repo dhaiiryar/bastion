@@ -1,7 +1,6 @@
 package app.bastion.mobile.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,36 +11,42 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.bastion.mobile.core.AccessibilityRuntimeSnapshot
+import app.bastion.mobile.core.AccessibilityRuntimeState
 import app.bastion.mobile.core.ClockGuardStatus
 import app.bastion.mobile.core.HealthIssue
 import app.bastion.mobile.core.HealthSeverity
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthSnapshot
-import app.bastion.mobile.core.formatCountdownClock
-import app.bastion.mobile.core.formatDurationShort
-import app.bastion.mobile.core.pluralize
+import app.bastion.mobile.core.allowanceResetText
+import app.bastion.mobile.core.blockingAttentionIssues
+import app.bastion.mobile.core.enabledBlocksSummary
+import app.bastion.mobile.core.formatDurationCompact
+import app.bastion.mobile.core.nextBlockStart
 import app.bastion.mobile.service.VpnRuntimeSnapshot
 import app.bastion.mobile.ui.components.BastionEmblem
-import app.bastion.mobile.ui.components.MetricPair
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
 import app.bastion.mobile.ui.components.SectionLabel
 import app.bastion.mobile.ui.components.StatusDot
 import app.bastion.mobile.ui.components.SurfaceCard
 import app.bastion.mobile.ui.theme.LocalBastionPalette
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun DashboardScreen(
@@ -55,42 +60,47 @@ fun DashboardScreen(
     onManageBlocks: () -> Unit,
     appGuardRunning: Boolean = false,
     onStopAppGuard: () -> Unit = {},
+    accessibilitySnapshot: AccessibilityRuntimeSnapshot = AccessibilityRuntimeState.snapshot(),
+    nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
 ) {
     val p = LocalBastionPalette.current
+    val enabledBlocks = blocks.filter { it.enabled }
+    val hasWebRules = enabledBlocks.any { it.block.settings.webRules.isNotEmpty() }
+    val hasAppRules = enabledBlocks.any { it.block.settings.appRules.isNotEmpty() }
     val activeCount = blocks.count { it.activeNow }
-    val lockedCount = blocks.count { it.lockedNow }
-    val allowanceCount = blocks.count { it.allowance != null && it.enabled }
-    val breakCount = blocks.count { it.breakPhase != null && it.enabled }
+    val attentionIssues = blockingAttentionIssues(health.issues, hasWebRules, hasAppRules)
+    val allowances = enabledBlocks.filter { it.allowance != null }
+    val nextStart = remember(blocks, nowEpochSecs) {
+        nextBlockStart(blocks, nowEpochSecs, TimeZone.getDefault().id)
+    }
 
-    val (heroStatus, heroTitle, heroSub, heroColor) = when {
-        lockedCount > 0 && vpnSnapshot.running -> Quad(
-            "Locked",
-            "$lockedCount locked, $activeCount active",
-            "Active locks prevent weakening changes until proof or timer expiry.",
-            p.accent,
-        )
-        vpnSnapshot.running && activeCount > 0 -> Quad(
-            "Guarding",
-            "${pluralize(activeCount, "active block")} enforcing",
-            "Local DNS sinkhole and foreground app checks are running.",
+    val (heroTitle, heroSub, heroColor) = when {
+        vpnSnapshot.running && !hasWebRules && !hasAppRules -> Triple(
+            "Protection is on",
+            "No apps or websites are turned on yet.",
             p.ok,
         )
-        vpnSnapshot.running -> Quad(
-            "Tunnel ready",
-            "Local VPN active, no blocks enforcing",
-            "Add or enable a block to start filtering domains and apps.",
+        vpnSnapshot.running -> Triple(
+            "Protection is on",
+            enabledBlocksSummary(blocks) + ".",
             p.ok,
         )
-        appGuardRunning -> Quad(
-            "App guard",
-            if (activeCount > 0) "${pluralize(activeCount, "active block")} monitored" else "App guard is active",
-            "Monitoring foreground app rules, allowances, and break cycles without VPN.",
-            p.ok,
+        appGuardRunning -> Triple(
+            "App guard is active",
+            if (enabledBlocks.isEmpty()) {
+                "Add a block to choose apps and websites to block."
+            } else {
+                "App blocking is on. Website blocking needs protection."
+            },
+            p.warn,
         )
-        else -> Quad(
-            "Standby",
-            "Protection is stopped",
-            "Start protection to enforce your website and app rules.",
+        else -> Triple(
+            "Protection is off",
+            if (blocks.isEmpty()) {
+                "Add a block to choose apps and websites to block."
+            } else {
+                "Turn on protection so your blocks work."
+            },
             p.idle,
         )
     }
@@ -103,11 +113,10 @@ fun DashboardScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         PageHeader(
-            title = "Overview",
-            subtitle = "On-device blocking status and guardrails",
+            title = "Home",
+            subtitle = "Your blocks at a glance",
         )
 
-        // Hero status card
         val heroBg = Color(
             red = p.bgSurface.red * 0.90f + heroColor.red * 0.10f,
             green = p.bgSurface.green * 0.90f + heroColor.green * 0.10f,
@@ -130,22 +139,26 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         StatusDot(color = heroColor, size = 7.dp)
-                        Text(text = heroStatus, color = heroColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = heroTitle,
+                            color = heroColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                     Text(
-                        text = heroTitle,
-                        color = p.textPrimary,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
                         text = heroSub,
-                        color = p.textSecondary,
-                        fontSize = 13.sp,
+                        color = p.textPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 if (!vpnSnapshot.running) {
                     Button(
                         onClick = onStartVpn,
@@ -162,46 +175,24 @@ fun DashboardScreen(
                         Text("Stop protection")
                     }
                 }
-                if (!vpnSnapshot.running && appGuardRunning) {
-                    OutlinedButton(onClick = onStopAppGuard) {
-                        Text("Stop app guard")
-                    }
-                } else {
-                    OutlinedButton(onClick = onManageBlocks) {
-                        Text("Blocks")
-                    }
+                OutlinedButton(
+                    onClick = onManageBlocks,
+                    modifier = if (!vpnSnapshot.running) Modifier.weight(1f) else Modifier,
+                ) {
+                    Text(if (blocks.isEmpty()) "Add a block" else "Manage blocks")
+                }
+            }
+            if (!vpnSnapshot.running && appGuardRunning) {
+                TextButton(onClick = onStopAppGuard) {
+                    Text("Stop app guard")
                 }
             }
         }
 
-        // Hairline KPI strip (single outer frame, divider gaps between cells)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(p.bgSurface, RoundedCornerShape(12.dp))
-                .border(1.dp, p.border, RoundedCornerShape(12.dp))
-                .padding(vertical = 12.dp),
-        ) {
-            KpiCell("Active", "$activeCount/${blocks.size}", if (activeCount > 0) p.ok else p.idle, Modifier.weight(1f))
-            KpiCell("Locked", lockedCount.toString(), if (lockedCount > 0) p.accent else p.idle, Modifier.weight(1f))
-            KpiCell("Budgets", allowanceCount.toString(), if (allowanceCount > 0) p.warn else p.idle, Modifier.weight(1f))
-            KpiCell("Cycles", breakCount.toString(), if (breakCount > 0) p.ok else p.idle, Modifier.weight(1f))
-        }
-
-        // Actionable permission-health banner (Private DNS, VPN conflict, revoked permissions)
-        if (health.hasActionableWarnings || clockStatus.tamperDetected) {
-            SectionLabel("Health notices")
-            if (clockStatus.tamperDetected) {
-                HealthNoticeCard(
-                    title = "Clock jump detected",
-                    detail = "Wall clock drifted ${clockStatus.clockSkewSecs}s from monotonic uptime. Locks stay anchored to elapsed uptime.",
-                    severity = HealthSeverity.CRITICAL,
-                    actionLabel = null,
-                    onAction = {},
-                )
-            }
-            for (issue in health.issues) {
-                HealthNoticeCard(
+        if (attentionIssues.isNotEmpty()) {
+            SectionLabel("Needs your attention")
+            attentionIssues.forEach { issue ->
+                AttentionCard(
                     title = issue.title,
                     detail = issue.detail,
                     severity = issue.severity,
@@ -211,96 +202,114 @@ fun DashboardScreen(
             }
         }
 
-        // Local enforcement counters
-        SectionLabel("Local traffic summary")
-        SurfaceCard {
-            MetricPair("DNS blocked locally", vpnSnapshot.blockedDns.toString(), monospace = true)
-            MetricPair("DNS forwarded", vpnSnapshot.forwardedDns.toString(), monospace = true)
-            MetricPair(
-                "Upstream DNS errors",
-                vpnSnapshot.upstreamErrors.toString(),
-                monospace = true,
-                valueColor = if (vpnSnapshot.upstreamErrors > 0L) p.danger else null,
-            )
-            MetricPair("DoT / DoQ drops", vpnSnapshot.droppedDot.toString(), monospace = true)
-            MetricPair("DoH drops", vpnSnapshot.droppedDoh.toString(), monospace = true)
-            MetricPair("Direct TCP/53 drops", vpnSnapshot.droppedTcpDns.toString(), monospace = true)
-            MetricPair("Direct IPv4 DNS drops", vpnSnapshot.droppedDirectDnsIpv4.toString(), monospace = true)
-            MetricPair("Direct IPv6 DNS drops", vpnSnapshot.droppedDirectDnsIpv6.toString(), monospace = true)
-            MetricPair("Active TCP relay flows", vpnSnapshot.tcpActiveSessions.toString(), monospace = true)
-            MetricPair("Active UDP relay flows", vpnSnapshot.udpActiveSessions.toString(), monospace = true)
-            vpnSnapshot.lastBlockedDomain?.let {
-                MetricPair("Last blocked host", it, monospace = true)
-            }
-            vpnSnapshot.activeUpstreamHost?.let {
-                MetricPair("Upstream resolver", it, monospace = true)
-            }
-            vpnSnapshot.lastError?.let {
-                Text(text = "Last error: $it", color = p.danger, fontSize = 12.sp)
+        if (allowances.isNotEmpty()) {
+            SectionLabel("Time left")
+            allowances.forEach { block ->
+                AllowanceCard(block)
             }
         }
 
-        // Active allowances & Pomodoro cycles
-        val activeTimers = blocks.filter { it.enabled && (it.allowance != null || it.breakPhase != null) }
-        if (activeTimers.isNotEmpty()) {
-            SectionLabel("Allowances and breaks")
-            SurfaceCard {
-                activeTimers.forEachIndexed { idx, block ->
-                    if (idx > 0) HorizontalDivider(color = p.border)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(block.name, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            block.breakPhase?.let { phase ->
-                                val color = if (phase == "break") p.ok else p.accent
-                                val rem = block.breakRemainingSecs?.let(::formatCountdownClock) ?: ""
-                                PillBadge(
-                                    text = "${if (phase == "break") "Break" else "Focus"} $rem",
-                                    color = color,
-                                )
-                            }
-                        }
-                        block.allowance?.let { al ->
-                            val frac = (al.usedSecs.toFloat() / al.limitSecs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { frac },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = if (al.exhausted) p.danger else p.warn,
-                                trackColor = p.bgHover,
-                            )
-                            Text(
-                                text = "${formatDurationShort(al.usedSecs)} used of ${formatDurationShort(al.limitSecs)} (${formatDurationShort(al.remainingSecs)} left)",
-                                color = p.textSecondary,
-                                fontSize = 12.sp,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // System guardrail note
+        SectionLabel("Today")
         SurfaceCard {
-            MetricPair("Clock guard", if (clockStatus.tamperDetected) "Anchored" else "Verified")
+            Row(modifier = Modifier.fillMaxWidth()) {
+                TodayStat(
+                    value = vpnSnapshot.blockedDns.toString(),
+                    label = "visits blocked",
+                    modifier = Modifier.weight(1f),
+                )
+                TodayStat(
+                    value = accessibilitySnapshot.instantBlocksCount.toString(),
+                    label = "app opens blocked",
+                    modifier = Modifier.weight(1f),
+                )
+                TodayStat(
+                    value = activeCount.toString(),
+                    label = "blocks on now",
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Text(
-                text = "Personal profile only. Android isolates Work Profiles and Private Space; install Bastion inside them if needed.",
+                text = "Counts restart when protection stops.",
                 color = p.textMuted,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
             )
+        }
+
+        if (nextStart != null) {
+            SectionLabel("Next block")
+            SurfaceCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = nextStart.blockName,
+                        color = p.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    PillBadge(text = "Scheduled", color = p.accent)
+                }
+                Text(
+                    text = "Starts ${formatStartTime(nextStart.startsAtEpochSecs)}",
+                    color = p.textSecondary,
+                    fontSize = 13.sp,
+                )
+            }
         }
     }
 }
 
-private data class Quad(val a: String, val b: String, val c: String, val d: Color)
+@Composable
+private fun AllowanceCard(block: ManagedBlock) {
+    val p = LocalBastionPalette.current
+    val allowance = block.allowance ?: return
+    val refillKind = block.block.settings.allowance?.refillPeriod?.kind ?: "daily"
+    val windowSecs = block.block.settings.allowance?.refillPeriod?.windowSecs
+    val frac = (allowance.usedSecs.toFloat() / allowance.limitSecs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+    SurfaceCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = block.name,
+                color = p.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = if (allowance.exhausted) "Time's up" else "${formatDurationCompact(allowance.remainingSecs)} left",
+                color = if (allowance.exhausted) p.danger else p.warn,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { frac },
+            modifier = Modifier.fillMaxWidth(),
+            color = if (allowance.exhausted) p.danger else p.warn,
+            trackColor = p.bgHover,
+        )
+        Text(
+            text = if (allowance.exhausted) {
+                allowanceResetText(refillKind, windowSecs)
+            } else {
+                "${formatDurationCompact(allowance.usedSecs)} used of ${formatDurationCompact(allowance.limitSecs)}"
+            },
+            color = p.textSecondary,
+            fontSize = 12.sp,
+        )
+    }
+}
 
 @Composable
-private fun KpiCell(label: String, value: String, color: Color, modifier: Modifier = Modifier) {
+private fun TodayStat(value: String, label: String, modifier: Modifier = Modifier) {
     val p = LocalBastionPalette.current
     Column(
-        modifier = modifier.padding(horizontal = 8.dp),
+        modifier = modifier.padding(horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -309,17 +318,17 @@ private fun KpiCell(label: String, value: String, color: Color, modifier: Modifi
             color = p.textPrimary,
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace,
         )
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            StatusDot(color = color, size = 6.dp)
-            Text(text = label, color = p.textSecondary, fontSize = 11.sp)
-        }
+        Text(
+            text = label,
+            color = p.textSecondary,
+            fontSize = 11.sp,
+        )
     }
 }
 
 @Composable
-private fun HealthNoticeCard(
+private fun AttentionCard(
     title: String,
     detail: String,
     severity: HealthSeverity,
@@ -354,4 +363,9 @@ private fun HealthNoticeCard(
         }
         Text(text = detail, color = p.textSecondary, fontSize = 12.sp)
     }
+}
+
+private fun formatStartTime(epochSecs: Long): String {
+    val formatter = SimpleDateFormat("EEEE 'at' h:mm a", Locale.getDefault())
+    return formatter.format(Date(epochSecs * 1000L))
 }

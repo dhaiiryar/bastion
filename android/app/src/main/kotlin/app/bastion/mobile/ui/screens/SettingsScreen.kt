@@ -49,12 +49,14 @@ import app.bastion.mobile.core.AccessibilityRuntimeSnapshot
 import app.bastion.mobile.core.AppEnforcementPolicy
 import app.bastion.mobile.core.AppGuardStatus
 import app.bastion.mobile.core.CidrRouting
+import app.bastion.mobile.core.ClockGuardStatus
 import app.bastion.mobile.core.DuplicateStrategy
 import app.bastion.mobile.core.ExportImportSupport
 import app.bastion.mobile.core.FirefoxBridgeFallbackNotices
 import app.bastion.mobile.core.FirefoxBridgeSecurity
 import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.ImportPreview
+import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
 import app.bastion.mobile.core.SettingsHelpCatalog
@@ -69,6 +71,7 @@ import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.data.SyncPeerEntity
 import app.bastion.mobile.service.FirefoxBridgeRuntimeSnapshot
+import app.bastion.mobile.service.VpnRuntimeSnapshot
 import app.bastion.mobile.ui.components.DeviceOwnerSection
 import app.bastion.mobile.ui.components.MetricPair
 import app.bastion.mobile.ui.components.PageHeader
@@ -85,6 +88,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bastion_mobile_ffi.FfiProof
 import uniffi.bastion_mobile_ffi.FfiSyncResult
+import uniffi.bastion_mobile_ffi.PolicyMatchResult
 import uniffi.bastion_mobile_ffi.createPasswordLockJson
 import uniffi.bastion_mobile_ffi.dohBlockedIpv4
 import uniffi.bastion_mobile_ffi.dohBlockedIpv6
@@ -96,6 +100,8 @@ import java.util.TimeZone
 const val APP_GUARD_TOGGLE_TAG = "settings_app_guard_toggle"
 const val ADVANCED_SETTINGS_TOGGLE_TAG = "settings_advanced_toggle"
 const val ADVANCED_SETTINGS_CARD_TAG = "settings_advanced_card"
+const val DIAGNOSTICS_ISOLATION_NOTICE =
+    "Personal profile only. Android isolates Work Profiles and Private Space; install Bastion inside them if needed."
 
 @Composable
 fun SettingsScreen(
@@ -104,6 +110,13 @@ fun SettingsScreen(
     accessibilitySnapshot: AccessibilityRuntimeSnapshot,
     firefoxBridgeSnapshot: FirefoxBridgeRuntimeSnapshot = FirefoxBridgeRuntimeSnapshot(false, -1, null),
     nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
+    vpnSnapshot: VpnRuntimeSnapshot? = null,
+    clockStatus: ClockGuardStatus? = null,
+    blocks: List<ManagedBlock> = emptyList(),
+    onTestDomain: suspend (String) -> PolicyMatchResult = { PolicyMatchResult(false, emptyList(), emptyList()) },
+    onTestUrl: suspend (String) -> PolicyMatchResult = { PolicyMatchResult(false, emptyList(), emptyList()) },
+    onTestApp: suspend (String) -> PolicyMatchResult = { PolicyMatchResult(false, emptyList(), emptyList()) },
+    onOpenNotificationSettings: () -> Unit = {},
     onUpdatePrefs: ((AppPreferencesEntity) -> AppPreferencesEntity) -> Unit,
     onSetFirefoxBridgeEnabled: (Boolean) -> Unit = {},
     onSetFirefoxBridgePort: (Int) -> Unit = {},
@@ -159,7 +172,6 @@ fun SettingsScreen(
     var upstreamInput by remember(prefs.upstreamDnsOverride) { mutableStateOf(prefs.upstreamDnsOverride) }
     var upstreamError by remember { mutableStateOf<String?>(null) }
     var showAdvanced by remember { mutableStateOf(false) }
-    var showDiagnostics by remember { mutableStateOf(false) }
     var diagOutput by remember { mutableStateOf<String?>(null) }
     var diagRunning by remember { mutableStateOf(false) }
 
@@ -278,7 +290,7 @@ fun SettingsScreen(
             trailing = { PillBadge(text = "Works offline", color = p.ok) },
         )
 
-        SectionLabel("Appearance")
+        SectionLabel("Look")
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -372,6 +384,103 @@ fun SettingsScreen(
             }
         }
 
+        SectionLabel("Blocking")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Permissions",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (health.usageStatsGranted) "Usage access is on." else "Allow Usage access so Bastion can see which app is open.",
+                        color = if (health.usageStatsGranted) p.textMuted else p.warn,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        if (health.notificationsGranted) "Notifications are on." else "Allow notifications so Bastion can warn you before time runs out.",
+                        color = if (health.notificationsGranted) p.textMuted else p.warn,
+                        fontSize = 12.sp,
+                    )
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.PERMISSIONS)
+            }
+            if (!health.usageStatsGranted) {
+                OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Allow Usage access")
+                }
+            }
+            if (!health.notificationsGranted) {
+                OutlinedButton(onClick = onOpenNotificationSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Allow notifications")
+                }
+            }
+        }
+
+        SectionLabelWithInfo("App blocking", SettingsHelpCatalog.APP_BLOCKING)
+        val appGuardStatus = AppEnforcementPolicy.resolveStatus(
+            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+            appGuardRunning = appGuardRunning,
+            vpnRunning = health.vpnRunning,
+            usageStatsGranted = health.usageStatsGranted,
+        )
+        val (appGuardLabel, appGuardColor) = when (appGuardStatus) {
+            AppGuardStatus.ACTIVE -> "Active" to p.ok
+            AppGuardStatus.PAUSED_FOR_VPN -> "VPN active" to p.ok
+            AppGuardStatus.NEEDS_USAGE_ACCESS -> "Needs access" to p.warn
+            AppGuardStatus.STARTING -> "Starting" to p.warn
+            AppGuardStatus.OFF -> "Off" to p.idle
+        }
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Block apps automatically",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Blocks apps on your list or over their time limit when you open them.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                PillBadge(text = appGuardLabel, color = appGuardColor)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (appGuardStatus == AppGuardStatus.PAUSED_FOR_VPN) {
+                        "VPN protection already checks apps. This switch takes over automatically when VPN is off."
+                    } else {
+                        "Keep this on so Bastion can see which app is open and block it."
+                    },
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = prefs.appBlockingDesiredEnabled,
+                    onCheckedChange = onToggleAppGuard,
+                    modifier = Modifier.testTag(APP_GUARD_TOGGLE_TAG),
+                )
+            }
+        }
+
         SectionLabel("Reminders")
         SurfaceCard {
             Row(
@@ -449,7 +558,7 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Warn me before time runs out",
+                        "Warn me when time is almost up",
                         color = p.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -468,202 +577,35 @@ fun SettingsScreen(
             }
         }
 
-        SectionLabelWithInfo("App blocking", SettingsHelpCatalog.APP_BLOCKING)
-        val appGuardStatus = AppEnforcementPolicy.resolveStatus(
-            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
-            appGuardRunning = appGuardRunning,
-            vpnRunning = health.vpnRunning,
-            usageStatsGranted = health.usageStatsGranted,
-        )
-        val (appGuardLabel, appGuardColor) = when (appGuardStatus) {
-            AppGuardStatus.ACTIVE -> "Active" to p.ok
-            AppGuardStatus.PAUSED_FOR_VPN -> "VPN active" to p.ok
-            AppGuardStatus.NEEDS_USAGE_ACCESS -> "Needs access" to p.warn
-            AppGuardStatus.STARTING -> "Starting" to p.warn
-            AppGuardStatus.OFF -> "Off" to p.idle
-        }
-        SurfaceCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        "Block apps automatically",
-                        color = p.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        "Blocks apps on your list or over their time limit when you open them.",
-                        color = p.textMuted,
-                        fontSize = 12.sp,
-                    )
-                }
-                PillBadge(text = appGuardLabel, color = appGuardColor)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (appGuardStatus == AppGuardStatus.PAUSED_FOR_VPN) {
-                        "VPN protection already checks apps. This switch takes over automatically when VPN is off."
-                    } else {
-                        "Keep this on so Bastion can see which app is open and block it."
-                    },
-                    color = p.textMuted,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = prefs.appBlockingDesiredEnabled,
-                    onCheckedChange = onToggleAppGuard,
-                    modifier = Modifier.testTag(APP_GUARD_TOGGLE_TAG),
-                )
-            }
-            if (!health.usageStatsGranted) {
-                Text(
-                    text = "Android needs Usage access so Bastion can tell which app is open.",
-                    color = p.warn,
-                    fontSize = 12.sp,
-                )
-                OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
-                    Text("Allow Usage access")
-                }
-            }
-        }
-
-        SurfaceCard(modifier = Modifier.testTag(ADVANCED_SETTINGS_CARD_TAG)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        "Advanced settings",
-                        color = p.textPrimary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        "VPN, DNS, backups, browser extras and troubleshooting.",
-                        color = p.textMuted,
-                        fontSize = 12.sp,
-                    )
-                }
-                SettingsInfoIcon(SettingsHelpCatalog.ADVANCED_SETTINGS)
-                OutlinedButton(
-                    onClick = { showAdvanced = !showAdvanced },
-                    modifier = Modifier.testTag(ADVANCED_SETTINGS_TOGGLE_TAG),
-                ) {
-                    Text(if (showAdvanced) "Hide" else "Show")
-                }
-            }
-        }
-
-        if (showAdvanced) {
-            // Local VPN routing & DNS
-            SectionLabel("Website filtering (VPN and DNS)")
-            SurfaceCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Keep home Wi-Fi and hotel logins working", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("Lets local devices and public Wi-Fi sign-in pages work while blocking stays on.", color = p.textMuted, fontSize = 12.sp)
-                }
-                SettingsInfoIcon(SettingsHelpCatalog.BYPASS_LAN)
-                Switch(
-                    checked = prefs.bypassLan,
-                    onCheckedChange = { on -> onUpdatePrefs { it.copy(bypassLan = on) } },
-                )
-            }
-            HorizontalDivider(color = p.border)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "Custom DNS server",
-                    color = p.textSecondary,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                SettingsInfoIcon(SettingsHelpCatalog.CUSTOM_DNS)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = upstreamInput,
-                    onValueChange = { upstreamInput = it },
-                    label = { Text("Server address (optional)") },
-                    placeholder = { Text("Use internet provider automatically", fontFamily = FontFamily.Monospace) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedButton(
-                    onClick = {
-                        val trimmed = upstreamInput.trim()
-                        if (trimmed.isNotEmpty() && !CidrRouting.isValidIpLiteral(trimmed)) {
-                            upstreamError = "Enter an IPv4 or IPv6 address literal (for example 9.9.9.9), or leave blank for automatic."
-                        } else {
-                            upstreamError = null
-                            onUpdatePrefs { it.copy(upstreamDnsOverride = trimmed) }
-                        }
-                    },
-                ) {
-                    Text("Save")
-                }
-            }
-            upstreamError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
-            MetricPair("Known DoH IPv4 blocked", dohBlockedIpv4().size.toString(), monospace = true)
-            MetricPair("Known DoH IPv6 blocked", dohBlockedIpv6().size.toString(), monospace = true)
-            val privateDnsLabel = when (health.privateDnsMode.lowercase()) {
-                "hostname" -> "Strict mode"
-                "opportunistic" -> "Automatic"
-                "off" -> "Off"
-                else -> "Unknown"
-            }
-            MetricPair("Private DNS", privateDnsLabel)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = onOpenNetworkSettings, modifier = Modifier.weight(1f)) {
-                    Text("Private DNS")
-                }
-                SettingsInfoIcon(SettingsHelpCatalog.PRIVATE_DNS)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = onOpenVpnSettings, modifier = Modifier.weight(1f)) {
-                    Text("VPN settings")
-                }
-                SettingsInfoIcon(SettingsHelpCatalog.VPN_SETTINGS)
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
-                    Text("Battery settings")
-                }
-                SettingsInfoIcon(SettingsHelpCatalog.BATTERY_SETTINGS)
-            }
-        }
-
         // Block backup and transfer via Android SAF
-        SectionLabelWithInfo("Backup and transfer", SettingsHelpCatalog.BACKUP_TRANSFER)
+        SectionLabel("Backup")
         SurfaceCard {
-            Text(
-                text = "Save your blocks to a file, or bring them in from another phone or computer. Passwords and device IDs are left out.",
-                color = p.textMuted,
-                fontSize = 12.sp,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Back up and restore blocks",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Save your blocks to a file, or bring them in from another phone or computer. Passwords and device IDs are left out.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.BACKUP_TRANSFER)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { exportLauncher.launch("bastion-blocks.json") },
                     enabled = !transferBusy,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Save to file")
+                    Text("Back up blocks")
                 }
                 OutlinedButton(
                     onClick = {
@@ -672,7 +614,7 @@ fun SettingsScreen(
                     enabled = !transferBusy,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Load from file")
+                    Text("Restore blocks")
                 }
             }
             transferStatus?.let { Text(it, color = p.ok, fontSize = 12.sp) }
@@ -808,7 +750,116 @@ fun SettingsScreen(
             }
         }
 
-            // Optional AccessibilityService for instant app blocking & best-effort browser URL/path rules
+        SurfaceCard(modifier = Modifier.testTag(ADVANCED_SETTINGS_CARD_TAG)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Advanced settings",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Network and VPN, Firefox, sync, managed phone, checking a site or app, diagnostics and recovery.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.ADVANCED_SETTINGS)
+                OutlinedButton(
+                    onClick = { showAdvanced = !showAdvanced },
+                    modifier = Modifier.testTag(ADVANCED_SETTINGS_TOGGLE_TAG),
+                ) {
+                    Text(if (showAdvanced) "Hide" else "Show")
+                }
+            }
+        }
+
+        if (showAdvanced) {
+            SectionLabel("Network and VPN")
+            SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Keep home Wi-Fi and hotel logins working", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Lets local devices and public Wi-Fi sign-in pages work while blocking stays on.", color = p.textMuted, fontSize = 12.sp)
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.BYPASS_LAN)
+                Switch(
+                    checked = prefs.bypassLan,
+                    onCheckedChange = { on -> onUpdatePrefs { it.copy(bypassLan = on) } },
+                )
+            }
+            HorizontalDivider(color = p.border)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Custom DNS server",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInfoIcon(SettingsHelpCatalog.CUSTOM_DNS)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = upstreamInput,
+                    onValueChange = { upstreamInput = it },
+                    label = { Text("Server address (optional)") },
+                    placeholder = { Text("Use internet provider automatically", fontFamily = FontFamily.Monospace) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val trimmed = upstreamInput.trim()
+                        if (trimmed.isNotEmpty() && !CidrRouting.isValidIpLiteral(trimmed)) {
+                            upstreamError = "Enter an IPv4 or IPv6 address literal (for example 9.9.9.9), or leave blank for automatic."
+                        } else {
+                            upstreamError = null
+                            onUpdatePrefs { it.copy(upstreamDnsOverride = trimmed) }
+                        }
+                    },
+                ) {
+                    Text("Save")
+                }
+            }
+            upstreamError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
+            val privateDnsLabel = when (health.privateDnsMode.lowercase()) {
+                "hostname" -> "Strict mode"
+                "opportunistic" -> "Automatic"
+                "off" -> "Off"
+                else -> "Unknown"
+            }
+            MetricPair("Private DNS", privateDnsLabel)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = onOpenNetworkSettings, modifier = Modifier.weight(1f)) {
+                    Text("Private DNS")
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.PRIVATE_DNS)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = onOpenVpnSettings, modifier = Modifier.weight(1f)) {
+                    Text("VPN settings")
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.VPN_SETTINGS)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
+                    Text("Battery settings")
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.BATTERY_SETTINGS)
+            }
+        }
+
             SectionLabelWithInfo("Extra app and website blocking (optional)", SettingsHelpCatalog.ACCESSIBILITY_GUARD)
         val restrictedCopy = RestrictedSettingsGuide.copyFor(health.restrictedSettingsStatus, Build.VERSION.SDK_INT)
         val hasConsent = AccessibilityDisclosurePolicy.hasValidConsent(
@@ -900,6 +951,18 @@ fun SettingsScreen(
                     }
                 }
             } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Check web addresses in browsers",
+                        color = p.textSecondary,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SettingsInfoIcon(SettingsHelpCatalog.ACCESSIBILITY_URL_INSPECTION)
+                }
                 Text(
                     text = "Not a disability tool. Requires reading the standalone disclosure and giving consent before opening Android Accessibility settings.",
                     color = p.textSecondary,
@@ -936,8 +999,7 @@ fun SettingsScreen(
             }
         }
 
-        // Opt-in Firefox for Android loopback companion bridge
-        SectionLabelWithInfo("Firefox browser add-on (optional)", SettingsHelpCatalog.FIREFOX_COMPANION)
+        SectionLabelWithInfo("Firefox on this phone", SettingsHelpCatalog.FIREFOX_COMPANION)
         val hasBridgeToken = !prefs.firefoxBridgeTokenHash.isNullOrBlank()
         val isBridgePaired = !prefs.firefoxBridgePairedOrigin.isNullOrBlank()
         val lastHeartbeat = prefs.firefoxBridgeLastHeartbeatAtSecs
@@ -958,13 +1020,13 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Firefox add-on connection",
+                        "Use Bastion inside Firefox",
                         color = p.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Works only inside this phone so Firefox can check page rules and track tab time. Other devices cannot connect.",
+                        "Lets the Bastion extension in Firefox check page rules and count time in Firefox. Everything stays on this phone.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -1149,19 +1211,7 @@ fun SettingsScreen(
             }
         }
 
-        DeviceOwnerSection(
-            prefs = prefs,
-            onUpdateDeviceOwnerPrefs = onUpdateDeviceOwnerPrefs,
-            onListEngagedLocks = onListEngagedLocks,
-            onVerifyLockProof = onVerifyLockProof,
-            onGenerateChallenge = onGenerateChallenge,
-            onReleaseDeviceOwner = onReleaseDeviceOwner,
-            onStartLockTask = onStartLockTask,
-            onStopLockTask = onStopLockTask,
-        )
-
-        // Opt-in encrypted LAN sync (direct local TCP, no cloud relay)
-        SectionLabelWithInfo("Sync with another device", SettingsHelpCatalog.LAN_SYNC)
+        SectionLabelWithInfo("Sync with another computer", SettingsHelpCatalog.LAN_SYNC)
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1176,7 +1226,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Copies blocks to another device running Bastion on the same Wi-Fi. Nothing goes to the cloud.",
+                        "Copies blocks to or from Bastion on your computer over home Wi-Fi. No cloud server is used.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -1192,7 +1242,7 @@ fun SettingsScreen(
             if (prefs.syncEnabled) {
                 HorizontalDivider(color = p.border)
                 Text(
-                    "Paste the pairing code from Bastion desktop Settings.",
+                    "Paste the pairing code from Bastion on your computer.",
                     color = p.textMuted,
                     fontSize = 12.sp,
                 )
@@ -1265,7 +1315,7 @@ fun SettingsScreen(
 
                 if (syncPeers.isNotEmpty()) {
                     HorizontalDivider(color = p.border)
-                    Text("Paired devices", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Text("Paired computers", color = p.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     syncPeers.forEach { peer ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -1333,8 +1383,103 @@ fun SettingsScreen(
             }
         }
 
-        // Privacy, limitations, and safe recovery
-        SectionLabelWithInfo("Privacy and recovery", SettingsHelpCatalog.PRIVACY_RECOVERY)
+        DeviceOwnerSection(
+            prefs = prefs,
+            onUpdateDeviceOwnerPrefs = onUpdateDeviceOwnerPrefs,
+            onListEngagedLocks = onListEngagedLocks,
+            onVerifyLockProof = onVerifyLockProof,
+            onGenerateChallenge = onGenerateChallenge,
+            onReleaseDeviceOwner = onReleaseDeviceOwner,
+            onStartLockTask = onStartLockTask,
+            onStopLockTask = onStopLockTask,
+        )
+
+            SectionLabelWithInfo("Check a site or app", SettingsHelpCatalog.CHECK_SITE_APP)
+            CheckSiteOrAppSection(
+                blocks = blocks,
+                onTestDomain = onTestDomain,
+                onTestUrl = onTestUrl,
+                onTestApp = onTestApp,
+            )
+
+            SectionLabelWithInfo("Diagnostics", SettingsHelpCatalog.DIAGNOSTICS)
+            SurfaceCard {
+                val vpn = vpnSnapshot
+                if (vpn != null) {
+                    MetricPair("Website visits blocked", vpn.blockedDns.toString(), monospace = true)
+                    MetricPair("Website lookups allowed", vpn.forwardedDns.toString(), monospace = true)
+                    MetricPair(
+                        "Upstream DNS errors",
+                        vpn.upstreamErrors.toString(),
+                        monospace = true,
+                        valueColor = if (vpn.upstreamErrors > 0L) p.danger else null,
+                    )
+                    MetricPair("DoT / DoQ drops", vpn.droppedDot.toString(), monospace = true)
+                    MetricPair("DoH drops", vpn.droppedDoh.toString(), monospace = true)
+                    MetricPair("Direct TCP/53 drops", vpn.droppedTcpDns.toString(), monospace = true)
+                    MetricPair("Direct IPv4 DNS drops", vpn.droppedDirectDnsIpv4.toString(), monospace = true)
+                    MetricPair("Direct IPv6 DNS drops", vpn.droppedDirectDnsIpv6.toString(), monospace = true)
+                    MetricPair("Active TCP relay flows", vpn.tcpActiveSessions.toString(), monospace = true)
+                    MetricPair("Active UDP relay flows", vpn.udpActiveSessions.toString(), monospace = true)
+                    vpn.lastBlockedDomain?.let {
+                        MetricPair("Last blocked host", it, monospace = true)
+                    }
+                    vpn.activeUpstreamHost?.let {
+                        MetricPair("Upstream resolver", it, monospace = true)
+                    }
+                    vpn.lastError?.let {
+                        Text(text = "Last error: $it", color = p.danger, fontSize = 12.sp)
+                    }
+                    HorizontalDivider(color = p.border)
+                }
+                MetricPair("Known DoH IPv4 blocked", dohBlockedIpv4().size.toString(), monospace = true)
+                MetricPair("Known DoH IPv6 blocked", dohBlockedIpv6().size.toString(), monospace = true)
+                MetricPair("Clock check", if (clockStatus?.tamperDetected == true) "Anchored" else "Verified")
+                clockStatus?.takeIf { it.tamperDetected }?.let { cs ->
+                    Text(
+                        text = "Wall clock drifted ${cs.clockSkewSecs}s from monotonic uptime. Locks stay anchored to elapsed uptime.",
+                        color = p.warn,
+                        fontSize = 12.sp,
+                    )
+                }
+                Text(
+                    text = DIAGNOSTICS_ISOLATION_NOTICE,
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                )
+                OutlinedButton(
+                    onClick = {
+                        if (diagRunning) return@OutlinedButton
+                        diagRunning = true
+                        scope.launch {
+                            diagOutput = withContext(Dispatchers.Default) {
+                                try {
+                                    val nowSecs = System.currentTimeMillis() / 1000L
+                                    val probe = probeTimezone(nowSecs, TimeZone.getDefault().id)
+                                    val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                                    val t0 = System.nanoTime()
+                                    val lockJson = createPasswordLockJson("bastion-diag-check", salt)
+                                    val t1 = System.nanoTime()
+                                    val ok = verifyLockProof(lockJson, FfiProof.Password("bastion-diag-check"))
+                                    val t2 = System.nanoTime()
+                                    "zone=${probe.resolvedIanaName} fallback=${probe.usedFallback} hash=${(t1 - t0) / 1_000_000L}ms verify=${(t2 - t1) / 1_000_000L}ms ok=$ok"
+                                } catch (t: Throwable) {
+                                    "Diagnostic check failed: ${t.message ?: t::class.java.simpleName}"
+                                }
+                            }
+                            diagRunning = false
+                        }
+                    },
+                    enabled = !diagRunning,
+                ) {
+                    Text(if (diagRunning) "Running check..." else "Run connection check")
+                }
+                diagOutput?.let {
+                    Text(it, color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                }
+            }
+
+        SectionLabelWithInfo("Limits and recovery", SettingsHelpCatalog.PRIVACY_RECOVERY)
         SurfaceCard {
             MetricPair("Version", BuildConfig.VERSION_NAME, monospace = true)
             Text(
@@ -1367,41 +1512,6 @@ fun SettingsScreen(
                 color = p.textMuted,
                 fontSize = 12.sp,
             )
-            TextButton(onClick = { showDiagnostics = !showDiagnostics }) {
-                Text(if (showDiagnostics) "Hide diagnostics" else "Show diagnostics")
-            }
-            if (showDiagnostics) {
-                OutlinedButton(
-                    onClick = {
-                        if (diagRunning) return@OutlinedButton
-                        diagRunning = true
-                        scope.launch {
-                            diagOutput = withContext(Dispatchers.Default) {
-                                try {
-                                    val nowSecs = System.currentTimeMillis() / 1000L
-                                    val probe = probeTimezone(nowSecs, TimeZone.getDefault().id)
-                                    val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                                    val t0 = System.nanoTime()
-                                    val lockJson = createPasswordLockJson("bastion-diag-check", salt)
-                                    val t1 = System.nanoTime()
-                                    val ok = verifyLockProof(lockJson, FfiProof.Password("bastion-diag-check"))
-                                    val t2 = System.nanoTime()
-                                    "zone=${probe.resolvedIanaName} fallback=${probe.usedFallback} hash=${(t1 - t0) / 1_000_000L}ms verify=${(t2 - t1) / 1_000_000L}ms ok=$ok"
-                                } catch (t: Throwable) {
-                                    "Diagnostic check failed: ${t.message ?: t::class.java.simpleName}"
-                                }
-                            }
-                            diagRunning = false
-                        }
-                    },
-                    enabled = !diagRunning,
-                ) {
-                    Text(if (diagRunning) "Running check..." else "Run timezone and Argon2id check")
-                }
-                diagOutput?.let {
-                    Text(it, color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                }
-            }
         }
         }
     }

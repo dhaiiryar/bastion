@@ -17,6 +17,8 @@ import app.bastion.mobile.core.BlockedPresentationPolicy
 import app.bastion.mobile.core.BrowserUrlInspector
 import app.bastion.mobile.core.SafeRecovery
 import app.bastion.mobile.core.SupportedBrowser
+import app.bastion.mobile.core.blockCauseForMatched
+import app.bastion.mobile.core.blockCauseWire
 import app.bastion.mobile.core.UrlNodeSnapshot
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.data.RuntimePolicyBundle
@@ -70,6 +72,7 @@ class BastionAccessibilityService : AccessibilityService() {
             packageName: String,
             label: String,
             blockNames: List<String>,
+            cause: String = "schedule",
         ): Boolean {
             val service = activeInstance ?: return false
             return service.mainHandler.post {
@@ -79,6 +82,7 @@ class BastionAccessibilityService : AccessibilityService() {
                         label = label,
                         blockNames = blockNames,
                         reason = null,
+                        cause = cause,
                         notifKey = BlockedAlertCoordinator.appAlertKey(packageName),
                         notifId = BlockedAlertCoordinator.accessibilityAppNotificationId(packageName),
                         nowElapsed = SystemClock.elapsedRealtime(),
@@ -366,6 +370,9 @@ class BastionAccessibilityService : AccessibilityService() {
                         label = resolveAppLabel(decision.packageName),
                         blockNames = decision.matchedBlockNames,
                         reason = null,
+                        cause = blockCauseWire(
+                            blockCauseForMatched(decision.matchedBlockNames, bundle.managedBlocks),
+                        ),
                         notifKey = key,
                         notifId = BlockedAlertCoordinator.accessibilityAppNotificationId(decision.packageName),
                         nowElapsed = nowElapsed,
@@ -382,6 +389,7 @@ class BastionAccessibilityService : AccessibilityService() {
                         label = decision.browserName,
                         blockNames = decision.matchedBlockNames,
                         reason = "Matched a blocked URL rule in ${decision.browserName}.",
+                        cause = "url",
                         notifKey = key,
                         notifId = BlockedAlertCoordinator.accessibilityUrlNotificationId(decision.browserPackage),
                         nowElapsed = nowElapsed,
@@ -407,6 +415,7 @@ class BastionAccessibilityService : AccessibilityService() {
         label: String,
         blockNames: List<String>,
         reason: String?,
+        cause: String,
         notifKey: String,
         notifId: Int,
         nowElapsed: Long,
@@ -416,6 +425,7 @@ class BastionAccessibilityService : AccessibilityService() {
             putExtra(BlockedAppActivity.EXTRA_PACKAGE_NAME, packageName)
             putExtra(BlockedAppActivity.EXTRA_APP_LABEL, label)
             putStringArrayListExtra(BlockedAppActivity.EXTRA_BLOCK_NAMES, ArrayList(blockNames))
+            putExtra(BlockedAppActivity.EXTRA_BLOCK_CAUSE, cause)
             if (reason != null) {
                 putExtra(BlockedAppActivity.EXTRA_BLOCK_REASON, reason)
             }
