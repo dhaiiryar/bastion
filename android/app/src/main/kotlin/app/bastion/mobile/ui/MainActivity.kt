@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.AccessibilityDisclosurePolicy
 import app.bastion.mobile.core.AccessibilityRuntimeState
+import app.bastion.mobile.core.AppEnforcementPolicy
 import app.bastion.mobile.core.HealthIssue
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthInspector
@@ -125,6 +126,7 @@ class MainActivity : ComponentActivity() {
             var hasAppRules by remember { mutableStateOf(false) }
             var nowEpochSecs by remember { mutableStateOf(app.clockGuard.effectiveNowSecs()) }
             var vpnSnapshot by remember { mutableStateOf(BastionVpnState.snapshot()) }
+            var appGuardRunning by remember { mutableStateOf(BastionEnforcementService.running.get()) }
             var accessibilitySnapshot by remember { mutableStateOf(AccessibilityRuntimeState.snapshot()) }
             var clockStatus by remember { mutableStateOf(app.clockGuard.status()) }
             var refreshToken by remember { mutableStateOf(0) }
@@ -136,6 +138,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 while (true) {
                     vpnSnapshot = BastionVpnState.snapshot()
+                    appGuardRunning = BastionEnforcementService.running.get()
                     accessibilitySnapshot = AccessibilityRuntimeState.snapshot()
                     clockStatus = app.clockGuard.status()
                     nowEpochSecs = clockStatus.effectiveNowSecs
@@ -143,12 +146,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(prefs, refreshToken, nowEpochSecs / 10L) {
+            LaunchedEffect(prefs, refreshToken, nowEpochSecs / 10L, vpnSnapshot.running) {
                 val bundle = app.repository.loadRuntimeBundle()
                 blocks = bundle.managedBlocks
                 hasWebRules = bundle.hasWebRules
                 hasAppRules = bundle.hasAppRules
-                if (prefs.appBlockingDesiredEnabled && bundle.hasAppRules && !vpnSnapshot.running) {
+                if (AppEnforcementPolicy.shouldRunStandaloneService(
+                        appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+                        vpnRunning = vpnSnapshot.running,
+                    )
+                ) {
                     ensureAppEnforcementRunning()
                 }
             }
@@ -163,6 +170,7 @@ class MainActivity : ComponentActivity() {
                 accessibilityOptInEnabled = prefs.accessibilityOptInEnabled,
                 accessibilityConnected = accessibilitySnapshot.serviceConnected,
                 urlInspectionDegradedBrowser = accessibilitySnapshot.degradedBrowserFamily,
+                appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
             )
 
             BastionTheme(preset = theme, uiScale = uiScale) {
@@ -199,11 +207,15 @@ class MainActivity : ComponentActivity() {
                             NavTab.DASHBOARD -> DashboardScreen(
                                 blocks = blocks,
                                 vpnSnapshot = vpnSnapshot,
+                                appGuardRunning = appGuardRunning,
                                 health = health,
                                 clockStatus = clockStatus,
                                 onStartVpn = { requestAndStartVpn(fromExplicitAction = true) },
                                 onStopVpn = {
                                     scope.launch { stopVpnService(app) }
+                                },
+                                onStopAppGuard = {
+                                    scope.launch { setStandaloneAppGuard(app, enabled = false) }
                                 },
                                 onHealthAction = { issue ->
                                     handleHealthAction(issue, prefs) { showAccessibilityDisclosure = true }
@@ -247,12 +259,20 @@ class MainActivity : ComponentActivity() {
                                 prefs = prefs,
                                 health = health,
                                 accessibilitySnapshot = accessibilitySnapshot,
+                                appGuardRunning = appGuardRunning,
                                 onUpdatePrefs = { transform ->
                                     scope.launch {
                                         app.repository.updatePreferences(transform)
                                         refreshToken += 1
                                     }
                                 },
+                                onToggleAppGuard = { enabled ->
+                                    scope.launch {
+                                        setStandaloneAppGuard(app, enabled)
+                                        refreshToken += 1
+                                    }
+                                },
+                                onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
                                 onRequestEnableAccessibility = { showAccessibilityDisclosure = true },
                                 onOpenAccessibilitySettings = {
                                     openAccessibilitySettingsWithConsentCheck(prefs) {
@@ -371,6 +391,28 @@ class MainActivity : ComponentActivity() {
         )
         app.repository.updatePreferences {
             it.copy(vpnDesiredEnabled = false, appBlockingDesiredEnabled = false)
+        }
+    }
+
+    private suspend fun setStandaloneAppGuard(app: BastionApplication, enabled: Boolean) {
+        app.repository.updatePreferences { it.copy(appBlockingDesiredEnabled = enabled) }
+        if (enabled) {
+            if (AppEnforcementPolicy.shouldRunStandaloneService(enabled, BastionVpnState.running.get())) {
+                ensureAppEnforcementRunning()
+            }
+        } else {
+            stopAppEnforcementService()
+        }
+    }
+
+    private fun stopAppEnforcementService() {
+        try {
+            startService(
+                Intent(this, BastionEnforcementService::class.java).apply {
+                    action = BastionEnforcementService.ACTION_STOP
+                },
+            )
+        } catch (_: Throwable) {
         }
     }
 

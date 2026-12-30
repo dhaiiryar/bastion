@@ -53,6 +53,8 @@ fun DashboardScreen(
     onStopVpn: () -> Unit,
     onHealthAction: (HealthIssue) -> Unit,
     onManageBlocks: () -> Unit,
+    appGuardRunning: Boolean = false,
+    onStopAppGuard: () -> Unit = {},
 ) {
     val p = LocalBastionPalette.current
     val activeCount = blocks.count { it.activeNow }
@@ -77,6 +79,12 @@ fun DashboardScreen(
             "Tunnel ready",
             "Local VPN active, no blocks enforcing",
             "Add or enable a block to start filtering domains and apps.",
+            p.ok,
+        )
+        appGuardRunning -> Quad(
+            "App guard",
+            if (activeCount > 0) "${pluralize(activeCount, "active block")} monitored" else "App guard is active",
+            "Monitoring foreground app rules, allowances, and break cycles without VPN.",
             p.ok,
         )
         else -> Quad(
@@ -154,8 +162,14 @@ fun DashboardScreen(
                         Text("Stop protection")
                     }
                 }
-                OutlinedButton(onClick = onManageBlocks) {
-                    Text("Blocks")
+                if (!vpnSnapshot.running && appGuardRunning) {
+                    OutlinedButton(onClick = onStopAppGuard) {
+                        Text("Stop app guard")
+                    }
+                } else {
+                    OutlinedButton(onClick = onManageBlocks) {
+                        Text("Blocks")
+                    }
                 }
             }
         }

@@ -36,7 +36,7 @@ None of this data leaves your device or is sent to the developer.
   If exact alarms are disabled, Bastion falls back automatically to inexact alarms.
 - **Package visibility (`<queries>`):** Bastion queries only launchable apps (so you can select apps to block) and home launchers (so home screens stay exempt from blocking).
   It does not request `QUERY_ALL_PACKAGES`.
-- **Foreground services (`specialUse`):** Keeps local DNS filtering and app-allowance monitoring active with an ongoing notification until you stop protection (standalone `BastionEnforcementService` without VPN is declared in the manifest but has no reachable UI trigger on the current build).
+- **Foreground services (`specialUse`):** Keeps local DNS filtering and app-allowance monitoring active with an ongoing notification until you stop protection (including standalone app guard mode when you turn on **App guard without VPN** with local VPN off).
 - **Boot and time change receivers (`RECEIVE_BOOT_COMPLETED`):** Reschedules reminders and checks whether to resume user-enabled protection after a reboot, app update, or clock/timezone change.
 
 - **Optional Accessibility service (`isAccessibilityTool="false"`):** Only when you explicitly consent to the standalone in-app disclosure and enable the service in Android Settings, Bastion uses Accessibility events solely on-device to detect blocked apps immediately and perform best-effort matching of the address bar URL in supported browsers (Chrome, Brave, Edge, Firefox) against your local path rules.

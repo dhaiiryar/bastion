@@ -245,6 +245,7 @@ object PermissionHealthInspector {
         accessibilityOptInEnabled: Boolean = false,
         accessibilityConnected: Boolean = false,
         urlInspectionDegradedBrowser: String? = null,
+        appBlockingDesiredEnabled: Boolean = false,
     ): PermissionHealthSnapshot {
         val vpnConsent = try {
             hasVpnConsent(context)
@@ -302,7 +303,7 @@ object PermissionHealthInspector {
                 ),
             )
         }
-        if (!usageGranted && hasAppRules) {
+        if (!usageGranted && (hasAppRules || appBlockingDesiredEnabled)) {
             issues.add(
                 HealthIssue(
                     id = "usage_access",
