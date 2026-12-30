@@ -73,6 +73,15 @@
         </service>
 
         <service
+            android:name=".service.BastionFirefoxBridgeService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Opt-in loopback-only (127.0.0.1) bridge for authenticated Firefox for Android URL rules and tab usage reporting" />
+        </service>
+
+        <service
             android:name=".service.BastionAccessibilityService"
             android:exported="true"
             android:label="@string/accessibility_service_label"

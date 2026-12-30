@@ -246,6 +246,12 @@ object PermissionHealthInspector {
         accessibilityConnected: Boolean = false,
         urlInspectionDegradedBrowser: String? = null,
         appBlockingDesiredEnabled: Boolean = false,
+        firefoxBridgeEnabled: Boolean = false,
+        firefoxBridgeRunning: Boolean = false,
+        firefoxBridgeHasToken: Boolean = false,
+        firefoxBridgePairedOrigin: String? = null,
+        firefoxBridgeLastHeartbeatAtSecs: Long? = null,
+        nowEpochSecs: Long = System.currentTimeMillis() / 1000L,
     ): PermissionHealthSnapshot {
         val vpnConsent = try {
             hasVpnConsent(context)
@@ -362,6 +368,16 @@ object PermissionHealthInspector {
                 restrictedStatus = restrictedStatus,
                 degradedBrowserFamily = urlInspectionDegradedBrowser,
                 sdkInt = Build.VERSION.SDK_INT,
+            ),
+        )
+        issues.addAll(
+            FirefoxBridgeFallbackNotices.buildHealthIssues(
+                bridgeEnabled = firefoxBridgeEnabled,
+                bridgeRunning = firefoxBridgeRunning,
+                hasToken = firefoxBridgeHasToken,
+                pairedOrigin = firefoxBridgePairedOrigin,
+                lastHeartbeatAtSecs = firefoxBridgeLastHeartbeatAtSecs,
+                nowEpochSecs = nowEpochSecs,
             ),
         )
 

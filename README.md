@@ -99,6 +99,9 @@ Installed extension paths are:
 Chrome, Chromium, Brave, Edge, and Vivaldi load the `chrome` folder unpacked from their extensions page with Developer mode on.
 Firefox loads `firefox/manifest.json` as a temporary add-on from `about:debugging#/runtime/this-firefox`; local builds are unsigned and cleared when Firefox restarts.
 
+For Firefox for Android (which does not support desktop `nativeMessaging`), Bastion provides an opt-in loopback-only (`127.0.0.1`) companion bridge and a `firefox-android` extension target (`extension/dist/firefox-android/`).
+See [docs/firefox-android-amo.md](docs/firefox-android-amo.md) for the security model, pairing flow, Private Browsing notices, and AMO packaging/custom-collection setup.
+
 ## Installation
 
 ### Quick install (Ubuntu, Debian, Fedora, openSUSE, and other Linux distributions)

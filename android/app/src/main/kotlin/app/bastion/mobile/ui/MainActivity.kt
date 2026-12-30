@@ -50,6 +50,8 @@ import app.bastion.mobile.core.VpnDisclosureGate
 import app.bastion.mobile.core.VpnDisclosureState
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.service.BastionEnforcementService
+import app.bastion.mobile.service.BastionFirefoxBridgeService
+import app.bastion.mobile.service.BastionFirefoxBridgeState
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
 import app.bastion.mobile.ui.components.AccessibilityDisclosureDialog
@@ -128,6 +130,7 @@ class MainActivity : ComponentActivity() {
             var vpnSnapshot by remember { mutableStateOf(BastionVpnState.snapshot()) }
             var appGuardRunning by remember { mutableStateOf(BastionEnforcementService.running.get()) }
             var accessibilitySnapshot by remember { mutableStateOf(AccessibilityRuntimeState.snapshot()) }
+            var firefoxBridgeSnapshot by remember { mutableStateOf(BastionFirefoxBridgeState.snapshot()) }
             var clockStatus by remember { mutableStateOf(app.clockGuard.status()) }
             var refreshToken by remember { mutableStateOf(0) }
             var showAccessibilityDisclosure by remember { mutableStateOf(false) }
@@ -140,6 +143,7 @@ class MainActivity : ComponentActivity() {
                     vpnSnapshot = BastionVpnState.snapshot()
                     appGuardRunning = BastionEnforcementService.running.get()
                     accessibilitySnapshot = AccessibilityRuntimeState.snapshot()
+                    firefoxBridgeSnapshot = BastionFirefoxBridgeState.snapshot()
                     clockStatus = app.clockGuard.status()
                     nowEpochSecs = clockStatus.effectiveNowSecs
                     delay(1000L)
@@ -158,6 +162,11 @@ class MainActivity : ComponentActivity() {
                 ) {
                     ensureAppEnforcementRunning()
                 }
+                if (prefs.firefoxBridgeEnabled && !firefoxBridgeSnapshot.running && firefoxBridgeSnapshot.lastError == null) {
+                    startFirefoxBridgeService()
+                } else if (!prefs.firefoxBridgeEnabled && firefoxBridgeSnapshot.running) {
+                    stopFirefoxBridgeService()
+                }
             }
 
             val health = PermissionHealthInspector.inspect(
@@ -171,6 +180,12 @@ class MainActivity : ComponentActivity() {
                 accessibilityConnected = accessibilitySnapshot.serviceConnected,
                 urlInspectionDegradedBrowser = accessibilitySnapshot.degradedBrowserFamily,
                 appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+                firefoxBridgeEnabled = prefs.firefoxBridgeEnabled,
+                firefoxBridgeRunning = firefoxBridgeSnapshot.running,
+                firefoxBridgeHasToken = !prefs.firefoxBridgeTokenHash.isNullOrBlank(),
+                firefoxBridgePairedOrigin = prefs.firefoxBridgePairedOrigin,
+                firefoxBridgeLastHeartbeatAtSecs = prefs.firefoxBridgeLastHeartbeatAtSecs,
+                nowEpochSecs = nowEpochSecs,
             )
 
             BastionTheme(preset = theme, uiScale = uiScale) {
@@ -260,6 +275,8 @@ class MainActivity : ComponentActivity() {
                                 health = health,
                                 accessibilitySnapshot = accessibilitySnapshot,
                                 appGuardRunning = appGuardRunning,
+                                firefoxBridgeSnapshot = firefoxBridgeSnapshot,
+                                nowEpochSecs = nowEpochSecs,
                                 onUpdatePrefs = { transform ->
                                     scope.launch {
                                         app.repository.updatePreferences(transform)
@@ -273,6 +290,33 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
+                                onSetFirefoxBridgeEnabled = { enabled ->
+                                    scope.launch {
+                                        BastionFirefoxBridgeState.lastError.set(null)
+                                        app.repository.updatePreferences { it.copy(firefoxBridgeEnabled = enabled) }
+                                        if (enabled) startFirefoxBridgeService() else stopFirefoxBridgeService()
+                                        refreshToken += 1
+                                    }
+                                },
+                                onSetFirefoxBridgePort = { port ->
+                                    scope.launch {
+                                        BastionFirefoxBridgeState.lastError.set(null)
+                                        app.repository.updatePreferences { it.copy(firefoxBridgePort = port) }
+                                        if (prefs.firefoxBridgeEnabled) startFirefoxBridgeService()
+                                        refreshToken += 1
+                                    }
+                                },
+                                onGenerateFirefoxBridgeToken = {
+                                    app.repository.generateFirefoxBridgeToken().also {
+                                        refreshToken += 1
+                                    }
+                                },
+                                onRevokeFirefoxBridgePairing = {
+                                    scope.launch {
+                                        app.repository.revokeFirefoxBridgePairing()
+                                        refreshToken += 1
+                                    }
+                                },
                                 onRequestEnableAccessibility = { showAccessibilityDisclosure = true },
                                 onOpenAccessibilitySettings = {
                                     openAccessibilitySettingsWithConsentCheck(prefs) {
@@ -421,6 +465,28 @@ class MainActivity : ComponentActivity() {
             startForegroundService(
                 Intent(this, BastionEnforcementService::class.java).apply {
                     action = BastionEnforcementService.ACTION_START
+                },
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startFirefoxBridgeService() {
+        try {
+            startForegroundService(
+                Intent(this, BastionFirefoxBridgeService::class.java).apply {
+                    action = BastionFirefoxBridgeService.ACTION_START
+                },
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopFirefoxBridgeService() {
+        try {
+            startService(
+                Intent(this, BastionFirefoxBridgeService::class.java).apply {
+                    action = BastionFirefoxBridgeService.ACTION_STOP
                 },
             )
         } catch (_: Throwable) {

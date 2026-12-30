@@ -86,6 +86,11 @@ data class AppPreferencesEntity(
     val accessibilityDisclosureVersion: Int = 0,
     val accessibilityDisclosureAcceptedAtSecs: Long? = null,
     val accessibilityUrlInspectionEnabled: Boolean = true,
+    val firefoxBridgeEnabled: Boolean = false,
+    val firefoxBridgePort: Int = 47831,
+    val firefoxBridgeTokenHash: String? = null,
+    val firefoxBridgePairedOrigin: String? = null,
+    val firefoxBridgeLastHeartbeatAtSecs: Long? = null,
 )
 
 @Dao
@@ -181,7 +186,7 @@ interface PreferencesDao {
         FiredAllowanceWarningEntity::class,
         AppPreferencesEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class BastionDatabase : RoomDatabase() {
@@ -205,15 +210,26 @@ abstract class BastionDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds opt-in Firefox for Android loopback bridge settings without touching blocks or locks. */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN firefoxBridgeEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN firefoxBridgePort INTEGER NOT NULL DEFAULT 47831")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN firefoxBridgeTokenHash TEXT")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN firefoxBridgePairedOrigin TEXT")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN firefoxBridgeLastHeartbeatAtSecs INTEGER")
+            }
+        }
+
         fun create(context: Context): BastionDatabase =
             Room.databaseBuilder(context.applicationContext, BastionDatabase::class.java, DB_NAME)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
 
         fun createInMemory(context: Context): BastionDatabase =
             Room.inMemoryDatabaseBuilder(context.applicationContext, BastionDatabase::class.java)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .allowMainThreadQueries()
                 .build()
     }

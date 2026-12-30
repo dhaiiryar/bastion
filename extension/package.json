@@ -24,7 +24,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node build.mjs",
-    "test": "vitest run"
+    "test": "vitest run && node scripts/verify-firefox-android.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.293",
