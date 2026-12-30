@@ -1,7 +1,11 @@
 package app.bastion.mobile
 
 import android.content.Intent
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -58,7 +62,13 @@ class VpnDisclosureDialogInstrumentedTest {
         composeRule.onNodeWithTag(VPN_DISCLOSURE_DIALOG_TAG).assertIsDisplayed()
         composeRule.onNodeWithText(VpnDisclosureCopy.TITLE).assertIsDisplayed()
         composeRule.onNodeWithText(VpnDisclosureCopy.SUMMARY).assertIsDisplayed()
+        composeRule.onNodeWithText(VpnDisclosureCopy.BULLETS.first()).performScrollTo().assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText(VpnDisclosureCopy.OTHER_VPN_WARNING).fetchSemanticsNodes().isEmpty())
+
+        composeRule.onNodeWithText(VpnDisclosureCopy.HOW_FILTERING_HEADING).performScrollTo().performClick()
+        composeRule.onNodeWithText(VpnDisclosureCopy.HOW_FILTERING_POINTS.first().detail)
+            .performScrollTo()
+            .assertIsDisplayed()
 
         composeRule.onNodeWithTag(VPN_DISCLOSURE_DECLINE_TAG).performClick()
         assertEquals(0, accepts)
@@ -205,12 +215,15 @@ class VpnDisclosureInstrumentedTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("Enable VPN").fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodesWithText("Turn on VPN").fetchSemanticsNodes().isNotEmpty()
+                    val vpnIssueTitleShown =
+                        composeRule.onAllNodesWithText("Turn on website blocking").fetchSemanticsNodes().isNotEmpty() ||
+                            composeRule.onAllNodesWithText("Website blocking stopped").fetchSemanticsNodes().isNotEmpty()
+                    vpnIssueTitleShown &&
+                        composeRule.onAllNodesWithText("Turn on").fetchSemanticsNodes().isNotEmpty()
                 }
 
-                // Health banner Enable VPN: cancel must not call prepare().
-                composeRule.onNodeWithText("Enable VPN").performScrollTo().performClick()
+                // First health action (VPN consent or revoked consent): cancel must not call prepare().
+                composeRule.onAllNodesWithText("Turn on")[0].performScrollTo().performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -221,20 +234,8 @@ class VpnDisclosureInstrumentedTest {
                 }
                 assertEquals(0, prepareCalls.get())
 
-                // Health banner Turn on VPN: cancel must not call prepare().
-                composeRule.onNodeWithText("Turn on VPN").performScrollTo().performClick()
-                composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
-                }
-                assertEquals(0, prepareCalls.get())
-                composeRule.onNodeWithTag(VPN_DISCLOSURE_DECLINE_TAG).performClick()
-                composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isEmpty()
-                }
-                assertEquals(0, prepareCalls.get())
-
-                // Accepting from Turn on VPN calls prepare() once.
-                composeRule.onNodeWithText("Turn on VPN").performScrollTo().performClick()
+                // Accepting from the same health action calls prepare() once.
+                composeRule.onAllNodesWithText("Turn on")[0].performScrollTo().performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -243,6 +244,107 @@ class VpnDisclosureInstrumentedTest {
                     prepareCalls.get() == 1
                 }
                 assertEquals(1, prepareCalls.get())
+            }
+        } finally {
+            runBlocking {
+                deleteTestBlock(app, blockId)
+                app.repository.updatePreferences { originalPrefs }
+            }
+        }
+    }
+
+    @Test
+    fun savingWebsiteBlockOpensVpnDisclosureBeforePrepare() {
+        val prepareCalls = AtomicInteger(0)
+        MainActivity.vpnPrepareLauncherForTest = { prepareCalls.incrementAndGet() }
+
+        val app = ApplicationProvider.getApplicationContext<BastionApplication>()
+        val originalPrefs = runBlocking { app.repository.getPreferences() }
+        val blockId = runBlocking {
+            app.repository.updatePreferences {
+                it.copy(
+                    vpnDesiredEnabled = false,
+                    appBlockingDesiredEnabled = false,
+                    lastVpnRevokedReason = null,
+                    lastVpnRevokedAtSecs = null,
+                )
+            }
+            createTestBlock(app, name = "Save web test", webRules = listOf("save.example"))
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText("Blocks").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNode(
+                    hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
+                ).performClick()
+                composeRule.onNodeWithText("Save web test").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save block").performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
+                }
+                assertEquals(0, prepareCalls.get())
+                composeRule.onNodeWithTag(VPN_DISCLOSURE_DECLINE_TAG).performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isEmpty()
+                }
+                assertEquals(0, prepareCalls.get())
+
+                composeRule.onNodeWithText("Save web test").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save block").performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag(VPN_DISCLOSURE_ACCEPT_TAG).performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    prepareCalls.get() == 1
+                }
+                assertEquals(1, prepareCalls.get())
+            }
+        } finally {
+            runBlocking {
+                deleteTestBlock(app, blockId)
+                app.repository.updatePreferences { originalPrefs }
+            }
+        }
+    }
+
+    @Test
+    fun savingAppOnlyBlockNeverOpensVpnDisclosure() {
+        val prepareCalls = AtomicInteger(0)
+        MainActivity.vpnPrepareLauncherForTest = { prepareCalls.incrementAndGet() }
+
+        val app = ApplicationProvider.getApplicationContext<BastionApplication>()
+        val originalPrefs = runBlocking { app.repository.getPreferences() }
+        val blockId = runBlocking {
+            app.repository.updatePreferences {
+                it.copy(
+                    vpnDesiredEnabled = false,
+                    appBlockingDesiredEnabled = false,
+                    lastVpnRevokedReason = null,
+                    lastVpnRevokedAtSecs = null,
+                )
+            }
+            createTestBlock(app, name = "Save app only test", appRules = listOf("android:com.example.social"))
+        }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText("Blocks").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNode(
+                    hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
+                ).performClick()
+                composeRule.onNodeWithText("Save app only test").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save block").performClick()
+                composeRule.waitUntil(timeoutMillis = 5_000L) {
+                    composeRule.onAllNodesWithText("Save block").fetchSemanticsNodes().isEmpty()
+                }
+                assertEquals(0, prepareCalls.get())
+                assertTrue(
+                    composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isEmpty(),
+                )
             }
         } finally {
             runBlocking {
@@ -277,8 +379,9 @@ class VpnDisclosureInstrumentedTest {
                 }
                 assertFalse(BastionVpnState.running.get())
                 assertTrue(
-                    "App-only block should not show VPN permission warning",
-                    composeRule.onAllNodesWithText("Enable VPN").fetchSemanticsNodes().isEmpty(),
+                    "App-only block should not show a VPN permission warning",
+                    composeRule.onAllNodesWithText("Turn on website blocking").fetchSemanticsNodes().isEmpty() &&
+                        composeRule.onAllNodesWithText("Website blocking stopped").fetchSemanticsNodes().isEmpty(),
                 )
                 composeRule.onNodeWithText("Start protection").performScrollTo().performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {

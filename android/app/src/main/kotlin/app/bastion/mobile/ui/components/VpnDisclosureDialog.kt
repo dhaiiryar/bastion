@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -19,7 +20,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -46,6 +49,7 @@ fun VpnDisclosureDialog(
     onDecline: () -> Unit,
 ) {
     val p = LocalBastionPalette.current
+    var showFiltering by remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
     val showTopFade by remember(scrollState) { derivedStateOf { scrollState.canScrollBackward } }
     val showBottomFade by remember(scrollState) { derivedStateOf { scrollState.canScrollForward } }
@@ -102,8 +106,8 @@ fun VpnDisclosureDialog(
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                            for (point in VpnDisclosureCopy.POINTS) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            for (bullet in VpnDisclosureCopy.BULLETS) {
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.Top,
@@ -113,12 +117,35 @@ fun VpnDisclosureDialog(
                                         size = 5.dp,
                                         modifier = Modifier.padding(top = 7.dp),
                                     )
+                                    Text(
+                                        text = bullet,
+                                        color = p.textPrimary,
+                                        fontSize = 13.sp,
+                                        lineHeight = 18.sp,
+                                    )
+                                }
+                            }
+                        }
+                        TextButton(
+                            onClick = { showFiltering = !showFiltering },
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Text(
+                                text = VpnDisclosureCopy.HOW_FILTERING_HEADING,
+                                color = p.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        if (showFiltering) {
+                            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                                for (point in VpnDisclosureCopy.HOW_FILTERING_POINTS) {
                                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
                                             text = point.heading,
                                             color = p.textPrimary,
-                                            fontSize = 13.sp,
-                                            lineHeight = 18.sp,
+                                            fontSize = 12.sp,
+                                            lineHeight = 17.sp,
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(

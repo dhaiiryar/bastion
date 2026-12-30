@@ -87,7 +87,7 @@ class StandaloneAppGuardUiInstrumentedTest {
         composeRule.onNodeWithTag(APP_GUARD_TOGGLE_TAG).performScrollTo().assertIsOff().performClick()
         assertEquals(listOf(true), toggled)
 
-        composeRule.onNodeWithText("Allow Usage access").performScrollTo().performClick()
+        composeRule.onNodeWithText("Turn on").performScrollTo().performClick()
         assertEquals(1, usageOpened)
     }
 

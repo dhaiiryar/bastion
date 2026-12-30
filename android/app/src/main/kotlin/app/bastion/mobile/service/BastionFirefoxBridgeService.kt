@@ -78,8 +78,8 @@ class BastionFirefoxBridgeService : Service() {
 
         val notification = NotificationHelper.buildServiceNotification(
             this,
-            "Bastion Firefox bridge active",
-            "Listening on 127.0.0.1:$targetPort for paired extension checks",
+            "Firefox add-on is on",
+            "Checking pages in Firefox on this phone.",
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(

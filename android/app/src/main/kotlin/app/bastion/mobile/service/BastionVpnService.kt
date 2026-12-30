@@ -10,6 +10,10 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.CidrPrefix
@@ -23,6 +27,7 @@ import app.bastion.mobile.data.RuntimePolicyBundle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -185,11 +190,14 @@ class BastionVpnService : VpnService() {
         const val VPN_DNS_IPV6 = "fd00:b457:10::1"
 
         private const val MAX_PACKET_BYTES = 4096
+        private const val READ_POLL_TIMEOUT_MS = 250
         private const val UPSTREAM_TIMEOUT_MS = 2500
         private const val DEFAULT_UPSTREAM_DNS = "1.1.1.1"
 
         @Volatile
         private var activeInstance: BastionVpnService? = null
+
+        fun hasActiveInstance(): Boolean = activeInstance != null
 
         fun notifyPolicyChanged() {
             activeInstance?.triggerInProcessRefresh()
@@ -242,6 +250,7 @@ class BastionVpnService : VpnService() {
                 }
             }
             if (activeDnsSet != session.activeDnsRoutes) {
+                if (activeSession.get() !== session || !session.active.get()) return
                 triggerRebuild(session.overrideRulesJson, session.bypassLan, session.upstreamOverride, session.explicitUpstreamPort)
             }
         }
@@ -250,6 +259,10 @@ class BastionVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                // Invalidate an establishment or queued rebuild already launched so it cannot
+                // publish a new VPN session after this stop.
+                startAttemptSeq.incrementAndGet()
+                Log.i(TAG, "Stopping Bastion VPN tunnel (ACTION_STOP)")
                 stopTunnel()
                 BastionTileService.requestUpdate(this)
                 EnforcementCoordinator.stopIfIdle(this)
@@ -272,6 +285,7 @@ class BastionVpnService : VpnService() {
         val upstreamExtra = intent?.getStringExtra(EXTRA_UPSTREAM_HOST)?.takeIf { it.isNotBlank() }
         val portExtra = intent?.getIntExtra(EXTRA_UPSTREAM_PORT, 53) ?: 53
         val attemptId = startAttemptSeq.incrementAndGet()
+        Log.i(TAG, "Handling VPN start request (trigger=$trigger, attempt=$attemptId)")
 
         try {
             startForegroundWithType()
@@ -309,7 +323,8 @@ class BastionVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        val reason = "VPN permission was revoked or replaced by another VPN app."
+        startAttemptSeq.incrementAndGet()
+        val reason = "Android turned off Bastion's VPN permission, or another VPN replaced it."
         val app = application as BastionApplication
         serviceScope.launch {
             app.repository.updatePreferences {
@@ -320,7 +335,12 @@ class BastionVpnService : VpnService() {
                 )
             }
         }
-        NotificationHelper.postAlert(this, NotificationHelper.NOTIF_ID_REVOKED, "Bastion VPN stopped", reason)
+        NotificationHelper.postAlert(
+            this,
+            NotificationHelper.NOTIF_ID_REVOKED,
+            "Website blocking stopped",
+            reason + " Open Bastion and tap Start protection to turn it back on.",
+        )
         stopTunnel()
         BastionTileService.requestUpdate(this)
         EnforcementCoordinator.stopIfIdle(this)
@@ -328,6 +348,8 @@ class BastionVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        startAttemptSeq.incrementAndGet()
+        serviceScope.cancel()
         if (activeInstance === this) activeInstance = null
         stopTunnel()
         EnforcementCoordinator.stopIfIdle(this)
@@ -366,6 +388,9 @@ class BastionVpnService : VpnService() {
         upstreamHost: String?,
         upstreamPort: Int,
     ) {
+        // A network callback already queued when the tunnel stopped must not recreate it; a
+        // rebuild also aborts if the session that requested it was replaced or closed first.
+        val sourceSession = activeSession.get() ?: return
         if (!rebuildInFlight.compareAndSet(false, true)) return
         val attemptId = startAttemptSeq.incrementAndGet()
         serviceScope.launch {
@@ -378,6 +403,7 @@ class BastionVpnService : VpnService() {
                     trigger = VpnStartTrigger.REBUILD,
                     attemptId = attemptId,
                     startId = null,
+                    expectedSession = sourceSession,
                 )
             } finally {
                 rebuildInFlight.set(false)
@@ -393,9 +419,13 @@ class BastionVpnService : VpnService() {
         trigger: VpnStartTrigger,
         attemptId: Long,
         startId: Int?,
+        expectedSession: TunnelSession? = null,
     ) = establishMutex.withLock {
         if (startAttemptSeq.get() != attemptId) return@withLock
+        if (expectedSession != null && activeSession.get() !== expectedSession) return@withLock
         val app = application as BastionApplication
+        var pendingPfd: ParcelFileDescriptor? = null
+        var pendingSession: TunnelSession? = null
         try {
             val prefs = app.repository.getPreferences()
             if (trigger == VpnStartTrigger.SYSTEM_RESTART && overrideRulesJson == null && !prefs.vpnDesiredEnabled) {
@@ -410,6 +440,11 @@ class BastionVpnService : VpnService() {
 
             if (overrideRulesJson == null) {
                 val bundle = app.repository.loadRuntimeBundle()
+                NotificationHelper.updateServiceNotification(
+                    this,
+                    NotificationHelper.NOTIF_ID_VPN,
+                    bundle.managedBlocks,
+                )
                 if (!ProtectionRoutingPolicy.shouldStartVpn(bundle.hasWebRules, null)) {
                     Log.i(TAG, "Skipping VPN start (trigger=$trigger): no enabled block has website rules")
                     transitionFromVpnToAppGuard(
@@ -425,7 +460,7 @@ class BastionVpnService : VpnService() {
                 // disconnects any pre-existing non-Always-on VPN once our app is pre-consented.
                 val preAbort = VpnStartupPolicy.shouldAbortBeforePrepare(
                     trigger = trigger,
-                    otherVpnActive = PermissionHealthInspector.isOtherVpnActive(this, false),
+                    otherVpnActive = PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get()),
                 )
                 if (preAbort != null) {
                     Log.w(TAG, "Aborting VPN start (trigger=$trigger): ${preAbort.failureMessage}")
@@ -464,6 +499,7 @@ class BastionVpnService : VpnService() {
 
             stopTunnel()
             BastionVpnState.reset()
+            if (startAttemptSeq.get() != attemptId) return@withLock
 
             val bypassLan = bypassLanOverride ?: prefs.bypassLan
             val activeDnsList = collectActiveNetworkDnsServers()
@@ -506,8 +542,10 @@ class BastionVpnService : VpnService() {
                 builder.addRoute(prefix.formatAddress(), prefix.prefixLength)
             }
 
+            if (startAttemptSeq.get() != attemptId) return@withLock
             val pfd = builder.establish()
                 ?: throw IllegalStateException("VpnService.Builder.establish() returned null (consent missing, revoked, or refused by system)")
+            pendingPfd = pfd
             val relay = TunRelayEngine(
                 vpnDnsIpv4 = VPN_DNS_IPV4,
                 vpnDnsIpv6 = VPN_DNS_IPV6,
@@ -527,14 +565,19 @@ class BastionVpnService : VpnService() {
                 explicitUpstreamPort = chosenPort,
                 activeDnsRoutes = activeDnsList.toSet(),
             )
+            pendingPfd = null
+            pendingSession = session
             refreshPolicyOnSession(session)
 
-            if (startAttemptSeq.get() != attemptId) {
-                closeSession(session)
-                return
-            }
-
             activeSession.set(session)
+            if (startAttemptSeq.get() != attemptId) {
+                if (activeSession.compareAndSet(session, null)) {
+                    closeSession(session)
+                }
+                pendingSession = null
+                return@withLock
+            }
+            pendingSession = null
             BastionVpnState.running.set(true)
             BastionTileService.requestUpdate(this)
             EnforcementCoordinator.ensureStarted(this)
@@ -561,6 +604,18 @@ class BastionVpnService : VpnService() {
             session.readerThread = Thread({ runReaderLoop(session) }, "bastion-tun-reader").apply { start() }
             session.pumpThread = Thread({ runPumpLoop(session) }, "bastion-tun-pump").apply { start() }
         } catch (t: Throwable) {
+            pendingSession?.let { closeSession(it) }
+            pendingPfd?.let { pfd ->
+                try {
+                    pfd.close()
+                } catch (_: IOException) {
+                }
+            }
+            if (startAttemptSeq.get() != attemptId) {
+                stopTunnel()
+                Log.i(TAG, "Abandoned cancelled VPN start (trigger=$trigger, attempt=$attemptId)")
+                return@withLock
+            }
             Log.e(TAG, "Failed to establish Bastion VPN tunnel (trigger=$trigger)", t)
             handleStartupFailure(
                 overrideRulesJson = overrideRulesJson,
@@ -677,6 +732,11 @@ class BastionVpnService : VpnService() {
             return
         }
         val bundle = app.repository.loadRuntimeBundle()
+        NotificationHelper.updateServiceNotification(
+            this,
+            NotificationHelper.NOTIF_ID_VPN,
+            bundle.managedBlocks,
+        )
         session.relay.updatePolicy(
             blocksJson = bundle.blocksJson,
             allowanceRemainingIds = bundle.allowanceRemainingIds,
@@ -687,12 +747,33 @@ class BastionVpnService : VpnService() {
     }
 
     private fun runReaderLoop(session: TunnelSession) {
-        val input = FileInputStream(session.pfd.fileDescriptor)
-        val output = FileOutputStream(session.pfd.fileDescriptor)
+        val tunFd = session.pfd
+        val input = FileInputStream(tunFd.fileDescriptor)
+        val output = FileOutputStream(tunFd.fileDescriptor)
         val buffer = ByteArray(MAX_PACKET_BYTES)
+        val pollFds = arrayOf(
+            StructPollfd().apply {
+                fd = tunFd.fileDescriptor
+                events = OsConstants.POLLIN.toShort()
+            },
+        )
 
         try {
             while (session.active.get()) {
+                val pollFd = pollFds[0]
+                pollFd.revents = 0.toShort()
+                val ready = try {
+                    // Poll with a short timeout so closing the descriptor on stop wakes this loop
+                    // even when a blocking tun read would otherwise hold the interface open.
+                    Os.poll(pollFds, READ_POLL_TIMEOUT_MS)
+                } catch (e: ErrnoException) {
+                    if (!session.active.get()) break else throw IOException(e)
+                }
+                if (!session.active.get()) break
+                if (ready == 0) continue
+                val revents = pollFd.revents.toInt()
+                if (revents and OsConstants.POLLNVAL != 0) break
+                if (revents and (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR) == 0) continue
                 val read = try {
                     input.read(buffer)
                 } catch (e: IOException) {
@@ -836,12 +917,17 @@ class BastionVpnService : VpnService() {
 
     private fun stopTunnel() {
         unregisterUnderlyingCallback()
-        val old = activeSession.getAndSet(null) ?: return
+        val old = activeSession.getAndSet(null)
+        if (old == null) {
+            Log.i(TAG, "stopTunnel found no active VPN session")
+            return
+        }
         closeSession(old)
     }
 
     private fun closeSession(session: TunnelSession) {
-        session.active.set(false)
+        if (!session.active.getAndSet(false)) return
+        Log.i(TAG, "Closing Bastion VPN tunnel session")
         synchronized(session.pumpLock) {
             session.pumpLock.notifyAll()
         }
@@ -860,11 +946,7 @@ class BastionVpnService : VpnService() {
     }
 
     private fun startForegroundWithType() {
-        val notification = NotificationHelper.buildServiceNotification(
-            this,
-            "Bastion protection active",
-            "Local DNS sinkhole and app rules are enforcing on this device",
-        )
+        val notification = NotificationHelper.buildServiceNotification(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.NOTIF_ID_VPN,

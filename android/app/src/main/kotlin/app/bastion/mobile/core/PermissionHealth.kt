@@ -78,25 +78,14 @@ object AccessibilityHealthEvaluator {
         if (!optInEnabled) return emptyList()
         val issues = mutableListOf<HealthIssue>()
         if (!serviceEnabled) {
-            if (restrictedStatus == RestrictedSettingsStatus.LIKELY_RESTRICTED) {
-                val label = if (sdkInt >= 35) "Enhanced Confirmation Mode" else "Restricted Settings"
-                issues.add(
-                    HealthIssue(
-                        id = "accessibility_restricted",
-                        title = "Accessibility may be restricted",
-                        detail = "Sideloaded APKs hit $label on Android 13+. Open App Info, tap the menu icon, and choose Allow restricted settings before turning on Bastion.",
-                        severity = HealthSeverity.WARN,
-                        actionLabel = "Open App Info",
-                    ),
-                )
-            }
+            val restricted = restrictedStatus == RestrictedSettingsStatus.LIKELY_RESTRICTED
             issues.add(
                 HealthIssue(
-                    id = "accessibility_disabled",
-                    title = "Accessibility guard is turned off",
-                    detail = "Instant app blocking and browser URL rules are paused. Usage Access polling and DNS blocking still apply.",
+                    id = if (restricted) "accessibility_restricted" else "accessibility_disabled",
+                    title = "Turn on instant app blocking (optional)",
+                    detail = "Stop blocked apps as soon as they open. You can leave this off.",
                     severity = HealthSeverity.WARN,
-                    actionLabel = "Accessibility settings",
+                    actionLabel = "Open settings",
                 ),
             )
             return issues
@@ -105,10 +94,10 @@ object AccessibilityHealthEvaluator {
             issues.add(
                 HealthIssue(
                     id = "accessibility_disconnected",
-                    title = "Accessibility guard needs reconnect",
-                    detail = "The service is enabled in Settings but not connected. Reopen Bastion or toggle the service off and back on.",
+                    title = "Instant app blocking is not connected",
+                    detail = "Android shows it as on but it is not running. Turn it off and on in Accessibility settings.",
                     severity = HealthSeverity.WARN,
-                    actionLabel = "Accessibility settings",
+                    actionLabel = "Open settings",
                 ),
             )
         }
@@ -116,8 +105,8 @@ object AccessibilityHealthEvaluator {
             issues.add(
                 HealthIssue(
                     id = "accessibility_url_degraded",
-                    title = "URL inspection unavailable for $degradedBrowserFamily",
-                    detail = "The browser address-bar layout could not be read. Domain-level DNS blocking stays active.",
+                    title = "Page checks work in fewer browsers",
+                    detail = "Instant page blocking works in Chrome, Brave, Edge and Firefox. Other browsers use website addresses only.",
                     severity = HealthSeverity.WARN,
                     actionLabel = null,
                 ),
@@ -130,20 +119,17 @@ object AccessibilityHealthEvaluator {
 /** Pure helper evaluating Private DNS strict-mode state from `Settings.Global`. */
 object PrivateDnsDetector {
     fun evaluate(mode: String?, specifier: String?): HealthIssue? = when (mode?.lowercase()) {
-        "hostname" -> {
-            val host = specifier?.takeIf { it.isNotBlank() } ?: "custom host"
-            HealthIssue(
-                id = "private_dns_strict",
-                title = "Private DNS strict mode is on",
-                detail = "System Private DNS ($host) encrypts DNS over port 853 and can bypass website blocking. Switch it to Off or Automatic when enforcing DNS rules.",
-                severity = HealthSeverity.CRITICAL,
-                actionLabel = "Network settings",
-            )
-        }
+        "hostname" -> HealthIssue(
+            id = "private_dns_strict",
+            title = "Private DNS may skip Bastion",
+            detail = "Private DNS can get around website blocking. Set it to Off in Android's network settings.",
+            severity = HealthSeverity.CRITICAL,
+            actionLabel = "Network settings",
+        )
         "opportunistic" -> HealthIssue(
             id = "private_dns_auto",
-            title = "Private DNS is set to Automatic",
-            detail = "Android tries encrypted DNS over port 853 first. Bastion drops port 853 inside its tunnel, which can add brief lookup delay unless Private DNS is Off.",
+            title = "Private DNS may skip Bastion",
+            detail = "Private DNS can get around website blocking. Set it to Off in Android's network settings.",
             severity = HealthSeverity.WARN,
             actionLabel = "Network settings",
         )
@@ -202,10 +188,28 @@ object PermissionHealthInspector {
     fun isOtherVpnActive(context: Context, bastionVpnRunning: Boolean): Boolean {
         if (bastionVpnRunning) return false
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val ownUid = context.applicationInfo.uid
         return cm.allNetworks.any { network ->
-            val caps = cm.getNetworkCapabilities(network)
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val caps = cm.getNetworkCapabilities(network) ?: return@any false
+            val ownerUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) caps.ownerUid else -1
+            isOtherVpnCapability(
+                hasVpnTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                ownerUid = ownerUid,
+                ownUid = ownUid,
+            )
         }
+    }
+
+    internal fun isOtherVpnCapability(
+        hasVpnTransport: Boolean,
+        ownerUid: Int,
+        ownUid: Int,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): Boolean {
+        if (!hasVpnTransport) return false
+        // Our own VPN can linger in ConnectivityManager during a restart, before
+        // BastionVpnState.running flips; only a VPN owned by another app is a conflict.
+        return sdkInt < Build.VERSION_CODES.R || ownerUid != ownUid
     }
 
     fun hasAccessibilityEnabled(context: Context): Boolean {
@@ -280,21 +284,21 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "vpn_conflict",
-                    title = "Another VPN is active",
-                    detail = "Android allows one active VPN per profile. Starting Bastion replaces the other VPN (such as Tailscale or WireGuard).",
+                    title = "Another VPN is on",
+                    detail = "Android allows one VPN at a time. Turning on Bastion will replace the other VPN.",
                     severity = HealthSeverity.CRITICAL,
-                    actionLabel = "VPN settings",
+                    actionLabel = "Switch to Bastion",
                 ),
             )
         }
-        if (vpnRevokedReason != null && !bastionVpnRunning && hasWebRules) {
+        if (vpnRevokedReason != null && !bastionVpnRunning && hasWebRules && vpnConsent && !otherVpn) {
             issues.add(
                 HealthIssue(
                     id = "vpn_revoked",
-                    title = "VPN protection stopped",
+                    title = "Website blocking stopped",
                     detail = vpnRevokedReason,
                     severity = HealthSeverity.CRITICAL,
-                    actionLabel = "Turn on VPN",
+                    actionLabel = "Turn on",
                 ),
             )
         }
@@ -302,10 +306,10 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "vpn_consent",
-                    title = "VPN permission required",
-                    detail = "Grant local VPN consent to enforce website DNS blocking and drop DoT/DoH bypass traffic.",
+                    title = "Turn on website blocking",
+                    detail = "Bastion needs Android's VPN permission to block websites on this phone.",
                     severity = HealthSeverity.CRITICAL,
-                    actionLabel = "Enable VPN",
+                    actionLabel = "Turn on",
                 ),
             )
         }
@@ -313,10 +317,10 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "usage_access",
-                    title = "Usage access required",
-                    detail = "Allow Usage access so Bastion can see which app is open and block the apps you chose.",
+                    title = "Let Bastion see which app is open",
+                    detail = "Bastion needs this to block apps and count time limits.",
                     severity = HealthSeverity.CRITICAL,
-                    actionLabel = "Grant access",
+                    actionLabel = "Turn on",
                 ),
             )
         }
@@ -325,10 +329,10 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "notifications",
-                    title = "Notifications disabled",
-                    detail = "Allow notifications for block-start reminders, allowance warnings, and service status.",
+                    title = "Turn on reminders",
+                    detail = "Bastion uses notifications for block reminders and time warnings.",
                     severity = HealthSeverity.WARN,
-                    actionLabel = "Allow alerts",
+                    actionLabel = "Turn on",
                 ),
             )
         }
@@ -336,10 +340,10 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "exact_alarms",
-                    title = "Using inexact reminder alarms",
-                    detail = "Exact alarms are denied, so block-start and break reminders fall back to inexact timing that Doze may delay.",
+                    title = "Reminders may arrive late",
+                    detail = "Allow exact alarms so reminders arrive on time.",
                     severity = HealthSeverity.WARN,
-                    actionLabel = "Allow exact alarms",
+                    actionLabel = "Allow",
                 ),
             )
         }
@@ -347,8 +351,8 @@ object PermissionHealthInspector {
             issues.add(
                 HealthIssue(
                     id = "battery_optimization",
-                    title = "Battery optimization is active",
-                    detail = "Allow unrestricted background usage to reduce OS kills during active enforcement.",
+                    title = "Keep Bastion running",
+                    detail = "Android may close Bastion to save battery. Allow unrestricted battery use so blocking stays on.",
                     severity = HealthSeverity.WARN,
                     actionLabel = "Battery settings",
                 ),

@@ -1,6 +1,7 @@
 package app.bastion.mobile.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -75,6 +76,44 @@ class ReminderAndHealthTest {
     }
 
     @Test
+    fun ownVpnTransportIsNotCountedAsAnotherVpn() {
+        val ownUid = 10209
+        val systemVpnUid = 1000
+        assertFalse(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = ownUid,
+                ownUid = ownUid,
+                sdkInt = 30,
+            ),
+        )
+        assertTrue(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = systemVpnUid,
+                ownUid = ownUid,
+                sdkInt = 30,
+            ),
+        )
+        assertFalse(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = false,
+                ownerUid = systemVpnUid,
+                ownUid = ownUid,
+                sdkInt = 30,
+            ),
+        )
+        assertTrue(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = ownUid,
+                ownUid = ownUid,
+                sdkInt = 29,
+            ),
+        )
+    }
+
+    @Test
     fun reminderPlannerStopsScanningAfterFirstUnfiredStart() {
         val block = ManagedBlock(
             block = CoreBlock("4", CoreBlockSettings("Sooner", enabled = true, schedule = CoreSchedule("weekly", listOf(CoreTimeSlot("mon", 540, 600))))),
@@ -94,6 +133,17 @@ class ReminderAndHealthTest {
         assertEquals("4", next?.blockId)
         assertEquals(1500L, next?.startEpochSecs)
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun reminderCopyUsesPlainBlockNameAndTime() {
+        val (title, body) = ReminderPlanner.formatReminderCopy(
+            blockName = "Social media",
+            startEpochSecs = 1_300L,
+            nowEpochSecs = 1_000L,
+        )
+        assertEquals("Social media starts in 5 min", title)
+        assertEquals("Your block starts soon.", body)
     }
 
     @Test
@@ -133,10 +183,13 @@ class ReminderAndHealthTest {
     fun privateDnsDetectorFlagsStrictAndAutomaticModesAndSafeRecoveryProtectsCoreApps() {
         val strict = PrivateDnsDetector.evaluate("hostname", "dns.example.com")
         assertEquals(HealthSeverity.CRITICAL, strict?.severity)
-        assertTrue(strict?.detail?.contains("dns.example.com") == true)
+        assertEquals("Private DNS may skip Bastion", strict?.title)
+        assertTrue(strict?.detail?.contains("website blocking") == true)
+        assertTrue(strict?.detail?.contains("Off") == true)
 
         val auto = PrivateDnsDetector.evaluate("opportunistic", null)
         assertEquals(HealthSeverity.WARN, auto?.severity)
+        assertEquals("Private DNS may skip Bastion", auto?.title)
 
         assertNull(PrivateDnsDetector.evaluate("off", null))
 

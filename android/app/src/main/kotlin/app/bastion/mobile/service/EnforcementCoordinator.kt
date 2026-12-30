@@ -18,6 +18,7 @@ import app.bastion.mobile.core.BlockedAppPresenter
 import app.bastion.mobile.core.BlockedAppRequest
 import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.core.SafeRecovery
+import app.bastion.mobile.core.ServiceNotificationCopy
 import app.bastion.mobile.core.formatDurationShort
 import app.bastion.mobile.ui.BlockedAppActivity
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +48,7 @@ object EnforcementCoordinator {
     private val lastBlockLaunchElapsedMs = AtomicLong(0L)
     private val lastBreakPhases = mutableMapOf<String, String>()
     private val lastActiveBlockIds = AtomicReference<Set<String>?>(null)
+    private val lastServiceNotificationKey = AtomicReference<String?>(null)
     private var lastAnchorPersistElapsedMs = 0L
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -109,6 +111,7 @@ object EnforcementCoordinator {
         running.set(false)
         updateForegroundPackage(null)
         lastActiveBlockIds.set(null)
+        lastServiceNotificationKey.set(null)
         lastTickElapsedMs.set(0L)
         loopJob?.cancel()
         loopJob = null
@@ -149,6 +152,17 @@ object EnforcementCoordinator {
         val deltaSecs = if (prevElapsedMs <= 0L) 0L else ((nowElapsedMs - prevElapsedMs) / 1000L).coerceIn(0L, 5L)
 
         val bundle = app.repository.loadRuntimeBundle()
+        if (BastionEnforcementService.running.get()) {
+            val (serviceTitle, serviceLine) = ServiceNotificationCopy.forBlocks(bundle.managedBlocks)
+            val serviceKey = serviceTitle + "\u0000" + serviceLine
+            if (lastServiceNotificationKey.getAndSet(serviceKey) != serviceKey) {
+                NotificationHelper.updateServiceNotification(
+                    app,
+                    NotificationHelper.NOTIF_ID_ENFORCEMENT,
+                    bundle.managedBlocks,
+                )
+            }
+        }
         notifyIfActiveBlocksChanged(app, bundle.managedBlocks.filter { it.activeNow }.map { it.id }.toSet())
         val prefs = app.repository.getPreferences()
         val homePackages = SafeRecovery.resolveHomePackages(app)
@@ -164,9 +178,9 @@ object EnforcementCoordinator {
             val prev = lastBreakPhases.put(block.id, phase)
             if (prev != null && prev != phase) {
                 val (title, body) = if (phase == "break") {
-                    "Break started: ${block.name}" to "Rules are paused during your break."
+                    "Break time for ${block.name}" to "Blocking is paused during your break."
                 } else {
-                    "Focus resumed: ${block.name}" to "Break ended; blocking is active again."
+                    "Break over for ${block.name}" to "Blocking is back on."
                 }
                 NotificationHelper.postReminder(app, block.id.hashCode(), title, body)
             }
@@ -203,8 +217,8 @@ object EnforcementCoordinator {
                 NotificationHelper.postAllowanceWarning(
                     app,
                     (block.id + threshold).hashCode(),
-                    "Allowance running low: ${block.name}",
-                    "${formatDurationShort(threshold)} remaining before blocking engages.",
+                    "Time limit almost up: ${block.name}",
+                    "${formatDurationShort(threshold)} left before blocking starts.",
                 )
             }
         }

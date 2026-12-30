@@ -239,11 +239,11 @@ class SlidingWindowRateLimiter(
 object FirefoxBridgeFallbackNotices {
     const val PRIVATE_BROWSING_TITLE = "Private browsing needs manual access"
     const val PRIVATE_BROWSING_DETAIL =
-        "Firefox for Android disables extensions in Private Browsing by default. Turn on Run in Private Browsing in Firefox > Settings > Extensions > Bastion (Android); otherwise only domain-level DNS blocking and optional Accessibility apply."
+        "Firefox for Android turns off add-ons in Private Browsing by default. Turn on Run in Private Browsing in Firefox > Settings > Extensions > Bastion (Android); otherwise only website blocking and extra app blocking work."
 
-    const val DISABLED_EXTENSION_TITLE = "Firefox companion not connected"
+    const val DISABLED_EXTENSION_TITLE = "Firefox add-on is not connected"
     const val DISABLED_EXTENSION_DETAIL =
-        "If the extension is disabled, removed, or unpaired, URL-path rules and tab usage reporting in Firefox pause. Domain-level DNS blocking (when VPN is active) and optional Accessibility guard stay active."
+        "If the add-on is turned off, removed, or unpaired, page checks and time tracking pause in Firefox. Website blocking and extra app blocking still work."
 
     const val AMO_SIGNING_NOTE =
         "Release Firefox for Android only loads Mozilla-signed extensions (AMO listing or custom collection). Unsigned local XPI builds work only in Firefox Nightly or Beta debug mode."
@@ -262,8 +262,8 @@ object FirefoxBridgeFallbackNotices {
             issues.add(
                 HealthIssue(
                     id = "firefox_bridge_stopped",
-                    title = "Firefox companion bridge is stopped",
-                    detail = "The local 127.0.0.1 bridge is not listening right now. Toggle it off and back on in Settings to resume URL-path checks and tab reporting.",
+                    title = "Firefox on this phone is not running",
+                    detail = "Turn it off and on again in Settings to keep checking pages in Firefox.",
                     severity = HealthSeverity.WARN,
                     actionLabel = null,
                 ),
@@ -274,8 +274,8 @@ object FirefoxBridgeFallbackNotices {
             issues.add(
                 HealthIssue(
                     id = "firefox_bridge_unpaired",
-                    title = "Firefox companion is not paired",
-                    detail = "Generate a token in Settings and pair the Bastion Firefox for Android extension. Until paired, only DNS blocking and optional Accessibility apply.",
+                    title = "Firefox on this phone is not connected",
+                    detail = "Connect the Bastion add-on in Firefox from Settings. Until then, website blocking still works but page checks in Firefox are paused.",
                     severity = HealthSeverity.WARN,
                     actionLabel = null,
                 ),

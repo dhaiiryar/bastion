@@ -7,7 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import app.bastion.mobile.R
+import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.ServiceNotificationCopy
 import app.bastion.mobile.ui.MainActivity
 
 object NotificationHelper {
@@ -24,23 +26,23 @@ object NotificationHelper {
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ENFORCEMENT, "Enforcement service", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Persistent status while Bastion enforces active blocks."
+            NotificationChannel(CHANNEL_ENFORCEMENT, "Bastion status", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shows while Bastion is blocking on this phone."
             },
         )
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_REMINDERS, "Block reminders", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Alerts before scheduled blocks start and when Pomodoro phases switch."
+                description = "Reminds you before a block starts and when a break starts or ends."
             },
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ALLOWANCES, "Allowance warnings", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Warnings when a block's remaining time allowance runs low."
+            NotificationChannel(CHANNEL_ALLOWANCES, "Time limit warnings", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Warns you when a block's time limit is almost up."
             },
         )
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ALERTS, "Protection alerts", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "Notices when VPN consent is revoked or background restart needs attention."
+            NotificationChannel(CHANNEL_ALERTS, "Block alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Tells you when blocking stops and needs your attention."
             },
         )
     }
@@ -57,7 +59,11 @@ object NotificationHelper {
         )
     }
 
-    fun buildServiceNotification(context: Context, title: String, text: String): Notification {
+    fun buildServiceNotification(
+        context: Context,
+        title: String = ServiceNotificationCopy.TITLE,
+        text: String = ServiceNotificationCopy.statusLine(0, 0),
+    ): Notification {
         ensureChannels(context)
         return Notification.Builder(context, CHANNEL_ENFORCEMENT)
             .setContentTitle(title)
@@ -66,6 +72,12 @@ object NotificationHelper {
             .setContentIntent(mainActivityPendingIntent(context))
             .setOngoing(true)
             .build()
+    }
+
+    fun updateServiceNotification(context: Context, notifId: Int, blocks: List<ManagedBlock>) {
+        val (title, text) = ServiceNotificationCopy.forBlocks(blocks)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(notifId, buildServiceNotification(context, title, text))
     }
 
     fun postReminder(context: Context, notifId: Int, title: String, body: String) {

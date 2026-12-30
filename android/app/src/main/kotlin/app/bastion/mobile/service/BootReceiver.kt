@@ -96,15 +96,23 @@ class BootReceiver : BroadcastReceiver() {
                             otherVpnActive = if (handledByOsAlwaysOn) {
                                 false
                             } else {
-                                PermissionHealthInspector.isOtherVpnActive(app, false)
+                                PermissionHealthInspector.isOtherVpnActive(app, BastionVpnState.running.get())
                             },
                             isPackageReplaced = isPackageReplaced,
                             hasWebRules = bundle.hasWebRules,
                             hasAppRules = bundle.hasAppRules,
                         )
+                        Log.i(
+                            TAG,
+                            "Boot start decision action=$intentAction alwaysOnPkg=$alwaysOnPackage " +
+                                "handledByOs=$handledByOsAlwaysOn vpnWanted=${plan.startVpn} " +
+                                "vpnDesired=${prefs.vpnDesiredEnabled} webRules=${bundle.hasWebRules}",
+                        )
                         if (plan.startVpn) {
                             if (handledByOsAlwaysOn) {
                                 Log.i(TAG, "Deferring VPN auto-start on $intentAction to OS Always-on VPN")
+                            } else if (BastionVpnService.hasActiveInstance()) {
+                                Log.i(TAG, "Skipping VPN auto-start on $intentAction because BastionVpnService is already active")
                             } else {
                                 safeStartForeground(
                                     app = app,
@@ -177,8 +185,8 @@ class BootReceiver : BroadcastReceiver() {
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to start foreground service ${intent.action} on $trigger", e)
             val message = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                val contextLabel = if (trigger == VpnStartTrigger.PACKAGE_REPLACED) "update" else "reboot"
-                "Android paused background start after $contextLabel. Open Bastion and tap Turn on VPN to resume enforcement."
+                val contextLabel = if (trigger == VpnStartTrigger.PACKAGE_REPLACED) "after an app update" else "after your phone restarted"
+                "Website blocking did not start $contextLabel because Android paused background apps. Open Bastion and tap Start protection."
             } else {
                 VpnStartupPolicy.formatStartupFailureMessage(trigger, e)
             }

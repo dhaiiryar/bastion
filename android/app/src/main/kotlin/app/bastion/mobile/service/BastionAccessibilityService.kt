@@ -388,7 +388,7 @@ class BastionAccessibilityService : AccessibilityService() {
                         packageName = decision.browserPackage,
                         label = decision.browserName,
                         blockNames = decision.matchedBlockNames,
-                        reason = "Matched a blocked URL rule in ${decision.browserName}.",
+                        reason = "This page is blocked in ${decision.browserName}.",
                         cause = "url",
                         notifKey = key,
                         notifId = BlockedAlertCoordinator.accessibilityUrlNotificationId(decision.browserPackage),
@@ -446,11 +446,11 @@ class BastionAccessibilityService : AccessibilityService() {
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val body = reason ?: "Blocked by ${blockNames.joinToString(", ")}. Tap to view details."
+            val body = "Blocked by ${blockNames.joinToString(", ")}. Tap to view details."
             NotificationHelper.postBlockedAppAlert(
                 context = this,
                 notifId = notifId,
-                title = if (reason != null) "Blocked page in $label" else "$label is blocked",
+                title = if (reason != null) "This page is blocked in $label" else "$label is blocked",
                 body = body,
                 tapIntent = tapIntent,
             )

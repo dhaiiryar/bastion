@@ -399,7 +399,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        if (health.usageStatsGranted) "Usage access is on." else "Allow Usage access so Bastion can see which app is open.",
+                        if (health.usageStatsGranted) "Usage access is on." else "Let Bastion see which app is open. Bastion needs this to block apps and count time limits.",
                         color = if (health.usageStatsGranted) p.textMuted else p.warn,
                         fontSize = 12.sp,
                     )
@@ -413,7 +413,7 @@ fun SettingsScreen(
             }
             if (!health.usageStatsGranted) {
                 OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
-                    Text("Allow Usage access")
+                    Text("Turn on")
                 }
             }
             if (!health.notificationsGranted) {

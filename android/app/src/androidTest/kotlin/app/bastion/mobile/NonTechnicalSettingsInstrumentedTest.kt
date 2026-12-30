@@ -25,6 +25,7 @@ import app.bastion.mobile.ui.screens.SettingsScreen
 import app.bastion.mobile.ui.theme.BastionTheme
 import app.bastion.mobile.ui.theme.BastionThemePreset
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -116,6 +117,7 @@ class NonTechnicalSettingsInstrumentedTest {
     @Test
     fun savingAppBlockPromptsForUsageAccessImmediately() {
         var usageAccessOpened = 0
+        var vpnRequested = 0
         val block = ManagedBlock(
             block = CoreBlock(
                 id = "block-social",
@@ -145,6 +147,7 @@ class NonTechnicalSettingsInstrumentedTest {
                     generateChallenge = { "type-me" },
                     usageAccessGranted = false,
                     onOpenUsageAccessSettings = { usageAccessOpened += 1 },
+                    onRequestVpnForSavedBlock = { vpnRequested += 1 },
                 )
             }
         }
@@ -152,9 +155,62 @@ class NonTechnicalSettingsInstrumentedTest {
         composeRule.onNodeWithText("Social").performScrollTo().performClick()
         composeRule.onNodeWithText("Save block").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
-            composeRule.onAllNodesWithText("Allow Usage access").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithText("Let Bastion see which app is open").fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithText(
+            "Bastion needs this to block apps and count time limits. It only sees the name of the app on screen, not what you do inside it.",
+        ).assertIsDisplayed()
+        assertEquals(0, vpnRequested)
         composeRule.onNodeWithText("Open settings").performClick()
         assertEquals(1, usageAccessOpened)
+        assertEquals(0, vpnRequested)
+    }
+
+    @Test
+    fun savingWebsiteBlockPromptsForVpnImmediately() {
+        var vpnRequested = 0
+        val block = ManagedBlock(
+            block = CoreBlock(
+                id = "block-web",
+                settings = CoreBlockSettings(
+                    name = "News",
+                    webRules = listOf("example.com"),
+                ),
+            ),
+            createdAtSecs = 0L,
+            updatedAtSecs = 0L,
+            breakAnchorEpochSecs = null,
+            sessionStartEpochSecs = null,
+        )
+
+        composeRule.setContent {
+            BastionTheme(preset = BastionThemePreset.OBSIDIAN_EMBER) {
+                BlocksScreen(
+                    blocks = listOf(block),
+                    onCreateBlock = { _, _ -> MutationResult.Success },
+                    onUpdateBlock = { _, _, _, _ -> MutationResult.Success },
+                    onDeleteBlock = { _, _ -> MutationResult.Success },
+                    onResetBreak = {},
+                    buildTimerLock = { CoreLock(kind = "timer") },
+                    buildRandomTextLock = { CoreLock(kind = "random_text") },
+                    buildRestartLock = { CoreLock(kind = "restart") },
+                    buildPasswordLock = { CoreLock(kind = "password") },
+                    generateChallenge = { "type-me" },
+                    usageAccessGranted = false,
+                    onOpenUsageAccessSettings = {},
+                    onRequestVpnForSavedBlock = { vpnRequested += 1 },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("News").performScrollTo().performClick()
+        composeRule.onNodeWithText("Save block").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            vpnRequested == 1
+        }
+        assertEquals(1, vpnRequested)
+        assertTrue(
+            composeRule.onAllNodesWithText("Let Bastion see which app is open").fetchSemanticsNodes().isEmpty(),
+        )
     }
 }

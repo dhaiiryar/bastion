@@ -37,6 +37,31 @@ class SettingsAndOnboardingTest {
     }
 
     @Test
+    fun savedBlockPermissionPolicyAsksOnlyForThePermissionTheBlockNeeds() {
+        val appBlock = CoreBlockSettings(
+            name = "Social",
+            appRules = listOf("android:com.instagram.android"),
+        )
+        val webBlock = CoreBlockSettings(
+            name = "News",
+            webRules = listOf("example.com"),
+        )
+        val allowlistBlock = CoreBlockSettings(
+            name = "Allow list",
+            mode = "allowlist",
+            webRules = listOf("example.com"),
+        )
+
+        assertTrue(SavedBlockPermissionPolicy.needsUsageAccess(appBlock, usageAccessGranted = false))
+        assertFalse(SavedBlockPermissionPolicy.needsUsageAccess(appBlock, usageAccessGranted = true))
+        assertFalse(SavedBlockPermissionPolicy.needsUsageAccess(webBlock, usageAccessGranted = false))
+
+        assertFalse(SavedBlockPermissionPolicy.needsVpnConsent(appBlock))
+        assertTrue(SavedBlockPermissionPolicy.needsVpnConsent(webBlock))
+        assertTrue(SavedBlockPermissionPolicy.needsVpnConsent(allowlistBlock))
+    }
+
+    @Test
     fun settingsHelpCatalogCoversEveryMainAndAdvancedOptionWithPlainExplanation() {
         val expectedMain = setOf(
             "theme",
