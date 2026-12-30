@@ -635,7 +635,7 @@ if wait_for_reboot "$boot_before"; then
     svc_dump="$(adb shell dumpsys activity services "$APP_PKG" 2>&1 || true)"
     notif_dump="$(adb shell dumpsys notification --noredact 2>&1 | grep -C 4 "$APP_PKG" | head -n 60 || true)"
     vpn_svc_block="$(printf '%s\n' "$svc_dump" | awk '/ServiceRecord\{.*BastionVpnService/{flag=1} flag && /^  \* ServiceRecord\{/ && !/BastionVpnService/{flag=0} flag')"
-    if printf '%s\n' "$vpn_svc_block" | grep -q "isForeground=true" && printf '%s\n' "$vpn_svc_block" | grep -qiE "foregroundServiceType=.*(specialUse|0x40000000)|types=0x40000000"; then
+    if printf '%s\n' "$vpn_svc_block" | grep -q "isForeground=true" && printf '%s\n' "$vpn_svc_block" | grep -qiE "foregroundServiceType=.*(specialUse|0x40000000)|types=(0x)?40000000"; then
       boot_state="fgs"
       break
     fi
@@ -723,18 +723,29 @@ if [[ "$os_started" -eq 1 ]]; then
   echo "uid2000_sinkhole_hex=${sinkhole_hex}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
   if [[ "$sinkhole_hex" == *"000400000000"* ]]; then
     # Stop BastionVpnService while lockdown stays enabled, then probe 8.8.8.8:53 from non-VPN, non-root UID 2000.
-    adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+    stop_out="$(adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN 2>&1 || true)"
+    echo "stop_vpn_startservice=${stop_out}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
     vpn_downed=0
-    if wait_for_vpn_state down 6; then
+    if wait_for_vpn_state down 15; then
       vpn_downed=1
     fi
+    if [[ "$vpn_downed" -eq 0 ]]; then
+      stop_svc_out="$(adb shell am stopservice -n "${APP_PKG}/.service.BastionVpnService" 2>&1 || true)"
+      echo "stop_vpn_stopservice=${stop_svc_out}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
+      if wait_for_vpn_state down 10; then
+        vpn_downed=1
+      fi
+    fi
     echo "vpn_down_after_stop=${vpn_downed}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
+    if [[ "$vpn_downed" -eq 0 ]]; then
+      adb shell dumpsys activity services "$APP_PKG" 2>&1 | grep -A4 BastionVpnService >>"$QA_OUT_DIR/logs/always-on-logcat.log" || true
+    fi
     set +e
-    direct_out="$(timeout 10 adb shell "su 2000 sh -c 'toybox nc -w 2 -z 8.8.8.8 53'" 2>&1)"
+    direct_out="$(timeout 10 adb shell "su 2000 sh -c 'toybox nc -w 2 -q 1 8.8.8.8 53 </dev/null'" 2>&1)"
     direct_rc=$?
     set -e
     echo "uid2000_lockdown_direct_rc=${direct_rc} out=${direct_out}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
-    if [[ "$vpn_downed" -eq 1 && "$direct_rc" -ne 0 ]]; then
+    if [[ "$vpn_downed" -eq 1 && "$direct_rc" -ne 0 ]] && ! printf '%s' "$direct_out" | grep -qiE "Unknown option|usage|help"; then
       always_on_ok=1
     fi
   fi
