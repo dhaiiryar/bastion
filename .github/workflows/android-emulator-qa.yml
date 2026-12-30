@@ -121,15 +121,10 @@ jobs:
           # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
           emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
           disable-animations: true
+          # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
+          # process, so the whole invocation must stay on one line to keep the environment variables.
           script: |
-            # android-emulator-runner executes script with /usr/bin/sh (dash), so use POSIX sh syntax here.
-            set -eu
-            chmod +x android/scripts/run-emulator-qa.sh android/scripts/check-elf-alignment.sh
-            RELEASE_APK="$(ls qa-apks/android/app/build/outputs/apk/release/*.apk | head -n 1)" \
-            DEBUG_APK="qa-apks/android/app/build/outputs/apk/debug/app-debug.apk" \
-            TEST_APK="qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" \
-            QA_OUT_DIR="qa-out-api${{ matrix.api-level }}" \
-            ./android/scripts/run-emulator-qa.sh
+            RELEASE_APK="$(ls qa-apks/android/app/build/outputs/apk/release/*.apk | head -n 1)" DEBUG_APK="qa-apks/android/app/build/outputs/apk/debug/app-debug.apk" TEST_APK="qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" QA_OUT_DIR="qa-out-api${{ matrix.api-level }}" bash android/scripts/run-emulator-qa.sh
 
       - name: Upload API ${{ matrix.api-level }} QA report and evidence
         if: always()
@@ -175,20 +170,10 @@ jobs:
           # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
           emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
           disable-animations: true
+          # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
+          # process, so call the bash script as a single line.
           script: |
-            # android-emulator-runner executes script with /usr/bin/sh (dash), so use POSIX sh syntax here.
-            set -eu
-            mkdir -p qa-out-ps16k
-            PAGE_SIZE="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
-            echo "PAGE_SIZE=${PAGE_SIZE}" | tee qa-out-ps16k/page-size.txt
-            if [ "$PAGE_SIZE" != "16384" ]; then
-              echo "FAIL: expected 16384-byte kernel page size on ps16k image, got '${PAGE_SIZE}'" >&2
-              exit 1
-            fi
-            adb install -r -g qa-apks/android/app/build/outputs/apk/debug/app-debug.apk
-            adb install -r -g qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-            adb shell am instrument -w -e class app.bastion.mobile.Phase0SpikeInstrumentedTest#uniffiBridgeAllCapabilitiesWork app.bastion.mobile.test/androidx.test.runner.AndroidJUnitRunner | tee qa-out-ps16k/uniffi-ps16k.log
-            grep -q "OK (" qa-out-ps16k/uniffi-ps16k.log
+            bash android/scripts/run-ps16k-smoke.sh
 
       - name: Upload 16 KB kernel smoke evidence
         if: always()
