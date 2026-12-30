@@ -758,7 +758,7 @@ if [[ "$always_on_ok" -eq 1 ]]; then
 elif [[ "$ao_booted" -eq 0 ]]; then
   record_result "always_on_vpn_lockdown" "fail" "Emulator did not complete reboot with boot_count advancing past ${ao_boot_before} for Always-on VPN startup." "logs/always-on-logcat.log"
 elif [[ "$os_started" -eq 0 ]]; then
-  record_result "always_on_vpn_lockdown" "fail" "Always-on VPN settings were loaded after reboot but BastionVpnService did not activate within 45s; see dumpsys vpn_management and logcat." "logs/always-on-vpn-management.log"
+  record_result "always_on_vpn_lockdown" "fail" "Always-on VPN settings were loaded after reboot but BastionVpnService did not activate or install uid 2000 tun0 routes within 65s; see logs/always-on-logcat.log, always-on-vpn-management.log, and always-on-connectivity.log." "logs/always-on-logcat.log"
 else
   record_result "always_on_vpn_lockdown" "fail" "Always-on VPN started but external uid 2000 sinkhole or stopped-VPN lockdown block check failed." "logs/always-on-logcat.log"
 fi
