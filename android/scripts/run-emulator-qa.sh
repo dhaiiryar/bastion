@@ -702,12 +702,14 @@ if wait_for_reboot "$ao_boot_before"; then
   ao_booted=1
 fi
 os_started=0
-if [[ "$ao_booted" -eq 1 ]] && wait_for_vpn_state up 45; then
+if [[ "$ao_booted" -eq 1 ]] && wait_for_vpn_state up 45 && wait_for_vpn_route_via_tun0 10.111.222.1 10 && wait_for_vpn_route_via_tun0 8.8.8.8 10; then
   os_started=1
 fi
 adb shell dumpsys connectivity >"$QA_OUT_DIR/logs/always-on-connectivity.log" 2>&1 || true
 adb shell dumpsys vpn_management >"$QA_OUT_DIR/logs/always-on-vpn-management.log" 2>&1 || true
 adb shell logcat -d | grep -E "BastionVpnService|SYSTEM_RESTART|always-on|lockdown|Vpn" >"$QA_OUT_DIR/logs/always-on-logcat.log" 2>&1 || true
+echo "uid2000_dns_route=$(adb shell ip route get 10.111.222.1 uid 2000 2>&1 | tr '\n' ' ')" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
+echo "uid2000_direct_route=$(adb shell ip route get 8.8.8.8 uid 2000 2>&1 | tr '\n' ' ')" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
 
 always_on_ok=0
 if [[ "$os_started" -eq 1 ]]; then
