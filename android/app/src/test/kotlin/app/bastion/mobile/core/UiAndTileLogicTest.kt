@@ -121,6 +121,34 @@ class UiAndTileLogicTest {
     }
 
     @Test
+    fun tileStateLogicReflectsStandaloneAppGuard() {
+        assertEquals(
+            TileDisplayState(active = true, subtitle = "Guarding"),
+            TileStateLogic.resolveDisplay(vpnRunning = false, transition = null, appGuardRunning = true),
+        )
+        val starting = TileTransition(targetRunning = true, errorBaseline = null, deadlineElapsedMs = 5_000L)
+        assertNull(
+            TileStateLogic.reconcileTransition(
+                starting,
+                vpnRunning = false,
+                lastError = null,
+                nowElapsedMs = 1_000L,
+                appGuardRunning = true,
+            ),
+        )
+        val stopping = TileTransition(targetRunning = false, errorBaseline = null, deadlineElapsedMs = 5_000L)
+        assertNotNull(
+            TileStateLogic.reconcileTransition(
+                stopping,
+                vpnRunning = false,
+                lastError = null,
+                nowElapsedMs = 1_000L,
+                appGuardRunning = true,
+            ),
+        )
+    }
+
+    @Test
     fun partitionAndMergeAppRulesPreserveNonAndroidRulesVerbatim() {
         val digest = "0".repeat(64)
         val input = listOf(

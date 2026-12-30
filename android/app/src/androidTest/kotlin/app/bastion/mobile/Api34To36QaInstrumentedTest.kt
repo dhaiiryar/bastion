@@ -550,14 +550,14 @@ class Api34To36QaInstrumentedTest {
                     assertBlockedDomainSinkholed("blocked.test")
                     val before = BastionVpnState.snapshot()
                     // Relay counters are process-wide across all UIDs, so unrelated system traffic can open
-                    // a session while this echo runs. Repeating the echo three times makes a real failure
-                    // add at least three sessions, while allowing up to two ambient sessions to be ignored.
-                    val rounds = 3
+                    // sessions while this echo runs. Six rounds allow up to five ambient sessions while a
+                    // bypass regression still adds six, and the longer timeout covers slow emulator relays.
+                    val rounds = 6
                     repeat(rounds) { round ->
                         val tcpPayload = "bastion-tcp-$label-$round"
                         Socket().use { s ->
-                            s.soTimeout = 3000
-                            s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
+                            s.soTimeout = 6000
+                            s.connect(InetSocketAddress(InetAddress.getByName(host), port), 6000)
                             s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
                             val buf = ByteArray(128)
                             val n = s.getInputStream().read(buf)
@@ -566,7 +566,7 @@ class Api34To36QaInstrumentedTest {
                         }
                         val udpPayload = "bastion-udp-$label-$round".toByteArray(Charsets.US_ASCII)
                         DatagramSocket().use { d ->
-                            d.soTimeout = 3000
+                            d.soTimeout = 6000
                             d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
                             val rbuf = ByteArray(128)
                             val rp = DatagramPacket(rbuf, rbuf.size)

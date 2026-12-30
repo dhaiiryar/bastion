@@ -117,6 +117,51 @@ class VpnStartupPolicyTest {
     }
 
     @Test
+    fun evaluateBootStartRoutesAppOnlyBlocksToAppGuardWithoutVpnOrAlerts() {
+        val appOnly = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = false,
+            hasVpnConsent = false,
+            otherVpnActive = true,
+            isPackageReplaced = false,
+            hasWebRules = false,
+            hasAppRules = true,
+        )
+        assertFalse(appOnly.startVpn)
+        assertTrue(appOnly.startAppEnforcement)
+        assertNull(appOnly.alertTitle)
+        assertNull(appOnly.failureMessage)
+        assertNull(appOnly.logReason)
+
+        val noRules = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = false,
+            hasVpnConsent = true,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+            hasWebRules = false,
+            hasAppRules = false,
+        )
+        assertFalse(noRules.startVpn)
+        assertFalse(noRules.startAppEnforcement)
+        assertNull(noRules.alertTitle)
+        assertNull(noRules.failureMessage)
+        assertNull(noRules.logReason)
+
+        val webAndApp = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = true,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+            hasWebRules = true,
+            hasAppRules = true,
+        )
+        assertTrue(webAndApp.startVpn)
+        assertFalse(webAndApp.startAppEnforcement)
+    }
+
+    @Test
     fun evaluateBootStartLeavesVpnOffQuietlyWhenNotDesired() {
         val appOnly = VpnStartupPolicy.evaluateBootStart(
             vpnDesiredEnabled = false,
@@ -129,6 +174,64 @@ class VpnStartupPolicyTest {
         assertTrue(appOnly.startAppEnforcement)
         assertNull(appOnly.alertTitle)
         assertNull(appOnly.failureMessage)
+    }
+
+    @Test
+    fun bootStartDefersVpnToOsAlwaysOnOnlyForOwnPackageOnBootWithWebRules() {
+        assertTrue(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = false,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "com.example.othervpn",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = null,
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = false,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = false,
+                hasWebRules = true,
+            ),
+        )
     }
 
     @Test

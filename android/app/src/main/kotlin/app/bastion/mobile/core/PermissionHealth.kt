@@ -276,7 +276,7 @@ object PermissionHealthInspector {
         }
 
         val issues = mutableListOf<HealthIssue>()
-        if (otherVpn) {
+        if (otherVpn && hasWebRules) {
             issues.add(
                 HealthIssue(
                     id = "vpn_conflict",
@@ -287,7 +287,7 @@ object PermissionHealthInspector {
                 ),
             )
         }
-        if (vpnRevokedReason != null && !bastionVpnRunning) {
+        if (vpnRevokedReason != null && !bastionVpnRunning && hasWebRules) {
             issues.add(
                 HealthIssue(
                     id = "vpn_revoked",
@@ -298,7 +298,7 @@ object PermissionHealthInspector {
                 ),
             )
         }
-        if (!vpnConsent && (hasWebRules || vpnDesiredEnabled)) {
+        if (!vpnConsent && hasWebRules) {
             issues.add(
                 HealthIssue(
                     id = "vpn_consent",

@@ -10,8 +10,12 @@ import android.os.Looper
 import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.ProtectionRoute
+import app.bastion.mobile.core.ProtectionRoutingPolicy
 import app.bastion.mobile.ui.MainActivity
+import kotlinx.coroutines.runBlocking
 
 internal data class TileDisplayState(
     val active: Boolean,
@@ -32,9 +36,10 @@ internal object TileStateLogic {
         vpnRunning: Boolean,
         lastError: String?,
         nowElapsedMs: Long,
+        appGuardRunning: Boolean = false,
     ): TileTransition? {
         if (transition == null) return null
-        if (vpnRunning == transition.targetRunning) return null
+        if ((vpnRunning || appGuardRunning) == transition.targetRunning) return null
         if (lastError != null && lastError != transition.errorBaseline) return null
         if (nowElapsedMs >= transition.deadlineElapsedMs) return null
         return transition
@@ -43,15 +48,16 @@ internal object TileStateLogic {
     fun resolveDisplay(
         vpnRunning: Boolean,
         transition: TileTransition?,
+        appGuardRunning: Boolean = false,
     ): TileDisplayState = when {
         transition?.targetRunning == true -> TileDisplayState(active = false, subtitle = "Starting...")
         transition?.targetRunning == false -> TileDisplayState(active = true, subtitle = "Stopping...")
-        vpnRunning -> TileDisplayState(active = true, subtitle = "Guarding")
+        vpnRunning || appGuardRunning -> TileDisplayState(active = true, subtitle = "Guarding")
         else -> TileDisplayState(active = false, subtitle = "Stopped")
     }
 }
 
-/** Quick Settings tile toggling Bastion's local VPN enforcement cleanly. */
+/** Quick Settings tile toggling Bastion's local VPN or app-only guard cleanly. */
 class BastionTileService : TileService() {
     companion object {
         private const val POLL_INTERVAL_MS = 150L
@@ -114,12 +120,14 @@ class BastionTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val now = SystemClock.elapsedRealtime()
-        val running = BastionVpnState.running.get()
+        val vpnRunning = BastionVpnState.running.get()
+        val guardRunning = BastionEnforcementService.running.get()
         val activeTransition = TileStateLogic.reconcileTransition(
             transition = pendingTransition,
-            vpnRunning = running,
+            vpnRunning = vpnRunning,
             lastError = BastionVpnState.lastError.get(),
             nowElapsedMs = now,
+            appGuardRunning = guardRunning,
         )
         pendingTransition = activeTransition
         // Ignore duplicate taps while a start/stop transition is already in flight so a second
@@ -129,7 +137,7 @@ class BastionTileService : TileService() {
             return
         }
 
-        if (running) {
+        if (vpnRunning) {
             pendingTransition = TileTransition(
                 targetRunning = false,
                 errorBaseline = BastionVpnState.lastError.get(),
@@ -137,23 +145,121 @@ class BastionTileService : TileService() {
             )
             startService(Intent(this, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP })
             schedulePoll()
-        } else if (PermissionHealthInspector.isOtherVpnActive(this, false)) {
-            // Opening the dashboard shows the conflict warning; the user must explicitly choose to switch.
-            openMainActivity(promptVpn = false)
-        } else if (!PermissionHealthInspector.hasVpnConsent(this)) {
-            openMainActivity(promptVpn = true)
+        } else if (guardRunning) {
+            pendingTransition = TileTransition(
+                targetRunning = false,
+                errorBaseline = BastionVpnState.lastError.get(),
+                deadlineElapsedMs = now + TileStateLogic.TRANSITION_TIMEOUT_MS,
+            )
+            stopAppGuardFromTile()
+            schedulePoll()
         } else {
             pendingTransition = TileTransition(
                 targetRunning = true,
                 errorBaseline = BastionVpnState.lastError.get(),
                 deadlineElapsedMs = now + TileStateLogic.TRANSITION_TIMEOUT_MS,
             )
-            startForegroundService(
-                Intent(this, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_START },
-            )
+            routeStartFromTile()
             schedulePoll()
         }
         syncTile()
+    }
+
+    private fun routeStartFromTile() {
+        val transition = pendingTransition ?: return
+        Thread {
+            val app = applicationContext as BastionApplication
+            val bundle = try {
+                runBlocking { app.repository.loadRuntimeBundle() }
+            } catch (_: Throwable) {
+                null
+            }
+            mainHandler.post {
+                if (pendingTransition !== transition) return@post
+                if (bundle == null) {
+                    pendingTransition = null
+                    syncTile()
+                    return@post
+                }
+                when (ProtectionRoutingPolicy.routeFor(bundle.hasWebRules, bundle.hasAppRules)) {
+                    ProtectionRoute.VPN -> {
+                        if (PermissionHealthInspector.isOtherVpnActive(this, false)) {
+                            // Opening the dashboard shows the conflict warning; the user must explicitly choose to switch.
+                            pendingTransition = null
+                            openMainActivity(promptVpn = false)
+                        } else if (!PermissionHealthInspector.hasVpnConsent(this)) {
+                            pendingTransition = null
+                            openMainActivity(promptVpn = true)
+                        } else {
+                            try {
+                                startForegroundService(
+                                    Intent(this, BastionVpnService::class.java).apply {
+                                        action = BastionVpnService.ACTION_START
+                                    },
+                                )
+                            } catch (_: Throwable) {
+                                pendingTransition = null
+                            }
+                        }
+                        syncTile()
+                    }
+                    ProtectionRoute.APP_GUARD -> {
+                        Thread {
+                            try {
+                                runBlocking {
+                                    app.repository.updatePreferences {
+                                        it.copy(vpnDesiredEnabled = false, appBlockingDesiredEnabled = true)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                            mainHandler.post {
+                                if (pendingTransition === transition) {
+                                    try {
+                                        startForegroundService(
+                                            Intent(this, BastionEnforcementService::class.java).apply {
+                                                action = BastionEnforcementService.ACTION_START
+                                            },
+                                        )
+                                    } catch (_: Throwable) {
+                                        pendingTransition = null
+                                    }
+                                    syncTile()
+                                }
+                            }
+                        }.start()
+                    }
+                    ProtectionRoute.NONE -> {
+                        pendingTransition = null
+                        openMainActivity(promptVpn = false)
+                        syncTile()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun stopAppGuardFromTile() {
+        val app = applicationContext as BastionApplication
+        Thread {
+            try {
+                runBlocking {
+                    app.repository.updatePreferences { it.copy(appBlockingDesiredEnabled = false) }
+                }
+            } catch (_: Throwable) {
+            }
+            mainHandler.post {
+                try {
+                    startService(
+                        Intent(this, BastionEnforcementService::class.java).apply {
+                            action = BastionEnforcementService.ACTION_STOP
+                        },
+                    )
+                } catch (_: Throwable) {
+                }
+                syncTile()
+            }
+        }.start()
     }
 
     private fun schedulePoll() {
@@ -188,14 +294,20 @@ class BastionTileService : TileService() {
 
     private fun syncTile() {
         val tile = qsTile ?: return
-        val running = BastionVpnState.running.get()
+        val vpnRunning = BastionVpnState.running.get()
+        val guardRunning = BastionEnforcementService.running.get()
         pendingTransition = TileStateLogic.reconcileTransition(
             transition = pendingTransition,
-            vpnRunning = running,
+            vpnRunning = vpnRunning,
             lastError = BastionVpnState.lastError.get(),
             nowElapsedMs = SystemClock.elapsedRealtime(),
+            appGuardRunning = guardRunning,
         )
-        val display = TileStateLogic.resolveDisplay(vpnRunning = running, transition = pendingTransition)
+        val display = TileStateLogic.resolveDisplay(
+            vpnRunning = vpnRunning,
+            transition = pendingTransition,
+            appGuardRunning = guardRunning,
+        )
         tile.state = if (display.active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Bastion"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

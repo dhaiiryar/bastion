@@ -90,7 +90,7 @@ fun DashboardScreen(
         else -> Quad(
             "Standby",
             "Protection is stopped",
-            "Start local VPN protection to enforce website rules and DoT/DoH filtering.",
+            "Start protection to enforce your website and app rules.",
             p.idle,
         )
     }
