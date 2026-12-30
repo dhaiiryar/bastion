@@ -15,6 +15,7 @@ import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.SettingsHelpCatalog
+import app.bastion.mobile.core.SettingsHelpPlacement
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.ui.components.SETTINGS_INFO_TAG_PREFIX
@@ -71,26 +72,45 @@ class NonTechnicalSettingsInstrumentedTest {
         composeRule.onNodeWithText("Theme").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Remind me before a block starts").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Block apps automatically").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Back up and restore blocks").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Back up blocks").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Restore blocks").performScrollTo().assertIsDisplayed()
+        SettingsHelpCatalog.all.filter { it.placement == SettingsHelpPlacement.MAIN }.forEach { help ->
+            composeRule.onNodeWithTag("${SETTINGS_INFO_TAG_PREFIX}${help.id}").assertExists()
+        }
 
         // Complicated sections are hidden until Advanced settings is opened.
-        composeRule.onNodeWithText("Backup and transfer").assertDoesNotExist()
-        composeRule.onNodeWithText("Privacy and recovery").assertDoesNotExist()
+        composeRule.onNodeWithText("Network and VPN").assertDoesNotExist()
+        composeRule.onNodeWithText("Firefox on this phone").assertDoesNotExist()
+        composeRule.onNodeWithText("Sync with another computer").assertDoesNotExist()
+        composeRule.onNodeWithText("Check a site or app").assertDoesNotExist()
+        composeRule.onNodeWithText("Diagnostics").assertDoesNotExist()
+        composeRule.onNodeWithText("Limits and recovery").assertDoesNotExist()
 
         composeRule.onNodeWithTag("${SETTINGS_INFO_TAG_PREFIX}theme").performScrollTo().performClick()
         composeRule.onNodeWithText(SettingsHelpCatalog.THEME.explanation).assertIsDisplayed()
         composeRule.onNodeWithText("Got it").performClick()
         composeRule.onNodeWithText(SettingsHelpCatalog.THEME.explanation).assertDoesNotExist()
 
-        composeRule.onNodeWithTag(ADVANCED_SETTINGS_TOGGLE_TAG).performScrollTo().performClick()
-        composeRule.onNodeWithText("Backup and transfer").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Save to file").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Load from file").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("${SETTINGS_INFO_TAG_PREFIX}backup_transfer").performScrollTo().performClick()
         composeRule.onNodeWithText(SettingsHelpCatalog.BACKUP_TRANSFER.explanation).assertIsDisplayed()
         composeRule.onNodeWithText("Got it").performClick()
 
         composeRule.onNodeWithTag(ADVANCED_SETTINGS_TOGGLE_TAG).performScrollTo().performClick()
-        composeRule.onNodeWithText("Backup and transfer").assertDoesNotExist()
+        composeRule.onNodeWithText("Network and VPN").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Firefox on this phone").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Sync with another computer").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Check a site or app").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Diagnostics").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Limits and recovery").performScrollTo().assertIsDisplayed()
+        SettingsHelpCatalog.all.filter { it.placement == SettingsHelpPlacement.ADVANCED }.forEach { help ->
+            composeRule.onNodeWithTag("${SETTINGS_INFO_TAG_PREFIX}${help.id}").assertExists()
+        }
+        composeRule.onNodeWithText("Back up and restore blocks").performScrollTo().assertIsDisplayed()
+
+        composeRule.onNodeWithTag(ADVANCED_SETTINGS_TOGGLE_TAG).performScrollTo().performClick()
+        composeRule.onNodeWithText("Network and VPN").assertDoesNotExist()
+        composeRule.onNodeWithText("Back up and restore blocks").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -129,7 +149,7 @@ class NonTechnicalSettingsInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("Edit").performScrollTo().performClick()
+        composeRule.onNodeWithText("Social").performScrollTo().performClick()
         composeRule.onNodeWithText("Save block").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithText("Allow Usage access").fetchSemanticsNodes().isNotEmpty()

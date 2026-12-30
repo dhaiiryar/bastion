@@ -165,23 +165,28 @@ class Api34To36QaInstrumentedTest {
     }
 
     @Test
-    fun privateSpaceIsolationNoticesAreVisibleOnDashboardAndDisclosure() {
+    fun privateSpaceIsolationNoticeIsVisibleInAdvancedDiagnosticsAndDisclosure() {
         ActivityScenario.launch(MainActivity::class.java).use {
             composeRule.waitUntil(timeoutMillis = 8_000L) {
-                composeRule.onAllNodesWithText(DASHBOARD_ISOLATION_NOTICE).fetchSemanticsNodes().isNotEmpty()
+                composeRule.onAllNodesWithText("Protection is off").fetchSemanticsNodes().isNotEmpty()
             }
-            composeRule.onNodeWithText(DASHBOARD_ISOLATION_NOTICE).performScrollTo().assertIsDisplayed()
+            assertTrue(
+                "Home should stay plain and leave the Private Space notice under Advanced",
+                composeRule.onAllNodesWithText(DASHBOARD_ISOLATION_NOTICE).fetchSemanticsNodes().isEmpty(),
+            )
 
             composeRule.onNodeWithText("Settings").performClick()
             composeRule.waitUntil(timeoutMillis = 8_000L) {
                 composeRule.onAllNodesWithText("Advanced settings").fetchSemanticsNodes().isNotEmpty()
             }
+            composeRule.onNodeWithText("Back up blocks").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Restore blocks").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag(ADVANCED_SETTINGS_TOGGLE_TAG).performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 8_000L) {
-                composeRule.onAllNodesWithText("Backup and transfer").fetchSemanticsNodes().isNotEmpty()
+                composeRule.onAllNodesWithText("Network and VPN").fetchSemanticsNodes().isNotEmpty()
             }
-            composeRule.onNodeWithText("Save to file").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("Load from file").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Diagnostics").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText(DASHBOARD_ISOLATION_NOTICE).performScrollTo().assertIsDisplayed()
 
             // Open the actual AccessibilityDisclosureDialog UI and assert the Private Space notice renders.
             val triggerText = if (composeRule.onAllNodesWithText("Review disclosure").fetchSemanticsNodes().isNotEmpty()) {

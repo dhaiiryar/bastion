@@ -16,21 +16,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.BlockScreenCopy
 import app.bastion.mobile.core.BlockedAlertCoordinator
+import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.blockCauseFromWire
 import app.bastion.mobile.service.BastionAccessibilityService
 import app.bastion.mobile.service.NotificationHelper
 import app.bastion.mobile.ui.components.BastionEmblem
@@ -40,6 +44,7 @@ import app.bastion.mobile.ui.theme.BastionTheme
 import app.bastion.mobile.ui.theme.BastionThemePreset
 import app.bastion.mobile.ui.theme.BastionUiScale
 import app.bastion.mobile.ui.theme.LocalBastionPalette
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -50,6 +55,10 @@ class BlockedAppActivity : ComponentActivity() {
         const val EXTRA_APP_LABEL = "blocked_app_label"
         const val EXTRA_BLOCK_NAMES = "blocked_block_names"
         const val EXTRA_BLOCK_REASON = "blocked_reason"
+        const val EXTRA_BLOCK_CAUSE = "blocked_cause"
+        const val EXTRA_ALLOWANCE_LIMIT_SECS = "blocked_allowance_limit_secs"
+        const val EXTRA_REFILL_KIND = "blocked_refill_kind"
+        const val EXTRA_REFILL_WINDOW_SECS = "blocked_refill_window_secs"
 
         private val showing = AtomicBoolean(false)
         private val showingPackage = AtomicReference<String?>(null)
@@ -63,7 +72,10 @@ class BlockedAppActivity : ComponentActivity() {
     private val pkgState = mutableStateOf("Unknown app")
     private val labelState = mutableStateOf("Unknown app")
     private val blockNamesState = mutableStateOf<List<String>>(emptyList())
-    private val reasonState = mutableStateOf<String?>(null)
+    private val causeState = mutableStateOf("schedule")
+    private val allowanceLimitState = mutableStateOf<Long?>(null)
+    private val refillKindState = mutableStateOf<String?>(null)
+    private val refillWindowState = mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,6 +91,7 @@ class BlockedAppActivity : ComponentActivity() {
 
         setContent {
             val app = application as BastionApplication
+            val scope = rememberCoroutineScope()
             var theme by remember { mutableStateOf(BastionThemePreset.OBSIDIAN_EMBER) }
             var scale by remember { mutableStateOf(BastionUiScale.DEFAULT) }
             LaunchedEffect(Unit) {
@@ -86,10 +99,32 @@ class BlockedAppActivity : ComponentActivity() {
                 theme = BastionThemePreset.fromId(prefs.themeId)
                 scale = BastionUiScale.fromId(prefs.uiScaleId)
             }
-            val pkg = pkgState.value
             val label = labelState.value
             val blockNames = blockNamesState.value
-            val reason = reasonState.value
+            val cause = blockCauseFromWire(causeState.value)
+            var matchedBlocks by remember { mutableStateOf<List<ManagedBlock>>(emptyList()) }
+
+            LaunchedEffect(blockNames) {
+                matchedBlocks = runCatching {
+                    app.repository.loadRuntimeBundle().managedBlocks.filter { it.name in blockNames }
+                }.getOrDefault(emptyList())
+            }
+
+            val primary = matchedBlocks.firstOrNull()
+            val allowanceLimitSecs = allowanceLimitState.value ?: primary?.allowance?.limitSecs
+            val refillKind = refillKindState.value
+                ?: primary?.block?.settings?.allowance?.refillPeriod?.kind
+            val refillWindowSecs = refillWindowState.value
+                ?: primary?.block?.settings?.allowance?.refillPeriod?.windowSecs
+            val schedule = primary?.block?.settings?.schedule
+            val bodyLines = BlockScreenCopy.lines(
+                cause = cause,
+                blockNames = blockNames,
+                allowanceLimitSecs = allowanceLimitSecs,
+                refillKind = refillKind,
+                windowSecs = refillWindowSecs,
+                schedule = schedule,
+            )
 
             BastionTheme(preset = theme, uiScale = scale) {
                 val p = LocalBastionPalette.current
@@ -107,43 +142,23 @@ class BlockedAppActivity : ComponentActivity() {
                     PillBadge(text = "Blocked", color = p.danger)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = if (reason != null) "Blocked page in $label" else "$label is blocked right now",
+                        text = BlockScreenCopy.heading(label, cause),
                         color = p.textPrimary,
-                        fontSize = 22.sp,
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
                     )
-                    if (reason != null) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = reason,
-                            color = p.textSecondary,
-                            fontSize = 14.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = pkg,
-                        color = p.textMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
                     Spacer(modifier = Modifier.height(20.dp))
-                    if (blockNames.isNotEmpty()) {
+                    if (bodyLines.isNotEmpty()) {
                         SurfaceCard {
-                            Text(text = "Enforced by", color = p.textMuted, fontSize = 12.sp)
-                            Text(
-                                text = blockNames.joinToString(", "),
-                                color = p.textPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "Close this screen to return home. You can adjust unlocked blocks inside Bastion.",
-                                color = p.textSecondary,
-                                fontSize = 13.sp,
-                            )
+                            bodyLines.forEachIndexed { index, line ->
+                                Text(
+                                    text = line,
+                                    color = if (index == 0) p.textPrimary else p.textSecondary,
+                                    fontSize = if (index == 0) 15.sp else 13.sp,
+                                    fontWeight = if (index == 0) FontWeight.Medium else FontWeight.Normal,
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(24.dp))
                     }
@@ -156,6 +171,34 @@ class BlockedAppActivity : ComponentActivity() {
                         ),
                     ) {
                         Text("Back to home")
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val target = runCatching {
+                                    app.repository.loadRuntimeBundle().managedBlocks
+                                        .firstOrNull { it.name in blockNames }
+                                }.getOrNull()
+                                val editIntent = Intent(this@BlockedAppActivity, MainActivity::class.java).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                    putExtra(
+                                        MainActivity.EXTRA_EDIT_BLOCK_ID,
+                                        target?.id ?: blockNames.firstOrNull() ?: "__missing__",
+                                    )
+                                }
+                                try {
+                                    startActivity(editIntent)
+                                } catch (_: Throwable) {
+                                }
+                                finish()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Change this block")
                     }
                 }
             }
@@ -196,11 +239,13 @@ class BlockedAppActivity : ComponentActivity() {
         val label = intent?.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() } ?: pkg
         val blockNames = intent?.getStringArrayListExtra(EXTRA_BLOCK_NAMES)?.filter { it.isNotBlank() }
             ?: emptyList()
-        val reason = intent?.getStringExtra(EXTRA_BLOCK_REASON)?.takeIf { it.isNotBlank() }
         pkgState.value = pkg
         labelState.value = label
         blockNamesState.value = blockNames
-        reasonState.value = reason
+        causeState.value = intent?.getStringExtra(EXTRA_BLOCK_CAUSE) ?: "schedule"
+        allowanceLimitState.value = intent?.getLongExtra(EXTRA_ALLOWANCE_LIMIT_SECS, -1L)?.takeIf { it > 0L }
+        refillKindState.value = intent?.getStringExtra(EXTRA_REFILL_KIND)?.takeIf { it.isNotBlank() }
+        refillWindowState.value = intent?.getLongExtra(EXTRA_REFILL_WINDOW_SECS, -1L)?.takeIf { it > 0L }
         if (showing.get()) {
             showingPackage.set(pkg)
         }

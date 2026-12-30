@@ -151,7 +151,7 @@ class VpnDisclosureInstrumentedTest {
                 }
                 assertEquals(0, prepareCalls.get())
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
+                    composeRule.onAllNodesWithText("Protection is off").fetchSemanticsNodes().isNotEmpty()
                 }
 
                 // Overview Start protection opens disclosure; canceling must not invoke prepare().
@@ -273,7 +273,7 @@ class VpnDisclosureInstrumentedTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
+                    composeRule.onAllNodesWithText("Protection is off").fetchSemanticsNodes().isNotEmpty()
                 }
                 assertFalse(BastionVpnState.running.get())
                 assertTrue(

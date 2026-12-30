@@ -12,6 +12,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.BlockedAlertCoordinator
+import app.bastion.mobile.core.blockCauseForMatched
+import app.bastion.mobile.core.blockCauseWire
 import app.bastion.mobile.core.BlockedAppPresenter
 import app.bastion.mobile.core.BlockedAppRequest
 import app.bastion.mobile.core.PermissionHealthInspector
@@ -236,6 +238,9 @@ object EnforcementCoordinator {
                         packageName = fgPkg,
                         appLabel = appLabel,
                         blockNames = match.matchedBlockNames,
+                        cause = blockCauseWire(
+                            blockCauseForMatched(match.matchedBlockNames, updatedBundle.managedBlocks),
+                        ),
                     ),
                 )
             } else if (!match.blocked) {
@@ -253,6 +258,7 @@ object EnforcementCoordinator {
                     packageName = req.packageName,
                     label = req.appLabel,
                     blockNames = req.blockNames,
+                    cause = req.cause,
                 )
             },
             showDirect = { req ->
@@ -285,6 +291,7 @@ object EnforcementCoordinator {
                 BlockedAppActivity.EXTRA_BLOCK_NAMES,
                 ArrayList(request.blockNames),
             )
+            putExtra(BlockedAppActivity.EXTRA_BLOCK_CAUSE, request.cause)
         }
 
     private fun postBlockedAppFallbackNotification(app: BastionApplication, request: BlockedAppRequest) {

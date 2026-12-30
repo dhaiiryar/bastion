@@ -63,7 +63,7 @@ fun DeviceOwnerSection(
     val scope = rememberCoroutineScope()
     val backend = remember { DeviceOwnerBackendFactory.get() }
 
-    SectionLabelWithInfo("Managed phone control (optional)", SettingsHelpCatalog.DEVICE_OWNER)
+    SectionLabelWithInfo("Managed phone (optional)", SettingsHelpCatalog.DEVICE_OWNER)
 
     if (!backend.flavorSupported) {
         SurfaceCard {
