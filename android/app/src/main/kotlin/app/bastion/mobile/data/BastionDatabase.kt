@@ -91,6 +91,16 @@ data class AppPreferencesEntity(
     val firefoxBridgeTokenHash: String? = null,
     val firefoxBridgePairedOrigin: String? = null,
     val firefoxBridgeLastHeartbeatAtSecs: Long? = null,
+    val deviceOwnerOptInEnabled: Boolean = false,
+    val deviceOwnerBlockUninstall: Boolean = false,
+    val deviceOwnerDisallowUninstallApps: Boolean = false,
+    val deviceOwnerDisallowSafeBoot: Boolean = false,
+    val deviceOwnerDisallowConfigDateTime: Boolean = false,
+    val deviceOwnerSuspendBlockedApps: Boolean = false,
+    val deviceOwnerAlwaysOnVpnLockdown: Boolean = false,
+    val deviceOwnerLockTaskEnabled: Boolean = false,
+    val deviceOwnerLockTaskAllowlistCsv: String = "",
+    val deviceOwnerSuspendedPackagesCsv: String = "",
 )
 
 @Dao
@@ -186,7 +196,7 @@ interface PreferencesDao {
         FiredAllowanceWarningEntity::class,
         AppPreferencesEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class BastionDatabase : RoomDatabase() {
@@ -221,15 +231,31 @@ abstract class BastionDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds opt-in Device Owner policy preferences and suspended-package tracking columns. */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerOptInEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerBlockUninstall INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerDisallowUninstallApps INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerDisallowSafeBoot INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerDisallowConfigDateTime INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerSuspendBlockedApps INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerAlwaysOnVpnLockdown INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerLockTaskEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerLockTaskAllowlistCsv TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE app_preferences ADD COLUMN deviceOwnerSuspendedPackagesCsv TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun create(context: Context): BastionDatabase =
             Room.databaseBuilder(context.applicationContext, BastionDatabase::class.java, DB_NAME)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .build()
 
         fun createInMemory(context: Context): BastionDatabase =
             Room.inMemoryDatabaseBuilder(context.applicationContext, BastionDatabase::class.java)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .allowMainThreadQueries()
                 .build()
     }

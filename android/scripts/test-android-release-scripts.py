@@ -19,6 +19,7 @@ CHECK_ELF = REPO_ROOT / "android/scripts/check-elf-alignment.sh"
 PREPARE_SIGNING = REPO_ROOT / "android/scripts/prepare-signing.sh"
 BUILD_NATIVE = REPO_ROOT / "android/scripts/build-native.sh"
 CHECK_FDROID = REPO_ROOT / "android/scripts/check-fdroid-metadata.py"
+CHECK_FLAVORS = REPO_ROOT / "android/scripts/check-flavor-manifests.py"
 
 
 def make_elf64_so(p_align: int) -> bytes:
@@ -450,9 +451,13 @@ class TestStaticRepoContracts(unittest.TestCase):
         self.assertNotIn('yes | "$SDK_ROOT', ci)
         self.assertIn('{ yes || true; } | "$SDK_ROOT', ci)
         self.assertIn("android:", ci)
-        self.assertIn("testDebugUnitTest", ci)
-        self.assertIn("lintDebug", ci)
-        self.assertIn("assembleRelease", ci)
+        self.assertIn("testStandardDebugUnitTest", ci)
+        self.assertIn("testDeviceOwnerDebugUnitTest", ci)
+        self.assertIn("lintStandardDebug", ci)
+        self.assertIn("lintDeviceOwnerDebug", ci)
+        self.assertIn("assembleStandardRelease", ci)
+        self.assertIn("assembleDeviceOwnerRelease", ci)
+        self.assertIn("check-flavor-manifests.py", ci)
         self.assertIn("check-elf-alignment.sh", ci)
         self.assertIn("build-native.sh", ci)
         self.assertIn("gradle/actions/setup-gradle", ci)
@@ -466,7 +471,9 @@ class TestStaticRepoContracts(unittest.TestCase):
         self.assertIn("fetch-depth: 0", release)
         self.assertIn("check-version.py", release)
         self.assertIn("build-android:", release)
-        self.assertIn("bundleRelease", release)
+        self.assertIn("bundleStandardRelease", release)
+        self.assertIn("assembleDeviceOwnerRelease", release)
+        self.assertIn("check-flavor-manifests.py", release)
         self.assertIn("prepare-signing.sh", release)
         self.assertIn("check-elf-alignment.sh", release)
         self.assertIn("dist/*.apk", release)
@@ -640,8 +647,8 @@ class TestFdroidMetadata(unittest.TestCase):
             recipe = root / "packaging/fdroid/app.bastion.mobile.yml"
             recipe.write_text(
                 recipe.read_text(encoding="utf-8").replace(
-                    "./gradlew --no-daemon :app:assembleRelease",
-                    "./gradlew --no-daemon --offline :app:assembleRelease",
+                    "./gradlew --no-daemon :app:assembleStandardRelease",
+                    "./gradlew --no-daemon --offline :app:assembleStandardRelease",
                 ),
                 encoding="utf-8",
             )
@@ -670,6 +677,39 @@ class TestFdroidMetadata(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("CARGO_NET_OFFLINE=true", proc.stderr)
+
+
+class TestFlavorManifestChecker(unittest.TestCase):
+    def test_manifest_isolation_text_checks(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("check_flavor_manifests", CHECK_FLAVORS)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.check_standard_text("package: app.bastion.mobile\n", "manifest clean", "resources clean", "std"), [])
+        bad_std = mod.check_standard_text(
+            "uses-permission: name='android.permission.BIND_DEVICE_ADMIN'",
+            "BastionDeviceAdminReceiver",
+            "resource 0x7f0c0001 xml/device_admin",
+            "std",
+        )
+        self.assertTrue(any("BIND_DEVICE_ADMIN" in e for e in bad_std))
+        self.assertTrue(any("BastionDeviceAdminReceiver" in e for e in bad_std))
+        self.assertTrue(any("xml/device_admin" in e for e in bad_std))
+
+        valid_do_manifest = "\n".join(
+            [
+                "android.permission.BIND_DEVICE_ADMIN",
+                "app.bastion.mobile.dpc.BastionDeviceAdminReceiver",
+                "android.app.action.GET_PROVISIONING_MODE",
+                "android.app.action.ADMIN_POLICY_COMPLIANCE",
+            ]
+        )
+        self.assertEqual(mod.check_device_owner_text("", valid_do_manifest, "resource 0x7f0c0001 xml/device_admin", "do"), [])
+        missing_do = mod.check_device_owner_text("", "android.permission.BIND_DEVICE_ADMIN", "", "do")
+        self.assertEqual(len(missing_do), 4)
 
 
 if __name__ == "__main__":

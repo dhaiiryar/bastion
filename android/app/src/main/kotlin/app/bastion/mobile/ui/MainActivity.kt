@@ -49,6 +49,7 @@ import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.VpnDisclosureGate
 import app.bastion.mobile.core.VpnDisclosureState
 import app.bastion.mobile.data.AppPreferencesEntity
+import app.bastion.mobile.dpc.DeviceOwnerBackendFactory
 import app.bastion.mobile.service.BastionEnforcementService
 import app.bastion.mobile.service.BastionFirefoxBridgeService
 import app.bastion.mobile.service.BastionFirefoxBridgeState
@@ -346,6 +347,21 @@ class MainActivity : ComponentActivity() {
                                     app.repository.applyImport(raw, mode, strategy)
                                 },
                                 onBlocksImported = { refreshToken += 1 },
+                                onUpdateDeviceOwnerPrefs = { transform ->
+                                    app.repository.updateDeviceOwnerPreferences(transform).also {
+                                        refreshToken += 1
+                                    }
+                                },
+                                onListEngagedLocks = { app.repository.listEngagedLocks() },
+                                onVerifyLockProof = { id, proof -> app.repository.verifyBlockLockProof(id, proof) },
+                                onGenerateChallenge = { len -> app.repository.generateChallenge(len) },
+                                onReleaseDeviceOwner = { verifiedIds, confirmed ->
+                                    app.repository.releaseDeviceOwner(verifiedIds, confirmed).also {
+                                        refreshToken += 1
+                                    }
+                                },
+                                onStartLockTask = { DeviceOwnerBackendFactory.get().startLockTaskIfAllowed(this@MainActivity) },
+                                onStopLockTask = { DeviceOwnerBackendFactory.get().stopLockTaskIfActive(this@MainActivity) },
                             )
                         }
                     }

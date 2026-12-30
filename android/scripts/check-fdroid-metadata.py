@@ -170,8 +170,8 @@ def check_fdroid_recipe(
         (rf'(?m)^\s*ndk:\s*"{re.escape(ndk_version)}"\s*$', f'ndk: "{ndk_version}"'),
         (r"(?m)^\s*subdir:\s*android\s*$", "subdir: android"),
         (
-            r"(?m)^\s*output:\s*app/build/outputs/apk/release/app-release-unsigned\.apk\s*$",
-            "output: app/build/outputs/apk/release/app-release-unsigned.apk",
+            r"(?m)^\s*output:\s*app/build/outputs/apk/standard/release/app-standard-release-unsigned\.apk\s*$",
+            "output: app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk",
         ),
         (rf"--default-toolchain\s+{re.escape(rust_channel)}\b", f"pinned Rust {rust_channel}"),
         (
@@ -186,8 +186,8 @@ def check_fdroid_recipe(
         (r"--remap-path-prefix=\$\{RUSTUP_HOME_DIR\}=/rustup", "RUSTUP_HOME path remap"),
         (r"--remap-path-prefix=\$\{RUSTC_SYSROOT\}=/rustc-sysroot", "rustc sysroot path remap"),
         (
-            r"\./gradlew\s+--no-daemon\s+:app:assembleRelease\s*$",
-            "Gradle wrapper assembleRelease",
+            r"\./gradlew\s+--no-daemon\s+:app:assembleStandardRelease\s*$",
+            "Gradle wrapper assembleStandardRelease",
         ),
         (r"build-native\.sh", "build-native.sh invocation"),
         (r"check-elf-alignment\.sh", "check-elf-alignment.sh verification"),

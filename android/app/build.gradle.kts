@@ -24,6 +24,20 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+
+    productFlavors {
+        create("standard") {
+            dimension = "distribution"
+            isDefault = true
+            buildConfigField("boolean", "DEVICE_OWNER_SUPPORTED", "false")
+        }
+        create("deviceOwner") {
+            dimension = "distribution"
+            buildConfigField("boolean", "DEVICE_OWNER_SUPPORTED", "true")
+        }
+    }
+
     signingConfigs {
         val keystorePath = System.getenv("BASTION_KEYSTORE_PATH")
         if (!keystorePath.isNullOrBlank()) {

@@ -8,6 +8,7 @@ import app.bastion.mobile.core.ClockSource
 import app.bastion.mobile.core.PersistedClockAnchor
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
+import app.bastion.mobile.dpc.DeviceOwnerBackendFactory
 import app.bastion.mobile.service.BastionAccessibilityService
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.NotificationHelper
@@ -48,6 +49,14 @@ class BastionApplication : Application() {
             onPolicyChanged = {
                 BastionVpnService.notifyPolicyChanged()
                 BastionAccessibilityService.notifyPolicyChanged()
+                if (DeviceOwnerBackendFactory.get().flavorSupported) {
+                    appScope.launch {
+                        try {
+                            repository.syncDeviceOwnerPolicies(clearPreviousWhenInactive = false)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
             },
         )
         appScope.launch {

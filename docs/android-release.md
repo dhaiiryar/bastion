@@ -27,8 +27,11 @@ Build the Rust native libraries and UniFFI Kotlin bindings (requires `cargo-ndk`
 Run Android unit tests, lint, and an unsigned release APK build (requires JDK 17 and Android SDK):
 
 ```bash
-(cd android && ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease)
-./android/scripts/check-elf-alignment.sh android/app/build/outputs/apk/release/*.apk android/app/src/main/jniLibs
+(cd android && ./gradlew --no-daemon :app:testStandardDebugUnitTest :app:testDeviceOwnerDebugUnitTest :app:lintStandardDebug :app:lintDeviceOwnerDebug :app:assembleStandardRelease :app:assembleDeviceOwnerRelease)
+./android/scripts/check-elf-alignment.sh android/app/build/outputs/apk/standard/release/*.apk android/app/build/outputs/apk/deviceOwner/release/*.apk android/app/src/main/jniLibs
+python3 android/scripts/check-flavor-manifests.py \
+  --standard-apk android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk \
+  --device-owner-apk android/app/build/outputs/apk/deviceOwner/release/app-deviceOwner-release-unsigned.apk
 ```
 
 Run the self-contained Python test suite for Android version validation, ELF alignment checking, signing-secret handling, `build-native.sh` flag remapping, and workflow contracts (no JDK or NDK required):
@@ -105,7 +108,8 @@ Before pushing a release tag `vX.Y.Z`:
    - Increment `versionCode` to an integer strictly greater than the latest prior `v*.*.*` tag that contains `android/app/build.gradle.kts`.
 3. Confirm the release helper tests and Android CI job are green on the release commit:
    - `python3 android/scripts/test-android-release-scripts.py` passes.
-   - `:app:testDebugUnitTest`, `:app:lintDebug`, and `:app:assembleRelease` pass.
+   - `:app:testStandardDebugUnitTest`, `:app:testDeviceOwnerDebugUnitTest`, `:app:lintStandardDebug`, `:app:lintDeviceOwnerDebug`, `:app:assembleStandardRelease`, and `:app:assembleDeviceOwnerRelease` pass.
+   - `check-flavor-manifests.py` confirms the `standard` APK omits `BIND_DEVICE_ADMIN` and DPC components while the `deviceOwner` APK includes them.
    - `check-elf-alignment.sh` confirms `>= 0x4000` (16 KB) `PT_LOAD` alignment on every `.so` inside the release APK.
    - If the pinned NDK ever produces a library below 16 KB alignment, stop the release and do not merge or tag until fixed.
 4. Confirm the four `BASTION_KEYSTORE_*` / `BASTION_KEY_*` secrets are configured if publishing a signed release; otherwise expect `-unsigned.apk` and `-unsigned.aab` verification outputs.

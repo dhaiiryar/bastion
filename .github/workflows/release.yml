@@ -377,7 +377,7 @@ jobs:
           BASTION_KEY_PASSWORD: ${{ secrets.BASTION_KEY_PASSWORD }}
         run: ./android/scripts/prepare-signing.sh --out-dir "$RUNNER_TEMP/android-signing"
 
-      - name: Run unit tests, lint, and build signed release APK and AAB
+      - name: Run unit tests, lint, and build signed release APKs and AAB
         if: steps.signing.outputs.signed == 'true'
         working-directory: android
         env:
@@ -385,14 +385,14 @@ jobs:
           BASTION_KEYSTORE_PASSWORD: ${{ secrets.BASTION_KEYSTORE_PASSWORD }}
           BASTION_KEY_ALIAS: ${{ secrets.BASTION_KEY_ALIAS }}
           BASTION_KEY_PASSWORD: ${{ secrets.BASTION_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:bundleRelease
+        run: ./gradlew --no-daemon :app:testStandardDebugUnitTest :app:testDeviceOwnerDebugUnitTest :app:lintStandardDebug :app:lintDeviceOwnerDebug :app:assembleStandardRelease :app:bundleStandardRelease :app:assembleDeviceOwnerRelease
 
-      - name: Run unit tests, lint, and build unsigned verification APK and AAB
+      - name: Run unit tests, lint, and build unsigned verification APKs and AAB
         if: steps.signing.outputs.signed != 'true'
         working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:bundleRelease
+        run: ./gradlew --no-daemon :app:testStandardDebugUnitTest :app:testDeviceOwnerDebugUnitTest :app:lintStandardDebug :app:lintDeviceOwnerDebug :app:assembleStandardRelease :app:bundleStandardRelease :app:assembleDeviceOwnerRelease
 
-      - name: Verify signatures, 16 KB alignment, and stage Android artifacts
+      - name: Verify signatures, 16 KB alignment, manifest isolation, and stage Android artifacts
         shell: bash
         run: |
           set -euo pipefail
@@ -400,35 +400,46 @@ jobs:
           OUT_DIR="${PWD}/release-assets"
           mkdir -p "$OUT_DIR"
           shopt -s nullglob
-          apks=(android/app/build/outputs/apk/release/*.apk)
-          aabs=(android/app/build/outputs/bundle/release/*.aab)
-          if [[ ${#apks[@]} -ne 1 ]]; then
-            echo "FAIL: expected exactly 1 release APK, found ${#apks[@]}" >&2
+          std_apks=(android/app/build/outputs/apk/standard/release/*.apk)
+          do_apks=(android/app/build/outputs/apk/deviceOwner/release/*.apk)
+          aabs=(android/app/build/outputs/bundle/standardRelease/*.aab)
+          if [[ ${#std_apks[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 standard release APK, found ${#std_apks[@]}" >&2
+            exit 1
+          fi
+          if [[ ${#do_apks[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 deviceOwner release APK, found ${#do_apks[@]}" >&2
             exit 1
           fi
           if [[ ${#aabs[@]} -ne 1 ]]; then
-            echo "FAIL: expected exactly 1 release AAB, found ${#aabs[@]}" >&2
+            echo "FAIL: expected exactly 1 standard release AAB, found ${#aabs[@]}" >&2
             exit 1
           fi
-          ./android/scripts/check-elf-alignment.sh "${apks[0]}" android/app/src/main/jniLibs
+          ./android/scripts/check-elf-alignment.sh "${std_apks[0]}" "${do_apks[0]}" android/app/src/main/jniLibs
+          python3 android/scripts/check-flavor-manifests.py \
+            --standard-apk "${std_apks[0]}" \
+            --device-owner-apk "${do_apks[0]}"
           if [[ "${{ steps.signing.outputs.signed }}" == "true" ]]; then
             APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -n 1)"
             if [[ -z "$APKSIGNER" ]]; then
               echo "FAIL: apksigner not found under ${ANDROID_HOME}/build-tools" >&2
               exit 1
             fi
-            "$APKSIGNER" verify --verbose "${apks[0]}"
+            "$APKSIGNER" verify --verbose "${std_apks[0]}"
+            "$APKSIGNER" verify --verbose "${do_apks[0]}"
             AAB_VERIFY="$(jarsigner -verify "${aabs[0]}")"
             echo "$AAB_VERIFY"
             if echo "$AAB_VERIFY" | grep -q "jar is unsigned" || ! echo "$AAB_VERIFY" | grep -q "jar verified"; then
               echo "FAIL: AAB signature verification failed for ${aabs[0]}" >&2
               exit 1
             fi
-            cp "${apks[0]}" "${OUT_DIR}/bastion-android-v${VER}.apk"
+            cp "${std_apks[0]}" "${OUT_DIR}/bastion-android-v${VER}.apk"
+            cp "${do_apks[0]}" "${OUT_DIR}/bastion-android-v${VER}-device-owner.apk"
             cp "${aabs[0]}" "${OUT_DIR}/bastion-android-v${VER}.aab"
           else
             echo "No signing secrets configured; staging unsigned verification artifacts."
-            cp "${apks[0]}" "${OUT_DIR}/bastion-android-v${VER}-unsigned.apk"
+            cp "${std_apks[0]}" "${OUT_DIR}/bastion-android-v${VER}-unsigned.apk"
+            cp "${do_apks[0]}" "${OUT_DIR}/bastion-android-v${VER}-device-owner-unsigned.apk"
             cp "${aabs[0]}" "${OUT_DIR}/bastion-android-v${VER}-unsigned.aab"
           fi
 

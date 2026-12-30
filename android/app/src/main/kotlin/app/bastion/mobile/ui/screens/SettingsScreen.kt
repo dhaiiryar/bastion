@@ -59,9 +59,14 @@ import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
 import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.RestrictedSettingsStatus
+import app.bastion.mobile.core.deviceowner.DeviceOwnerApplyResult
+import app.bastion.mobile.core.deviceowner.DeviceOwnerReleaseResult
+import app.bastion.mobile.core.deviceowner.EscapeHatchDecision
+import app.bastion.mobile.core.deviceowner.LockEngagement
 import app.bastion.mobile.core.pluralize
 import app.bastion.mobile.data.AppPreferencesEntity
 import app.bastion.mobile.service.FirefoxBridgeRuntimeSnapshot
+import app.bastion.mobile.ui.components.DeviceOwnerSection
 import app.bastion.mobile.ui.components.MetricPair
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
@@ -116,6 +121,19 @@ fun SettingsScreen(
         Result.failure(UnsupportedOperationException("Import is unavailable."))
     },
     onBlocksImported: () -> Unit = {},
+    onUpdateDeviceOwnerPrefs: suspend ((AppPreferencesEntity) -> AppPreferencesEntity) -> DeviceOwnerApplyResult = {
+        DeviceOwnerApplyResult(false, false, emptySet(), emptyList())
+    },
+    onListEngagedLocks: suspend () -> List<LockEngagement> = { emptyList() },
+    onVerifyLockProof: suspend (String, FfiProof) -> Result<Boolean> = { _, _ -> Result.success(false) },
+    onGenerateChallenge: (Int) -> String = { "" },
+    onReleaseDeviceOwner: suspend (Set<String>, Boolean) -> DeviceOwnerReleaseResult = { _, _ ->
+        DeviceOwnerReleaseResult.Blocked(EscapeHatchDecision.Unavailable("Device Owner is unavailable."))
+    },
+    onStartLockTask: () -> Result<Unit> = {
+        Result.failure(UnsupportedOperationException("LockTask is unavailable."))
+    },
+    onStopLockTask: () -> Result<Unit> = { Result.success(Unit) },
 ) {
     val p = LocalBastionPalette.current
     val context = LocalContext.current
@@ -990,6 +1008,17 @@ fun SettingsScreen(
                 )
             }
         }
+
+        DeviceOwnerSection(
+            prefs = prefs,
+            onUpdateDeviceOwnerPrefs = onUpdateDeviceOwnerPrefs,
+            onListEngagedLocks = onListEngagedLocks,
+            onVerifyLockProof = onVerifyLockProof,
+            onGenerateChallenge = onGenerateChallenge,
+            onReleaseDeviceOwner = onReleaseDeviceOwner,
+            onStartLockTask = onStartLockTask,
+            onStopLockTask = onStopLockTask,
+        )
 
         // Privacy, limitations, and safe recovery
         SectionLabel("Privacy and recovery")

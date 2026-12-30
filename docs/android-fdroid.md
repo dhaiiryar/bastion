@@ -37,7 +37,7 @@ It stays aligned with the repository's reproducibility pins:
 | Gradle | `9.3.1` (AGP `9.1.1`) | `android/gradle/wrapper/gradle-wrapper.properties` |
 | APK metadata block | `includeInApk = false`, `includeInBundle = false` | `android/app/build.gradle.kts` |
 | Native `.so` packaging | `useLegacyPackaging = false` (uncompressed, 16 KB aligned) | `android/app/build.gradle.kts` |
-| Signing fallback | Unsigned (`app-release-unsigned.apk`) when `BASTION_KEYSTORE_*` vars are unset | `android/app/build.gradle.kts` |
+| Signing fallback | Unsigned (`app-standard-release-unsigned.apk`) when `BASTION_KEYSTORE_*` vars are unset | `android/app/build.gradle.kts` |
 
 ### Offline-safe build and path remapping
 
@@ -51,7 +51,7 @@ The recipe splits network-enabled preparation (`prebuild`) from isolated compila
    - `CARGO_HOME` -> `/cargo`
    - `RUSTUP_HOME` -> `/rustup`
    - `rustc` sysroot -> `/rustc-sysroot`
-5. `build` runs `android/scripts/build-native.sh`, checks 16 KB ELF alignment on `app/src/main/jniLibs`, runs `./gradlew --no-daemon :app:assembleRelease` (omitting `--offline` so Gradle resolves task-time Maven/KSP artifacts and AGP transforms, matching `fdroidserver` `gradle: yes` handling while Rust stays strictly offline), and re-checks 16 KB ELF alignment on `app/build/outputs/apk/release/app-release-unsigned.apk`.
+5. `build` runs `android/scripts/build-native.sh`, checks 16 KB ELF alignment on `app/src/main/jniLibs`, runs `./gradlew --no-daemon :app:assembleStandardRelease` (omitting `--offline` so Gradle resolves task-time Maven/KSP artifacts and AGP transforms, matching `fdroidserver` `gradle: yes` handling while Rust stays strictly offline), and re-checks 16 KB ELF alignment on `app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk`.
 
 For reproducible upstream-signed verification (`Binaries:` in `fdroiddata`), wait until `v0.2.0` ships with the permanent release keystore (see [docs/android-release.md](android-release.md)) and confirm byte-for-byte parity using `fdroid build --test` or `diffoscope` before proposing `fdroiddata` inclusion.
 Before submitting externally, update `commit`, `versionName`, `versionCode`, `CurrentVersion`, and `CurrentVersionCode` in `packaging/fdroid/app.bastion.mobile.yml` from the current `main` draft (`0.1.0-mvp`, `versionCode = 2`) to the first tagged Android release (`v0.2.0`+).
