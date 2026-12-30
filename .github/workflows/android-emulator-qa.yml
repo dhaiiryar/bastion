@@ -159,24 +159,35 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpulse0
 
       - name: Boot 16 KB page-size emulator and smoke-test native libs
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis_ps16k
-          arch: x86_64
-          profile: pixel_6
-          # Give the 16 KB page-size image headroom above the 3072M used by the API 34-36 matrix.
-          ram-size: 4096M
-          disk-size: 6144M
-          # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
-          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
-          # The ps16k image can report boot completion while framework services are restarting;
-          # skip the runner's post-boot settings/input commands and let run-ps16k-smoke.sh wait for PackageManager readiness.
-          disable-animations: false
-          # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
-          # process, so call the bash script as a single line.
-          script: |
-            DEBUG_APK="$(find qa-apks/android/app/build/outputs/apk/standard/debug -name '*.apk' | head -n 1)" TEST_APK="$(find qa-apks/android/app/build/outputs/apk/androidTest -name '*.apk' | head -n 1)" bash android/scripts/run-ps16k-smoke.sh
+        shell: bash
+        # android-emulator-runner@v2 always runs `adb shell input keyevent 82` after boot, which fails with
+        # Broken pipe on this image before the smoke script starts. Launch the emulator directly and let
+        # run-ps16k-smoke.sh wait for PackageManager readiness before installing or instrumenting.
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT" ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          export PATH="$SDK_ROOT/platform-tools:$SDK_ROOT/emulator:$PATH"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          AVDMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/avdmanager"
+          mkdir -p "$ANDROID_AVD_HOME" qa-out-ps16k
+          { yes || true; } | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "emulator" "platform-tools" "system-images;android-35;google_apis_ps16k;x86_64" >/dev/null
+          echo "no" | "$AVDMANAGER" create avd -n ps16k -k "system-images;android-35;google_apis_ps16k;x86_64" -d pixel_6 --force >/dev/null
+          export ANDROID_SERIAL=emulator-5554
+          "$SDK_ROOT/emulator/emulator" -avd ps16k -port 5554 \
+            -no-window -no-snapshot -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -camera-back none -camera-front none \
+            -memory 4096 -partition-size 6144 > qa-out-ps16k/emulator.log 2>&1 &
+          EMULATOR_PID=$!
+          stop_emulator() {
+            adb -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            kill "$EMULATOR_PID" 2>/dev/null || true
+            wait "$EMULATOR_PID" 2>/dev/null || true
+          }
+          trap stop_emulator EXIT
+          DEBUG_APK="$(find qa-apks/android/app/build/outputs/apk/standard/debug -name '*.apk' | head -n 1)" TEST_APK="$(find qa-apks/android/app/build/outputs/apk/androidTest -name '*.apk' | head -n 1)" bash android/scripts/run-ps16k-smoke.sh
 
       - name: Upload 16 KB kernel smoke evidence
         if: always()
