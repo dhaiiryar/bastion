@@ -5,8 +5,8 @@ set -euo pipefail
 # (API 35 google_apis_ps16k). Expects a booted adb emulator and QA APKs under
 # qa-apks/, as downloaded by the Android Emulator QA workflow.
 
-DEBUG_APK="${DEBUG_APK:-qa-apks/android/app/build/outputs/apk/debug/app-debug.apk}"
-TEST_APK="${TEST_APK:-qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk}"
+DEBUG_APK="${DEBUG_APK:-qa-apks/android/app/build/outputs/apk/standard/debug/app-standard-debug.apk}"
+TEST_APK="${TEST_APK:-qa-apks/android/app/build/outputs/apk/androidTest/standard/debug/app-standard-debug-androidTest.apk}"
 QA_OUT_DIR="${QA_OUT_DIR:-qa-out-ps16k}"
 
 mkdir -p "$QA_OUT_DIR"

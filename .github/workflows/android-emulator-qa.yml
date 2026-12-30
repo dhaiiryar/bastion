@@ -58,14 +58,14 @@ jobs:
 
       - name: Build release, debug, and androidTest APKs
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
+        run: ./gradlew --no-daemon :app:assembleStandardRelease :app:assembleStandardDebug :app:assembleStandardDebugAndroidTest
 
       - name: Verify 16 KB ELF and uncompressed ZIP alignment
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apks=(android/app/build/outputs/apk/release/*.apk)
+          apks=(android/app/build/outputs/apk/standard/release/*.apk)
           if [[ ${#apks[@]} -eq 0 ]]; then
             echo "FAIL: no release APK produced" >&2
             exit 1
@@ -78,9 +78,9 @@ jobs:
           name: qa-apks
           retention-days: 7
           path: |
-            android/app/build/outputs/apk/release/*.apk
-            android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            android/app/build/outputs/apk/standard/release/*.apk
+            android/app/build/outputs/apk/standard/debug/*.apk
+            android/app/build/outputs/apk/androidTest/**/*.apk
             elf-alignment-report.txt
 
   emulator-qa:
@@ -124,7 +124,7 @@ jobs:
           # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
           # process, so the whole invocation must stay on one line to keep the environment variables.
           script: |
-            RELEASE_APK="$(ls qa-apks/android/app/build/outputs/apk/release/*.apk | head -n 1)" DEBUG_APK="qa-apks/android/app/build/outputs/apk/debug/app-debug.apk" TEST_APK="qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" QA_OUT_DIR="qa-out-api${{ matrix.api-level }}" bash android/scripts/run-emulator-qa.sh
+            RELEASE_APK="$(find qa-apks/android/app/build/outputs/apk/standard/release -name '*.apk' | head -n 1)" DEBUG_APK="$(find qa-apks/android/app/build/outputs/apk/standard/debug -name '*.apk' | head -n 1)" TEST_APK="$(find qa-apks/android/app/build/outputs/apk/androidTest -name '*.apk' | head -n 1)" QA_OUT_DIR="qa-out-api${{ matrix.api-level }}" bash android/scripts/run-emulator-qa.sh
 
       - name: Upload API ${{ matrix.api-level }} QA report and evidence
         if: always()
@@ -173,7 +173,7 @@ jobs:
           # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
           # process, so call the bash script as a single line.
           script: |
-            bash android/scripts/run-ps16k-smoke.sh
+            DEBUG_APK="$(find qa-apks/android/app/build/outputs/apk/standard/debug -name '*.apk' | head -n 1)" TEST_APK="$(find qa-apks/android/app/build/outputs/apk/androidTest -name '*.apk' | head -n 1)" bash android/scripts/run-ps16k-smoke.sh
 
       - name: Upload 16 KB kernel smoke evidence
         if: always()
