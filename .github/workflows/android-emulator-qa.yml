@@ -165,11 +165,14 @@ jobs:
           target: google_apis_ps16k
           arch: x86_64
           profile: pixel_6
-          ram-size: 3072M
+          # Give the 16 KB page-size image headroom above the 3072M used by the API 34-36 matrix.
+          ram-size: 4096M
           disk-size: 6144M
           # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
           emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
-          disable-animations: true
+          # The ps16k image can report boot completion while framework services are restarting;
+          # skip the runner's post-boot settings/input commands and let run-ps16k-smoke.sh wait for PackageManager readiness.
+          disable-animations: false
           # android-emulator-runner runs each newline-separated line of `script` in its own /usr/bin/sh
           # process, so call the bash script as a single line.
           script: |
