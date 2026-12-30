@@ -176,6 +176,7 @@ class AccessibilityPhase2InstrumentedTest {
                 BastionDatabase.MIGRATION_1_2,
                 BastionDatabase.MIGRATION_2_3,
                 BastionDatabase.MIGRATION_3_4,
+                BastionDatabase.MIGRATION_4_5,
             )
             .allowMainThreadQueries()
             .build()
@@ -195,6 +196,8 @@ class AccessibilityPhase2InstrumentedTest {
             assertFalse(prefs.firefoxBridgeEnabled)
             assertFalse(prefs.deviceOwnerOptInEnabled)
             assertFalse(prefs.deviceOwnerBlockUninstall)
+            assertFalse(prefs.syncEnabled)
+            assertEquals("Bastion Android", prefs.syncDeviceName)
         } finally {
             upgraded.close()
             context.deleteDatabase(dbName)
