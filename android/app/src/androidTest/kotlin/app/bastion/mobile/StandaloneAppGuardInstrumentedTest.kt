@@ -64,7 +64,8 @@ class StandaloneAppGuardUiInstrumentedTest {
             BastionTheme(preset = BastionThemePreset.OBSIDIAN_EMBER) {
                 SettingsScreen(
                     prefs = AppPreferencesEntity(appBlockingDesiredEnabled = false),
-                    health = health(vpnRunning = false, usageStatsGranted = false),
+                    // Use non-"off" Private DNS so the exact "Off" assertion uniquely matches the App guard badge.
+                    health = health(vpnRunning = false, usageStatsGranted = false).copy(privateDnsMode = "opportunistic"),
                     accessibilitySnapshot = AccessibilityRuntimeState.snapshot(),
                     appGuardRunning = false,
                     onUpdatePrefs = {},
