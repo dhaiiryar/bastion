@@ -1,6 +1,7 @@
 package app.bastion.mobile
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -440,10 +441,42 @@ class Api34To36QaInstrumentedTest {
         }
     }
 
+    private fun startTestVpn(context: Context, bypassLan: Boolean) {
+        val overrideBlocksJson =
+            """[{"id":"00000000-0000-0000-0000-000000000099","settings":{"name":"QA","mode":"blocklist","web_rules":["blocked.test"],"app_rules":[],"enabled":true,"schedule":{"kind":"always"},"schedule_lock":false},"lock":{"kind":"none"}}]"""
+        context.startForegroundService(
+            Intent(context, BastionVpnService::class.java).apply {
+                action = BastionVpnService.ACTION_START
+                putExtra(BastionVpnService.EXTRA_OVERRIDE_RULES, overrideBlocksJson)
+                putExtra(BastionVpnService.EXTRA_BYPASS_LAN, bypassLan)
+            },
+        )
+        val deadline = System.currentTimeMillis() + 6_000L
+        while (!BastionVpnState.running.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50)
+        }
+        assertTrue("VPN failed to start: ${BastionVpnState.lastError.get()}", BastionVpnState.running.get())
+        val netDeadline = System.currentTimeMillis() + 6_000L
+        while (!hasActiveVpnTransport(context) && System.currentTimeMillis() < netDeadline) {
+            Thread.sleep(50)
+        }
+        assertTrue("Expected active VPN transport after starting BastionVpnService", hasActiveVpnTransport(context))
+    }
+
+    private fun stopTestVpn(context: Context) {
+        context.startService(
+            Intent(context, BastionVpnService::class.java).apply { action = BastionVpnService.ACTION_STOP },
+        )
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (BastionVpnState.running.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50)
+        }
+    }
+
     /**
      * Opt-in shell-orchestrated helper invoked by `android/scripts/run-emulator-qa.sh`.
-     * Covers seeding, cleanup, live TCP/UDP echo checks, sinkhole verification, opportunistic
-     * Private DNS DoT-853 drop, and Always-on VPN lockdown verification without baking test hooks into `src/main`.
+     * Starts its own `BastionVpnService` inside the instrumented process for live VPN checks
+     * because `am instrument` force-stops the target app before starting.
      */
     @Test
     fun seedQaStateForShellTests(): Unit = runBlocking<Unit> {
@@ -456,10 +489,7 @@ class Api34To36QaInstrumentedTest {
                 "cleanup",
                 "consent_accessibility",
                 "check_echo",
-                "check_sinkhole",
                 "check_opportunistic_dns",
-                "check_always_on_lockdown",
-                "check_lockdown_blocks_direct",
             ),
         )
 
@@ -500,73 +530,71 @@ class Api34To36QaInstrumentedTest {
             "check_echo" -> {
                 val host = args.getString("echo_host") ?: "10.0.2.2"
                 val port = args.getString("echo_port")?.toIntOrNull() ?: 45678
-                val label = args.getString("echo_label") ?: "echo"
-                val tcpPayload = "bastion-tcp-$label"
-                Socket().use { s ->
-                    s.soTimeout = 3000
-                    s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
-                    s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
-                    val buf = ByteArray(128)
-                    val n = s.getInputStream().read(buf)
-                    assertTrue("Expected TCP echo bytes from $host:$port, got $n", n > 0)
-                    assertEquals(tcpPayload, String(buf, 0, n, Charsets.US_ASCII))
+                val bypassLan = args.getString("bypass_lan")?.toBooleanStrictOrNull() ?: false
+                val label = if (bypassLan) "bypass" else "full"
+                try {
+                    startTestVpn(app, bypassLan = bypassLan)
+                    // Ensure DNS sinkhole stays active in both modes.
+                    assertBlockedDomainSinkholed("blocked.test")
+                    val before = BastionVpnState.snapshot()
+                    val tcpPayload = "bastion-tcp-$label"
+                    Socket().use { s ->
+                        s.soTimeout = 3000
+                        s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
+                        s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
+                        val buf = ByteArray(128)
+                        val n = s.getInputStream().read(buf)
+                        assertTrue("Expected TCP echo bytes from $host:$port, got $n", n > 0)
+                        assertEquals(tcpPayload, String(buf, 0, n, Charsets.US_ASCII))
+                    }
+                    val udpPayload = "bastion-udp-$label".toByteArray(Charsets.US_ASCII)
+                    DatagramSocket().use { d ->
+                        d.soTimeout = 3000
+                        d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
+                        val rbuf = ByteArray(128)
+                        val rp = DatagramPacket(rbuf, rbuf.size)
+                        d.receive(rp)
+                        assertEquals(String(udpPayload, Charsets.US_ASCII), String(rbuf, 0, rp.length, Charsets.US_ASCII))
+                    }
+                    Thread.sleep(200)
+                    val after = BastionVpnState.snapshot()
+                    if (bypassLan) {
+                        assertEquals("Expected bypassLan=true to bypass tun0 TCP relay", before.tcpSessionsOpened, after.tcpSessionsOpened)
+                        assertEquals("Expected bypassLan=true to bypass tun0 UDP relay", before.udpSessionsOpened, after.udpSessionsOpened)
+                    } else {
+                        assertTrue("Expected bypassLan=false to relay TCP via tun0 (before=${before.tcpSessionsOpened}, after=${after.tcpSessionsOpened})", after.tcpSessionsOpened > before.tcpSessionsOpened)
+                        assertTrue("Expected bypassLan=false to relay UDP via tun0 (before=${before.udpSessionsOpened}, after=${after.udpSessionsOpened})", after.udpSessionsOpened > before.udpSessionsOpened)
+                    }
+                    Log.i(TAG, "QA_ECHO_PASS host=$host port=$port bypassLan=$bypassLan before=$before after=$after")
+                } finally {
+                    stopTestVpn(app)
                 }
-                val udpPayload = "bastion-udp-$label".toByteArray(Charsets.US_ASCII)
-                DatagramSocket().use { d ->
-                    d.soTimeout = 3000
-                    d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
-                    val rbuf = ByteArray(128)
-                    val rp = DatagramPacket(rbuf, rbuf.size)
-                    d.receive(rp)
-                    assertEquals(String(udpPayload, Charsets.US_ASCII), String(rbuf, 0, rp.length, Charsets.US_ASCII))
-                }
-                Log.i(TAG, "QA_ECHO_PASS host=$host port=$port label=$label")
-            }
-            "check_sinkhole" -> {
-                assertBlockedDomainSinkholed("blocked.test")
-                Log.i(TAG, "QA_SINKHOLE_PASS")
             }
             "check_opportunistic_dns" -> {
                 val mode = Settings.Global.getString(app.contentResolver, "private_dns_mode") ?: "off"
                 assertEquals("opportunistic", mode)
-                assertTrue("Expected active VPN transport under opportunistic Private DNS", hasActiveVpnTransport(app))
-                val beforeDot = BastionVpnState.snapshot().droppedDot
-                assertBlockedDomainSinkholed("blocked.test")
                 try {
-                    Socket().use { s ->
-                        s.connect(InetSocketAddress(InetAddress.getByName("9.9.9.9"), 853), 1500)
+                    startTestVpn(app, bypassLan = false)
+                    val beforeDot = BastionVpnState.snapshot().droppedDot
+                    assertBlockedDomainSinkholed("blocked.test")
+                    try {
+                        Socket().use { s ->
+                            s.connect(InetSocketAddress(InetAddress.getByName("9.9.9.9"), 853), 1500)
+                        }
+                        throw AssertionError("Expected DoT TCP/853 to 9.9.9.9 to be dropped under opportunistic mode")
+                    } catch (_: IOException) {
                     }
-                    throw AssertionError("Expected DoT TCP/853 to 9.9.9.9 to be dropped under opportunistic mode")
-                } catch (_: IOException) {
-                }
-                val deadline = System.currentTimeMillis() + 3000L
-                var afterDot = BastionVpnState.snapshot().droppedDot
-                while (afterDot <= beforeDot && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(50)
-                    afterDot = BastionVpnState.snapshot().droppedDot
-                }
-                assertTrue("Expected droppedDot to increment (before=$beforeDot, after=$afterDot)", afterDot > beforeDot)
-                Log.i(TAG, "QA_OPPORTUNISTIC_DOT_DROP_PASS before=$beforeDot after=$afterDot")
-            }
-            "check_always_on_lockdown" -> {
-                assertEquals(app.packageName, Settings.Secure.getString(app.contentResolver, "always_on_vpn_app"))
-                assertEquals("1", Settings.Secure.getString(app.contentResolver, "always_on_vpn_lockdown"))
-                assertTrue("Expected active VPN transport under Always-on lockdown", hasActiveVpnTransport(app))
-                assertBlockedDomainSinkholed("blocked.test")
-                Log.i(TAG, "QA_ALWAYS_ON_LOCKDOWN_PASS")
-            }
-            "check_lockdown_blocks_direct" -> {
-                assertEquals("1", Settings.Secure.getString(app.contentResolver, "always_on_vpn_lockdown"))
-                var connected = false
-                try {
-                    Socket().use { s ->
-                        s.connect(InetSocketAddress(InetAddress.getByName("8.8.8.8"), 53), 1500)
-                        connected = true
+                    val deadline = System.currentTimeMillis() + 3000L
+                    var afterDot = BastionVpnState.snapshot().droppedDot
+                    while (afterDot <= beforeDot && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(50)
+                        afterDot = BastionVpnState.snapshot().droppedDot
                     }
-                } catch (_: IOException) {
+                    assertTrue("Expected droppedDot to increment (before=$beforeDot, after=$afterDot)", afterDot > beforeDot)
+                    Log.i(TAG, "QA_OPPORTUNISTIC_DOT_DROP_PASS before=$beforeDot after=$afterDot")
+                } finally {
+                    stopTestVpn(app)
                 }
-                assertFalse("Expected Always-on lockdown to block direct 8.8.8.8:53 while VPN is stopped", connected)
-                Log.i(TAG, "QA_LOCKDOWN_BLOCKS_DIRECT_PASS")
             }
             "cleanup" -> {
                 val existing = app.repository.loadRuntimeBundle().managedBlocks
