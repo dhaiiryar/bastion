@@ -549,35 +549,55 @@ class Api34To36QaInstrumentedTest {
                     // Ensure DNS sinkhole stays active in both modes.
                     assertBlockedDomainSinkholed("blocked.test")
                     val before = BastionVpnState.snapshot()
-                    val tcpPayload = "bastion-tcp-$label"
-                    Socket().use { s ->
-                        s.soTimeout = 3000
-                        s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
-                        s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
-                        val buf = ByteArray(128)
-                        val n = s.getInputStream().read(buf)
-                        assertTrue("Expected TCP echo bytes from $host:$port, got $n", n > 0)
-                        assertEquals(tcpPayload, String(buf, 0, n, Charsets.US_ASCII))
-                    }
-                    val udpPayload = "bastion-udp-$label".toByteArray(Charsets.US_ASCII)
-                    DatagramSocket().use { d ->
-                        d.soTimeout = 3000
-                        d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
-                        val rbuf = ByteArray(128)
-                        val rp = DatagramPacket(rbuf, rbuf.size)
-                        d.receive(rp)
-                        assertEquals(String(udpPayload, Charsets.US_ASCII), String(rbuf, 0, rp.length, Charsets.US_ASCII))
+                    // Relay counters are process-wide across all UIDs, so unrelated system traffic can open
+                    // a session while this echo runs. Repeating the echo three times makes a real failure
+                    // add at least three sessions, while allowing up to two ambient sessions to be ignored.
+                    val rounds = 3
+                    repeat(rounds) { round ->
+                        val tcpPayload = "bastion-tcp-$label-$round"
+                        Socket().use { s ->
+                            s.soTimeout = 3000
+                            s.connect(InetSocketAddress(InetAddress.getByName(host), port), 3000)
+                            s.getOutputStream().write(tcpPayload.toByteArray(Charsets.US_ASCII))
+                            val buf = ByteArray(128)
+                            val n = s.getInputStream().read(buf)
+                            assertTrue("Expected TCP echo bytes from $host:$port, got $n", n > 0)
+                            assertEquals(tcpPayload, String(buf, 0, n, Charsets.US_ASCII))
+                        }
+                        val udpPayload = "bastion-udp-$label-$round".toByteArray(Charsets.US_ASCII)
+                        DatagramSocket().use { d ->
+                            d.soTimeout = 3000
+                            d.send(DatagramPacket(udpPayload, udpPayload.size, InetAddress.getByName(host), port))
+                            val rbuf = ByteArray(128)
+                            val rp = DatagramPacket(rbuf, rbuf.size)
+                            d.receive(rp)
+                            assertEquals(String(udpPayload, Charsets.US_ASCII), String(rbuf, 0, rp.length, Charsets.US_ASCII))
+                        }
                     }
                     Thread.sleep(200)
                     val after = BastionVpnState.snapshot()
+                    val tcpDelta = after.tcpSessionsOpened - before.tcpSessionsOpened
+                    val udpDelta = after.udpSessionsOpened - before.udpSessionsOpened
                     if (bypassLan) {
-                        assertEquals("Expected bypassLan=true to bypass tun0 TCP relay", before.tcpSessionsOpened, after.tcpSessionsOpened)
-                        assertEquals("Expected bypassLan=true to bypass tun0 UDP relay", before.udpSessionsOpened, after.udpSessionsOpened)
+                        assertTrue(
+                            "Expected bypassLan=true to bypass tun0 TCP relay across $rounds rounds (delta=$tcpDelta)",
+                            tcpDelta < rounds.toLong(),
+                        )
+                        assertTrue(
+                            "Expected bypassLan=true to bypass tun0 UDP relay across $rounds rounds (delta=$udpDelta)",
+                            udpDelta < rounds.toLong(),
+                        )
                     } else {
-                        assertTrue("Expected bypassLan=false to relay TCP via tun0 (before=${before.tcpSessionsOpened}, after=${after.tcpSessionsOpened})", after.tcpSessionsOpened > before.tcpSessionsOpened)
-                        assertTrue("Expected bypassLan=false to relay UDP via tun0 (before=${before.udpSessionsOpened}, after=${after.udpSessionsOpened})", after.udpSessionsOpened > before.udpSessionsOpened)
+                        assertTrue(
+                            "Expected bypassLan=false to relay TCP via tun0 for $rounds rounds (delta=$tcpDelta)",
+                            tcpDelta >= rounds.toLong(),
+                        )
+                        assertTrue(
+                            "Expected bypassLan=false to relay UDP via tun0 for $rounds rounds (delta=$udpDelta)",
+                            udpDelta >= rounds.toLong(),
+                        )
                     }
-                    Log.i(TAG, "QA_ECHO_PASS host=$host port=$port bypassLan=$bypassLan before=$before after=$after")
+                    Log.i(TAG, "QA_ECHO_PASS host=$host port=$port bypassLan=$bypassLan rounds=$rounds before=$before after=$after tcpDelta=$tcpDelta udpDelta=$udpDelta")
                 } finally {
                     stopTestVpn(app)
                 }
