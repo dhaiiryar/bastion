@@ -1083,9 +1083,11 @@ class BlockRepository(
             )
             if (result.applied) {
                 val nextCsv = DeviceOwnerPolicyPlanner.formatCsvPackages(result.suspendedPackages)
-                if (nextCsv != prefs.deviceOwnerSuspendedPackagesCsv) {
+                prefsMutex.withLock {
                     val latest = db.preferencesDao().get() ?: AppPreferencesEntity()
-                    db.preferencesDao().upsert(latest.copy(singletonId = 1, deviceOwnerSuspendedPackagesCsv = nextCsv))
+                    if (nextCsv != latest.deviceOwnerSuspendedPackagesCsv) {
+                        db.preferencesDao().upsert(latest.copy(singletonId = 1, deviceOwnerSuspendedPackagesCsv = nextCsv))
+                    }
                 }
             }
             result
@@ -1096,10 +1098,12 @@ class BlockRepository(
     suspend fun updateDeviceOwnerPreferences(
         transform: (AppPreferencesEntity) -> AppPreferencesEntity,
     ): DeviceOwnerApplyResult {
-        withContext(Dispatchers.IO) {
-            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-            val next = transform(current).copy(singletonId = 1)
-            db.preferencesDao().upsert(next)
+        prefsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+                val next = transform(current).copy(singletonId = 1)
+                db.preferencesDao().upsert(next)
+            }
         }
         return syncDeviceOwnerPolicies(clearPreviousWhenInactive = true)
     }
@@ -1123,21 +1127,23 @@ class BlockRepository(
                 blockedPackages = blocked,
             )
             if (result is DeviceOwnerReleaseResult.Released) {
-                val latest = db.preferencesDao().get() ?: AppPreferencesEntity()
-                db.preferencesDao().upsert(
-                    latest.copy(
-                        singletonId = 1,
-                        deviceOwnerOptInEnabled = false,
-                        deviceOwnerBlockUninstall = false,
-                        deviceOwnerDisallowUninstallApps = false,
-                        deviceOwnerDisallowSafeBoot = false,
-                        deviceOwnerDisallowConfigDateTime = false,
-                        deviceOwnerSuspendBlockedApps = false,
-                        deviceOwnerAlwaysOnVpnLockdown = false,
-                        deviceOwnerLockTaskEnabled = false,
-                        deviceOwnerSuspendedPackagesCsv = "",
-                    ),
-                )
+                prefsMutex.withLock {
+                    val latest = db.preferencesDao().get() ?: AppPreferencesEntity()
+                    db.preferencesDao().upsert(
+                        latest.copy(
+                            singletonId = 1,
+                            deviceOwnerOptInEnabled = false,
+                            deviceOwnerBlockUninstall = false,
+                            deviceOwnerDisallowUninstallApps = false,
+                            deviceOwnerDisallowSafeBoot = false,
+                            deviceOwnerDisallowConfigDateTime = false,
+                            deviceOwnerSuspendBlockedApps = false,
+                            deviceOwnerAlwaysOnVpnLockdown = false,
+                            deviceOwnerLockTaskEnabled = false,
+                            deviceOwnerSuspendedPackagesCsv = "",
+                        ),
+                    )
+                }
             }
             result
         }
