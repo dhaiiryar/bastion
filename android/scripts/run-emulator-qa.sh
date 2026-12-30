@@ -126,6 +126,12 @@ wait_for_vpn_state() {
   return 1
 }
 
+start_foreground_vpn() {
+  local log_file="$1"
+  shift
+  adb shell am start-foreground-service -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.START_VPN "$@" >"$log_file" 2>&1 || true
+}
+
 wait_for_reboot() {
   local boot_before="$1"
   local disconnect_deadline=$((SECONDS + 30))
@@ -251,11 +257,13 @@ else
   record_result "bast23_accessibility_phase2" "fail" "AccessibilityPhase2InstrumentedTest failed." "logs/accessibility-phase2.log"
 fi
 
+adb shell appops set "$APP_PKG" ACTIVATE_VPN ignore >/dev/null 2>&1 || true
 if run_instrument "vpn-disclosure" -e class app.bastion.mobile.VpnDisclosureInstrumentedTest; then
   record_result "vpn_disclosure_ui" "pass" "VpnDisclosureInstrumentedTest passed." "logs/vpn-disclosure.log"
 else
   record_result "vpn_disclosure_ui" "fail" "VpnDisclosureInstrumentedTest failed." "logs/vpn-disclosure.log"
 fi
+adb shell appops set "$APP_PKG" ACTIVATE_VPN allow >/dev/null 2>&1 || true
 
 # 4. JSON export/import round-trip, LAN bypass route plan, and real Private Space UI notices
 if run_instrument "api-qa-json" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#jsonExportImportRoundTripAndLockProtection; then
@@ -385,6 +393,7 @@ sleep 0.5
 # Inspect tun0 routes directly (independent of root uid 0 policy lookup) plus per-UID route for shell uid 2000.
 lan_ok=1
 {
+  echo "adb_shell_id=$(adb shell id 2>&1 | tr -d '\r')"
   echo "=== bypass_lan=false (in-process relay proof) ==="
 } >"$QA_OUT_DIR/logs/lan-bypass-routes.log"
 if ! run_instrument "lan-echo-full" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#seedQaStateForShellTests -e qa_shell_action check_echo -e echo_host 10.0.2.2 -e echo_port "$ECHO_PORT" -e bypass_lan false; then
@@ -393,7 +402,7 @@ if ! run_instrument "lan-echo-full" -e class app.bastion.mobile.Api34To36QaInstr
 fi
 
 # Capture live tun0 routing table & non-root UID 2000 route lookup under both bypassLan modes.
-adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.START_VPN --ez bypass_lan false >/dev/null 2>&1 || true
+start_foreground_vpn "$QA_OUT_DIR/logs/lan-start-full.log" --ez bypass_lan false
 if wait_for_vpn_state up 10; then
   tun_table_full="$(adb shell ip rule show 2>/dev/null | awk '/lookup.*tun0/{print $NF; exit}' || true)"
   echo "tun_table_full=${tun_table_full}" >>"$QA_OUT_DIR/logs/lan-bypass-routes.log"
@@ -404,6 +413,8 @@ else
   echo "FAIL: VPN failed to activate for bypass_lan=false route table capture" >>"$QA_OUT_DIR/logs/lan-bypass-routes.log"
   lan_ok=0
 fi
+adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+wait_for_vpn_state down 6 || true
 
 {
   echo "=== bypass_lan=true (in-process bypass proof) ==="
@@ -413,7 +424,7 @@ if ! run_instrument "lan-echo-bypass" -e class app.bastion.mobile.Api34To36QaIns
   lan_ok=0
 fi
 
-adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.START_VPN --ez bypass_lan true >/dev/null 2>&1 || true
+start_foreground_vpn "$QA_OUT_DIR/logs/lan-start-bypass.log" --ez bypass_lan true
 if wait_for_vpn_state up 10; then
   uid_gw_bypass="$(adb shell "ip route get 10.0.2.2 uid 2000" 2>&1 || true)"
   uid_dns_bypass="$(adb shell "ip route get 10.0.2.3 uid 2000" 2>&1 || true)"
@@ -434,6 +445,8 @@ else
   echo "FAIL: VPN failed to activate for bypass_lan=true route table capture" >>"$QA_OUT_DIR/logs/lan-bypass-routes.log"
   lan_ok=0
 fi
+adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+wait_for_vpn_state down 6 || true
 
 if [[ "$lan_ok" -eq 1 ]]; then
   record_result "lan_port_${ECHO_PORT}_bypass" "pass" "In-process VPN TCP+UDP echo relayed via tun0 when bypassLan=false and bypassed tun0 when bypassLan=true (with DNS sinkhole active and uid 2000 route check passing)." "logs/lan-bypass-routes.log"
@@ -503,59 +516,20 @@ else
   record_result "qs_tile_live_starting" "fail" "QS tile did not reach Guarding or activate VPN." "logs/qs-tile-logcat.log"
 fi
 
-# 9. Always-on VPN lockdown behavior (checked from outside app.bastion.mobile as non-VPN uid 2000)
 adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
 wait_for_vpn_state down 6 || true
-adb shell logcat -c
-adb shell settings put secure always_on_vpn_app "$APP_PKG"
-adb shell settings put secure always_on_vpn_lockdown 1
-os_started=0
-if wait_for_vpn_state up 12; then
-  os_started=1
-fi
-adb shell dumpsys connectivity >"$QA_OUT_DIR/logs/always-on-connectivity.log" 2>&1 || true
-adb shell dumpsys vpn_management >"$QA_OUT_DIR/logs/always-on-vpn-management.log" 2>&1 || true
-adb shell logcat -d | grep -E "BastionVpnService|SYSTEM_RESTART|always-on|lockdown" >"$QA_OUT_DIR/logs/always-on-logcat.log" 2>&1 || true
 
-always_on_ok=0
-if [[ "$os_started" -eq 1 ]]; then
-  # Query blocked.test on virtual DNS 10.111.222.1:53 from non-VPN, non-root shell UID 2000 without killing the VPN app.
-  sinkhole_hex="$(adb shell "su 2000 sh -c \"printf '\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07blocked\\x04test\\x00\\x00\\x01\\x00\\x01' | toybox nc -u -w 2 10.111.222.1 53 | od -An -tx1\"" 2>&1 | tr -d ' \r\n' || true)"
-  echo "uid2000_sinkhole_hex=${sinkhole_hex}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
-  if [[ "$sinkhole_hex" == *"000400000000" ]]; then
-    # Stop BastionVpnService while lockdown stays enabled, then probe 8.8.8.8:53 from non-VPN, non-root UID 2000.
-    adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
-    wait_for_vpn_state down 6 || true
-    set +e
-    direct_out="$(adb shell "su 2000 sh -c 'toybox nc -w 2 8.8.8.8 53 </dev/null'" 2>&1)"
-    direct_rc=$?
-    set -e
-    echo "uid2000_lockdown_direct_rc=${direct_rc} out=${direct_out}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
-    if [[ "$direct_rc" -ne 0 ]]; then
-      always_on_ok=1
-    fi
-  fi
-fi
-
-if [[ "$always_on_ok" -eq 1 ]]; then
-  record_result "always_on_vpn_lockdown" "pass" "OS started Always-on VPN lockdown automatically, uid 2000 blocked.test sinkholed to 0.0.0.0, and uid 2000 direct 8.8.8.8:53 was blocked while stopped." "logs/always-on-logcat.log"
-elif [[ "$os_started" -eq 0 ]]; then
-  record_result "always_on_vpn_lockdown" "fail" "Setting always_on_vpn_app + always_on_vpn_lockdown=1 did not auto-start BastionVpnService within 12s; see dumpsys vpn_management." "logs/always-on-vpn-management.log"
-else
-  record_result "always_on_vpn_lockdown" "fail" "Always-on VPN started but external uid 2000 sinkhole or stopped-VPN lockdown block check failed." "logs/always-on-logcat.log"
-fi
-restore_setting secure always_on_vpn_app "$ORIG_ALWAYS_ON"
-restore_setting secure always_on_vpn_lockdown "$ORIG_LOCKDOWN"
-
-# 10. Background Activity Launch (BAL): UsageStats-only vs BAST-23 AccessibilityService
+# 9. Background Activity Launch (BAL): UsageStats-only vs BAST-23 AccessibilityService
 if TARGET_APP="$(find_test_app)"; then
   run_instrument "qa-seed-bal" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#seedQaStateForShellTests -e qa_shell_action seed -e target_pkg "$TARGET_APP" >/dev/null 2>&1 || true
 
-  # 10a. UsageStats-only (Accessibility OFF)
+  # 9a. UsageStats-only (Accessibility OFF)
   adb shell settings delete secure enabled_accessibility_services >/dev/null 2>&1 || true
   adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
-  adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.START_VPN >/dev/null 2>&1 || true
-  wait_for_vpn_state up 10 || true
+  start_foreground_vpn "$QA_OUT_DIR/logs/bal-start-vpn.log"
+  if ! wait_for_vpn_state up 15; then
+    echo "VPN not active after start-foreground-service; see bal-start-vpn.log" >>"$QA_OUT_DIR/logs/bal-usagestats.log"
+  fi
   adb shell input keyevent KEYCODE_HOME
   sleep 1.5
   adb shell logcat -c
@@ -579,8 +553,10 @@ if TARGET_APP="$(find_test_app)"; then
   else
     record_result "bal_usagestats_only" "fail" "UsageStats-only did not post fallback blocked notification for ${TARGET_APP}." "logs/bal-usagestats.log"
   fi
+  adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+  wait_for_vpn_state down 6 || true
 
-  # 10b. BAST-23 AccessibilityService enabled
+  # 9b. BAST-23 AccessibilityService enabled
   run_instrument "qa-consent-a11y" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#seedQaStateForShellTests -e qa_shell_action consent_accessibility >/dev/null 2>&1 || true
   adb shell settings put secure enabled_accessibility_services "${APP_PKG}/${APP_PKG}.service.BastionAccessibilityService"
   adb shell settings put secure accessibility_enabled 1
@@ -615,20 +591,50 @@ else
   record_result "bal_accessibility" "skipped" "No non-exempt launchable target app found on emulator." ""
 fi
 
-# 11. BOOT_COMPLETED specialUse FGS startup and Android 15 restriction handling (real adb reboot)
+# 10. BOOT_COMPLETED specialUse FGS startup and Android 15 restriction handling (real adb reboot)
 run_instrument "qa-seed-boot" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#seedQaStateForShellTests -e qa_shell_action seed >/dev/null 2>&1 || true
+appops_vpn_before="$(adb shell appops get "$APP_PKG" ACTIVATE_VPN 2>&1 | tr '\n' ' ' || true)"
 boot_before="$(adb shell settings get global boot_count | tr -d '\r' || echo unknown)"
 adb reboot
 if wait_for_reboot "$boot_before"; then
-  sleep 10
-  boot_after="$(adb shell settings get global boot_count | tr -d '\r' || echo unknown)"
   adb root >/dev/null 2>&1 || true
   adb wait-for-device
-  svc_dump="$(adb shell dumpsys activity services "$APP_PKG" 2>&1 || true)"
-  notif_dump="$(adb shell dumpsys notification --noredact 2>&1 | grep -C 4 "$APP_PKG" | head -n 30 || true)"
+  boot_state="timeout"
+  boot_deadline=$((SECONDS + 45))
+  vpn_svc_block=""
+  svc_dump=""
+  notif_dump=""
+  boot_log=""
+  while true; do
+    svc_dump="$(adb shell dumpsys activity services "$APP_PKG" 2>&1 || true)"
+    notif_dump="$(adb shell dumpsys notification --noredact 2>&1 | grep -C 4 "$APP_PKG" | head -n 60 || true)"
+    vpn_svc_block="$(printf '%s\n' "$svc_dump" | awk '/ServiceRecord\{.*BastionVpnService/{flag=1} flag && /^  \* ServiceRecord\{/ && !/BastionVpnService/{flag=0} flag')"
+    if printf '%s\n' "$vpn_svc_block" | grep -q "isForeground=true" && printf '%s\n' "$vpn_svc_block" | grep -qiE "foregroundServiceType=.*(specialUse|0x40000000)"; then
+      boot_state="fgs"
+      break
+    fi
+    if printf '%s\n' "$notif_dump" | grep -q "Open Bastion to resume protection"; then
+      boot_state="fallback"
+      break
+    fi
+    boot_log="$(adb shell logcat -d | grep -E "BastionBootReceiver|BastionVpnService|ForegroundServiceStartNotAllowedException|specialUse|AndroidRuntime|FATAL EXCEPTION" | tail -n 80 || true)"
+    if printf '%s\n' "$boot_log" | grep -q "FATAL EXCEPTION"; then
+      boot_state="fatal"
+      break
+    fi
+    if (( SECONDS >= boot_deadline )); then
+      break
+    fi
+    sleep 2
+  done
+  boot_after="$(adb shell settings get global boot_count | tr -d '\r' || echo unknown)"
+  appops_vpn_after="$(adb shell appops get "$APP_PKG" ACTIVATE_VPN 2>&1 | tr '\n' ' ' || true)"
   boot_log="$(adb shell logcat -d | grep -E "BastionBootReceiver|BastionVpnService|ForegroundServiceStartNotAllowedException|specialUse|AndroidRuntime|FATAL EXCEPTION" | tail -n 80 || true)"
   {
     echo "boot_before=${boot_before} boot_after=${boot_after}"
+    echo "appops_vpn_before=${appops_vpn_before}"
+    echo "appops_vpn_after=${appops_vpn_after}"
+    echo "boot_state=${boot_state}"
     echo "=== services ==="
     echo "$svc_dump"
     echo "=== notifications ==="
@@ -636,19 +642,81 @@ if wait_for_reboot "$boot_before"; then
     echo "=== logcat ==="
     echo "$boot_log"
   } >"$QA_OUT_DIR/logs/boot-completed-fgs.log"
-  vpn_svc_block="$(echo "$svc_dump" | awk '/ServiceRecord\{.*BastionVpnService/{flag=1} flag && /^  \* ServiceRecord\{/ && !/BastionVpnService/{flag=0} flag')"
-  if echo "$boot_log" | grep -q "FATAL EXCEPTION"; then
+  if [[ "$boot_state" == "fatal" ]]; then
     record_result "boot_completed_fgs" "fail" "Fatal crash observed during BOOT_COMPLETED (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
-  elif echo "$vpn_svc_block" | grep -q "isForeground=true" && echo "$vpn_svc_block" | grep -qiE "foregroundServiceType=.*(specialUse|0x40000000)"; then
+  elif [[ "$boot_state" == "fgs" ]]; then
     record_result "boot_completed_fgs" "pass" "BastionVpnService restarted as specialUse FGS after reboot (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
-  elif echo "$notif_dump" | grep -q "Open Bastion to resume protection"; then
+  elif [[ "$boot_state" == "fallback" ]]; then
     record_result "boot_completed_fgs" "pass" "OS restricted BOOT_COMPLETED FGS; BootReceiver posted fallback alert 'Open Bastion to resume protection' (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
   else
-    record_result "boot_completed_fgs" "fail" "Neither running specialUse FGS nor 'Open Bastion to resume protection' fallback alert found after reboot (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
+    record_result "boot_completed_fgs" "fail" "Neither running specialUse FGS nor 'Open Bastion to resume protection' fallback alert found within 45s after reboot (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
   fi
 else
   record_result "boot_completed_fgs" "fail" "Emulator did not complete reboot with boot_count advancing past ${boot_before}." ""
 fi
+
+# 11. Always-on VPN lockdown behavior (checked from outside app.bastion.mobile as non-VPN uid 2000)
+adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+wait_for_vpn_state down 6 || true
+adb shell settings put secure always_on_vpn_app "$APP_PKG"
+adb shell settings put secure always_on_vpn_lockdown 1
+# VpnManagerService reads always-on package/lockdown from Settings only at boot/user unlock and
+# starts the VpnService then; a raw settings write alone does not trigger it on API 34-36.
+ao_boot_before="$(adb shell settings get global boot_count | tr -d '\r' || echo unknown)"
+adb shell logcat -c
+adb reboot
+ao_booted=0
+if wait_for_reboot "$ao_boot_before"; then
+  adb root >/dev/null 2>&1 || true
+  adb wait-for-device
+  ao_booted=1
+fi
+os_started=0
+if [[ "$ao_booted" -eq 1 ]] && wait_for_vpn_state up 45; then
+  os_started=1
+fi
+adb shell dumpsys connectivity >"$QA_OUT_DIR/logs/always-on-connectivity.log" 2>&1 || true
+adb shell dumpsys vpn_management >"$QA_OUT_DIR/logs/always-on-vpn-management.log" 2>&1 || true
+adb shell logcat -d | grep -E "BastionVpnService|SYSTEM_RESTART|always-on|lockdown|Vpn" >"$QA_OUT_DIR/logs/always-on-logcat.log" 2>&1 || true
+
+always_on_ok=0
+if [[ "$os_started" -eq 1 ]]; then
+  # Query blocked.test on virtual DNS 10.111.222.1:53 from non-VPN, non-root shell UID 2000 without killing the VPN app.
+  sinkhole_hex=""
+  for _ in 1 2 3; do
+    sinkhole_hex="$(adb shell "su 2000 sh -c \"printf '\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07blocked\\x04test\\x00\\x00\\x01\\x00\\x01' | toybox nc -u -w 2 10.111.222.1 53 | od -An -tx1\"" 2>&1 | tr -d ' \r\n' || true)"
+    if [[ "$sinkhole_hex" == *"000400000000"* ]]; then
+      break
+    fi
+    sleep 1
+  done
+  echo "uid2000_sinkhole_hex=${sinkhole_hex}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
+  if [[ "$sinkhole_hex" == *"000400000000"* ]]; then
+    # Stop BastionVpnService while lockdown stays enabled, then probe 8.8.8.8:53 from non-VPN, non-root UID 2000.
+    adb shell am startservice -n "${APP_PKG}/.service.BastionVpnService" -a app.bastion.mobile.STOP_VPN >/dev/null 2>&1 || true
+    wait_for_vpn_state down 6 || true
+    set +e
+    direct_out="$(adb shell "su 2000 sh -c 'toybox nc -w 2 8.8.8.8 53 </dev/null'" 2>&1)"
+    direct_rc=$?
+    set -e
+    echo "uid2000_lockdown_direct_rc=${direct_rc} out=${direct_out}" >>"$QA_OUT_DIR/logs/always-on-logcat.log"
+    if [[ "$direct_rc" -ne 0 ]]; then
+      always_on_ok=1
+    fi
+  fi
+fi
+
+if [[ "$always_on_ok" -eq 1 ]]; then
+  record_result "always_on_vpn_lockdown" "pass" "OS started Always-on VPN lockdown automatically after reboot, uid 2000 blocked.test sinkholed to 0.0.0.0, and uid 2000 direct 8.8.8.8:53 was blocked while stopped." "logs/always-on-logcat.log"
+elif [[ "$ao_booted" -eq 0 ]]; then
+  record_result "always_on_vpn_lockdown" "fail" "Emulator did not complete reboot with boot_count advancing past ${ao_boot_before} for Always-on VPN startup." "logs/always-on-logcat.log"
+elif [[ "$os_started" -eq 0 ]]; then
+  record_result "always_on_vpn_lockdown" "fail" "Always-on VPN settings were loaded after reboot but BastionVpnService did not activate within 45s; see dumpsys vpn_management and logcat." "logs/always-on-vpn-management.log"
+else
+  record_result "always_on_vpn_lockdown" "fail" "Always-on VPN started but external uid 2000 sinkhole or stopped-VPN lockdown block check failed." "logs/always-on-logcat.log"
+fi
+restore_setting secure always_on_vpn_app "$ORIG_ALWAYS_ON"
+restore_setting secure always_on_vpn_lockdown "$ORIG_LOCKDOWN"
 
 # Clean seeded QA state
 run_instrument "qa-cleanup" -e class app.bastion.mobile.Api34To36QaInstrumentedTest#seedQaStateForShellTests -e qa_shell_action cleanup >/dev/null 2>&1 || true

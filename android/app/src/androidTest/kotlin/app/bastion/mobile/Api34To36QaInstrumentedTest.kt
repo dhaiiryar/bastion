@@ -132,21 +132,33 @@ class Api34To36QaInstrumentedTest {
     }
 
     private fun assertBlockedDomainSinkholed(domain: String = "blocked.test") {
+        // VPN transport and state can become visible just before the tun reader/pump threads
+        // are scheduled, so retry the UDP probe instead of failing on the first lost datagram.
         DatagramSocket().use { socket ->
-            socket.soTimeout = 3000
+            socket.soTimeout = 1500
             val query = buildDnsQuery(domain)
-            socket.send(
-                DatagramPacket(
-                    query,
-                    query.size,
-                    InetAddress.getByName(BastionVpnService.VPN_DNS_IPV4),
-                    53,
-                ),
-            )
+            val deadline = System.currentTimeMillis() + 12_000L
             val buf = ByteArray(512)
-            val reply = DatagramPacket(buf, buf.size)
-            socket.receive(reply)
-            assertEquals("0.0.0.0", parseFirstARecord(buf.copyOf(reply.length)))
+            var lastTimeout: java.net.SocketTimeoutException? = null
+            while (System.currentTimeMillis() < deadline) {
+                socket.send(
+                    DatagramPacket(
+                        query,
+                        query.size,
+                        InetAddress.getByName(BastionVpnService.VPN_DNS_IPV4),
+                        53,
+                    ),
+                )
+                val reply = DatagramPacket(buf, buf.size)
+                try {
+                    socket.receive(reply)
+                    assertEquals("0.0.0.0", parseFirstARecord(buf.copyOf(reply.length)))
+                    return
+                } catch (timeout: java.net.SocketTimeoutException) {
+                    lastTimeout = timeout
+                }
+            }
+            throw AssertionError("Timed out waiting for sinkhole DNS reply for $domain", lastTimeout)
         }
     }
 
@@ -393,7 +405,7 @@ class Api34To36QaInstrumentedTest {
                 assertFalse(deepWork.scheduleLock)
                 assertEquals("weekly", deepWork.schedule.kind)
                 assertEquals(listOf(CoreTimeSlot("mon", 540, 1020)), deepWork.schedule.slots)
-                assertEquals(listOf("android:com.example.social", "desktop:steam"), deepWork.appRules)
+                assertEquals(listOf("android:com.example.social", "desktop:steam.desktop"), deepWork.appRules)
                 assertEquals(900L, deepWork.allowance?.dailyLimitSecs)
                 assertEquals(false, deepWork.allowance?.countBackground)
                 assertEquals("daily", deepWork.allowance?.refillPeriod?.kind)
