@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Google Play AccessibilityService policy compliance:
+  isAccessibilityTool MUST remain "false" because Bastion is a focus/blocking tool,
+  not an assistive tool for users with disabilities.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:isAccessibilityTool="false"
+    android:notificationTimeout="120"
+    android:settingsActivity="app.bastion.mobile.ui.MainActivity"
+    android:summary="@string/accessibility_service_summary"
+    tools:targetApi="31" />

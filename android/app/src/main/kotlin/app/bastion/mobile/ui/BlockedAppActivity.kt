@@ -37,17 +37,19 @@ import app.bastion.mobile.ui.theme.BastionThemePreset
 import app.bastion.mobile.ui.theme.BastionUiScale
 import app.bastion.mobile.ui.theme.LocalBastionPalette
 
-/** Non-deceptive block screen displayed when `UsageStatsManager` detects a blocked foreground app. */
+/** Non-deceptive block screen displayed when Usage Access or Accessibility detects a blocked app or URL rule. */
 class BlockedAppActivity : ComponentActivity() {
     companion object {
         const val EXTRA_PACKAGE_NAME = "blocked_package"
         const val EXTRA_APP_LABEL = "blocked_app_label"
         const val EXTRA_BLOCK_NAMES = "blocked_block_names"
+        const val EXTRA_BLOCK_REASON = "blocked_reason"
     }
 
     private val pkgState = mutableStateOf("Unknown app")
     private val labelState = mutableStateOf("Unknown app")
     private val blockNamesState = mutableStateOf<List<String>>(emptyList())
+    private val reasonState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,6 +67,7 @@ class BlockedAppActivity : ComponentActivity() {
             val pkg = pkgState.value
             val label = labelState.value
             val blockNames = blockNamesState.value
+            val reason = reasonState.value
 
             BastionTheme(preset = theme, uiScale = scale) {
                 val p = LocalBastionPalette.current
@@ -82,12 +85,21 @@ class BlockedAppActivity : ComponentActivity() {
                     PillBadge(text = "Blocked", color = p.danger)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "$label is blocked right now",
+                        text = if (reason != null) "Blocked page in $label" else "$label is blocked right now",
                         color = p.textPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
                     )
+                    if (reason != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = reason,
+                            color = p.textSecondary,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = pkg,
@@ -139,9 +151,11 @@ class BlockedAppActivity : ComponentActivity() {
         val label = intent?.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() } ?: pkg
         val blockNames = intent?.getStringArrayListExtra(EXTRA_BLOCK_NAMES)?.filter { it.isNotBlank() }
             ?: emptyList()
+        val reason = intent?.getStringExtra(EXTRA_BLOCK_REASON)?.takeIf { it.isNotBlank() }
         pkgState.value = pkg
         labelState.value = label
         blockNamesState.value = blockNames
+        reasonState.value = reason
     }
 
     private fun goHome() {

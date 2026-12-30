@@ -24,7 +24,7 @@ A relentless website and app blocker for Linux, macOS, and Windows written in Ru
 - `crates/gui`: `bastion-gui`, desktop GUI and system tray client built with `iced` and `ksni`.
 - `crates/pam`: `pam_bastion.so`, Linux PAM account-management module enforcing Bastion Lockdown login restrictions.
 - `crates/mobile-ffi`: UniFFI bridge exposing `bastion-core` logic, DNS/DoT/DoH filtering, and userspace IPv4/IPv6 TUN relay for Android.
-- `android/`: Android app (Kotlin, Jetpack Compose, Material 3, Room, API 36) with local `VpnService` DNS sinkhole and `UsageStatsManager` app blocking.
+- `android/`: Android app (Kotlin, Jetpack Compose, Material 3, Room, API 36) with local `VpnService` DNS sinkhole, `UsageStatsManager` app blocking, and opt-in `AccessibilityService` (`isAccessibilityTool="false"`) instant app and browser URL blocking.
 - `extension/`: Browser extension for Chrome and Firefox (TypeScript, esbuild, Vitest).
 - `packaging/systemd/bastiond.service`: Systemd unit template with `Restart=always` and `RefuseManualStop=yes`.
 - `packaging/macos/`: macOS LaunchDaemon plist, entitlements template, and `install-macos.sh` installer.

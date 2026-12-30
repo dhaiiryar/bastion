@@ -2,6 +2,8 @@ package app.bastion.mobile.data
 
 import android.content.Context
 import androidx.room.withTransaction
+import app.bastion.mobile.core.AccessibilityDisclosurePolicy
+import app.bastion.mobile.core.AccessibilityRuntimeState
 import app.bastion.mobile.core.AllowanceEngine
 import app.bastion.mobile.core.ClockGuard
 import app.bastion.mobile.core.ComputedAllowanceState
@@ -122,6 +124,30 @@ class BlockRepository(
                 lastVpnRevokedAtSecs = atSecs,
             ),
         )
+    }
+
+    suspend fun recordAccessibilityConsent(): AppPreferencesEntity {
+        val acceptedAt = clockGuardProvider().effectiveNowSecs()
+        return updatePreferences {
+            it.copy(
+                accessibilityOptInEnabled = true,
+                accessibilityDisclosureAccepted = true,
+                accessibilityDisclosureVersion = AccessibilityDisclosurePolicy.CURRENT_DISCLOSURE_VERSION,
+                accessibilityDisclosureAcceptedAtSecs = acceptedAt,
+            )
+        }
+    }
+
+    suspend fun withdrawAccessibilityConsent(): AppPreferencesEntity {
+        AccessibilityRuntimeState.clearDegraded()
+        return updatePreferences {
+            it.copy(
+                accessibilityOptInEnabled = false,
+                accessibilityDisclosureAccepted = false,
+                accessibilityDisclosureVersion = 0,
+                accessibilityDisclosureAcceptedAtSecs = null,
+            )
+        }
     }
 
     suspend fun persistClockAnchor() = withContext(Dispatchers.IO) {

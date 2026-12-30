@@ -25,7 +25,7 @@ data class HealthIssue(
     val actionLabel: String? = null,
 )
 
-/** Full snapshot of Android permissions, Private DNS, VPN conflict, and battery health. */
+/** Full snapshot of Android permissions, Private DNS, VPN conflict, Accessibility, and battery health. */
 data class PermissionHealthSnapshot(
     val vpnConsentGranted: Boolean,
     val vpnRunning: Boolean,
@@ -38,8 +38,93 @@ data class PermissionHealthSnapshot(
     val privateDnsSpecifier: String?,
     val vpnRevokedReason: String?,
     val issues: List<HealthIssue>,
+    val accessibilityOptInEnabled: Boolean = false,
+    val accessibilityEnabled: Boolean = false,
+    val accessibilityConnected: Boolean = false,
+    val restrictedSettingsStatus: RestrictedSettingsStatus = RestrictedSettingsStatus.NOT_APPLICABLE,
+    val urlInspectionDegradedBrowser: String? = null,
 ) {
     val hasActionableWarnings: Boolean get() = issues.any { it.severity != HealthSeverity.OK }
+}
+
+/** Pure evaluator for opt-in AccessibilityService health, Restricted Settings, and degraded browser layouts. */
+object AccessibilityHealthEvaluator {
+    fun isServiceInEnabledList(
+        enabledServices: String?,
+        packageName: String,
+        serviceClassName: String,
+    ): Boolean {
+        if (enabledServices.isNullOrBlank()) return false
+        val fullName = "$packageName/$serviceClassName"
+        val shortName = if (serviceClassName.startsWith(packageName)) {
+            "$packageName/${serviceClassName.removePrefix(packageName)}"
+        } else {
+            fullName
+        }
+        return enabledServices
+            .split(':')
+            .map { it.trim() }
+            .any { entry -> entry == fullName || entry == shortName }
+    }
+
+    fun evaluate(
+        optInEnabled: Boolean,
+        serviceEnabled: Boolean,
+        serviceConnected: Boolean,
+        restrictedStatus: RestrictedSettingsStatus,
+        degradedBrowserFamily: String?,
+        sdkInt: Int,
+    ): List<HealthIssue> {
+        if (!optInEnabled) return emptyList()
+        val issues = mutableListOf<HealthIssue>()
+        if (!serviceEnabled) {
+            if (restrictedStatus == RestrictedSettingsStatus.LIKELY_RESTRICTED) {
+                val label = if (sdkInt >= 35) "Enhanced Confirmation Mode" else "Restricted Settings"
+                issues.add(
+                    HealthIssue(
+                        id = "accessibility_restricted",
+                        title = "Accessibility may be restricted",
+                        detail = "Sideloaded APKs hit $label on Android 13+. Open App Info, tap the menu icon, and choose Allow restricted settings before turning on Bastion.",
+                        severity = HealthSeverity.WARN,
+                        actionLabel = "Open App Info",
+                    ),
+                )
+            }
+            issues.add(
+                HealthIssue(
+                    id = "accessibility_disabled",
+                    title = "Accessibility guard is turned off",
+                    detail = "Instant app blocking and browser URL rules are paused. Usage Access polling and DNS blocking still apply.",
+                    severity = HealthSeverity.WARN,
+                    actionLabel = "Accessibility settings",
+                ),
+            )
+            return issues
+        }
+        if (!serviceConnected) {
+            issues.add(
+                HealthIssue(
+                    id = "accessibility_disconnected",
+                    title = "Accessibility guard needs reconnect",
+                    detail = "The service is enabled in Settings but not connected. Reopen Bastion or toggle the service off and back on.",
+                    severity = HealthSeverity.WARN,
+                    actionLabel = "Accessibility settings",
+                ),
+            )
+        }
+        if (!degradedBrowserFamily.isNullOrBlank()) {
+            issues.add(
+                HealthIssue(
+                    id = "accessibility_url_degraded",
+                    title = "URL inspection unavailable for $degradedBrowserFamily",
+                    detail = "The browser address-bar layout could not be read. Domain-level DNS blocking stays active.",
+                    severity = HealthSeverity.WARN,
+                    actionLabel = null,
+                ),
+            )
+        }
+        return issues
+    }
 }
 
 /** Pure helper evaluating Private DNS strict-mode state from `Settings.Global`. */
@@ -123,6 +208,33 @@ object PermissionHealthInspector {
         }
     }
 
+    fun hasAccessibilityEnabled(context: Context): Boolean {
+        val enabled = try {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        return AccessibilityHealthEvaluator.isServiceInEnabledList(
+            enabledServices = enabled,
+            packageName = context.packageName,
+            serviceClassName = "${context.packageName}.service.BastionAccessibilityService",
+        )
+    }
+
+    fun resolveInstallerPackage(context: Context): String? = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getInstallerPackageName(context.packageName)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     fun inspect(
         context: Context,
         bastionVpnRunning: Boolean,
@@ -130,6 +242,9 @@ object PermissionHealthInspector {
         vpnRevokedReason: String?,
         hasWebRules: Boolean,
         hasAppRules: Boolean,
+        accessibilityOptInEnabled: Boolean = false,
+        accessibilityConnected: Boolean = false,
+        urlInspectionDegradedBrowser: String? = null,
     ): PermissionHealthSnapshot {
         val vpnConsent = try {
             hasVpnConsent(context)
@@ -233,6 +348,22 @@ object PermissionHealthInspector {
             )
         }
 
+        val accessibilityEnabled = hasAccessibilityEnabled(context)
+        val restrictedStatus = RestrictedSettingsGuide.classifyInstallSource(
+            installerPackageName = resolveInstallerPackage(context),
+            sdkInt = Build.VERSION.SDK_INT,
+        )
+        issues.addAll(
+            AccessibilityHealthEvaluator.evaluate(
+                optInEnabled = accessibilityOptInEnabled,
+                serviceEnabled = accessibilityEnabled,
+                serviceConnected = accessibilityConnected,
+                restrictedStatus = restrictedStatus,
+                degradedBrowserFamily = urlInspectionDegradedBrowser,
+                sdkInt = Build.VERSION.SDK_INT,
+            ),
+        )
+
         return PermissionHealthSnapshot(
             vpnConsentGranted = vpnConsent,
             vpnRunning = bastionVpnRunning,
@@ -245,6 +376,11 @@ object PermissionHealthInspector {
             privateDnsSpecifier = privateDnsSpecifier,
             vpnRevokedReason = vpnRevokedReason,
             issues = issues,
+            accessibilityOptInEnabled = accessibilityOptInEnabled,
+            accessibilityEnabled = accessibilityEnabled,
+            accessibilityConnected = accessibilityConnected,
+            restrictedSettingsStatus = restrictedStatus,
+            urlInspectionDegradedBrowser = urlInspectionDegradedBrowser,
         )
     }
 }
