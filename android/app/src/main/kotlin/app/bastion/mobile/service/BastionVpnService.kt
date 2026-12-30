@@ -197,6 +197,8 @@ class BastionVpnService : VpnService() {
         @Volatile
         private var activeInstance: BastionVpnService? = null
 
+        fun hasActiveInstance(): Boolean = activeInstance != null
+
         fun notifyPolicyChanged() {
             activeInstance?.triggerInProcessRefresh()
         }
@@ -386,8 +388,9 @@ class BastionVpnService : VpnService() {
         upstreamHost: String?,
         upstreamPort: Int,
     ) {
-        // A network callback already queued when the tunnel stopped must not recreate it.
-        if (activeSession.get() == null) return
+        // A network callback already queued when the tunnel stopped must not recreate it; a
+        // rebuild also aborts if the session that requested it was replaced or closed first.
+        val sourceSession = activeSession.get() ?: return
         if (!rebuildInFlight.compareAndSet(false, true)) return
         val attemptId = startAttemptSeq.incrementAndGet()
         serviceScope.launch {
@@ -400,6 +403,7 @@ class BastionVpnService : VpnService() {
                     trigger = VpnStartTrigger.REBUILD,
                     attemptId = attemptId,
                     startId = null,
+                    expectedSession = sourceSession,
                 )
             } finally {
                 rebuildInFlight.set(false)
@@ -415,8 +419,10 @@ class BastionVpnService : VpnService() {
         trigger: VpnStartTrigger,
         attemptId: Long,
         startId: Int?,
+        expectedSession: TunnelSession? = null,
     ) = establishMutex.withLock {
         if (startAttemptSeq.get() != attemptId) return@withLock
+        if (expectedSession != null && activeSession.get() !== expectedSession) return@withLock
         val app = application as BastionApplication
         var pendingPfd: ParcelFileDescriptor? = null
         var pendingSession: TunnelSession? = null

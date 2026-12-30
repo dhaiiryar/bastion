@@ -102,9 +102,17 @@ class BootReceiver : BroadcastReceiver() {
                             hasWebRules = bundle.hasWebRules,
                             hasAppRules = bundle.hasAppRules,
                         )
+                        Log.i(
+                            TAG,
+                            "Boot start decision action=$intentAction alwaysOnPkg=$alwaysOnPackage " +
+                                "handledByOs=$handledByOsAlwaysOn vpnWanted=${plan.startVpn} " +
+                                "vpnDesired=${prefs.vpnDesiredEnabled} webRules=${bundle.hasWebRules}",
+                        )
                         if (plan.startVpn) {
                             if (handledByOsAlwaysOn) {
                                 Log.i(TAG, "Deferring VPN auto-start on $intentAction to OS Always-on VPN")
+                            } else if (BastionVpnService.hasActiveInstance()) {
+                                Log.i(TAG, "Skipping VPN auto-start on $intentAction because BastionVpnService is already active")
                             } else {
                                 safeStartForeground(
                                     app = app,
