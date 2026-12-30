@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +42,8 @@ import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BuildConfig
 import app.bastion.mobile.core.AccessibilityDisclosurePolicy
 import app.bastion.mobile.core.AccessibilityRuntimeSnapshot
+import app.bastion.mobile.core.AppEnforcementPolicy
+import app.bastion.mobile.core.AppGuardStatus
 import app.bastion.mobile.core.CidrRouting
 import app.bastion.mobile.core.DuplicateStrategy
 import app.bastion.mobile.core.ExportImportSupport
@@ -72,6 +75,8 @@ import uniffi.bastion_mobile_ffi.verifyLockProof
 import java.security.SecureRandom
 import java.util.TimeZone
 
+const val APP_GUARD_TOGGLE_TAG = "settings_app_guard_toggle"
+
 @Composable
 fun SettingsScreen(
     prefs: AppPreferencesEntity,
@@ -85,6 +90,9 @@ fun SettingsScreen(
     onOpenNetworkSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenVpnSettings: () -> Unit,
+    appGuardRunning: Boolean = false,
+    onToggleAppGuard: (Boolean) -> Unit = {},
+    onOpenUsageAccessSettings: () -> Unit = {},
     onExportBlocks: suspend () -> Result<Pair<String, Int>> = {
         Result.failure(UnsupportedOperationException("Export is unavailable."))
     },
@@ -558,6 +566,69 @@ fun SettingsScreen(
                     ) {
                         Text("Apply import")
                     }
+                }
+            }
+        }
+
+        // Standalone app guard (runs without local VPN)
+        SectionLabel("App guard (without VPN)")
+        val appGuardStatus = AppEnforcementPolicy.resolveStatus(
+            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+            appGuardRunning = appGuardRunning,
+            vpnRunning = health.vpnRunning,
+            usageStatsGranted = health.usageStatsGranted,
+        )
+        val (appGuardLabel, appGuardColor) = when (appGuardStatus) {
+            AppGuardStatus.ACTIVE -> "Active" to p.ok
+            AppGuardStatus.PAUSED_FOR_VPN -> "VPN active" to p.ok
+            AppGuardStatus.NEEDS_USAGE_ACCESS -> "Needs access" to p.warn
+            AppGuardStatus.STARTING -> "Starting" to p.warn
+            AppGuardStatus.OFF -> "Off" to p.idle
+        }
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Run app guard without VPN",
+                    color = p.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                PillBadge(text = appGuardLabel, color = appGuardColor)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (appGuardStatus == AppGuardStatus.PAUSED_FOR_VPN) {
+                        "Local VPN already monitors app rules, allowances, and break cycles. Standalone mode resumes automatically if VPN stops."
+                    } else {
+                        "Monitors foreground app rules, time allowances, and break cycles when local VPN is off."
+                    },
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = prefs.appBlockingDesiredEnabled,
+                    onCheckedChange = onToggleAppGuard,
+                    modifier = Modifier.testTag(APP_GUARD_TOGGLE_TAG),
+                )
+            }
+            if (!health.usageStatsGranted) {
+                Text(
+                    text = "Usage access is needed to detect foreground apps and track allowances.",
+                    color = p.warn,
+                    fontSize = 12.sp,
+                )
+                OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Grant usage access")
                 }
             }
         }

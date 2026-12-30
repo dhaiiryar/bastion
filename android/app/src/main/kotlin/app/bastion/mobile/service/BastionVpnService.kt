@@ -507,6 +507,13 @@ class BastionVpnService : VpnService() {
             BastionVpnState.running.set(true)
             BastionTileService.requestUpdate(this)
             EnforcementCoordinator.ensureStarted(this)
+            if (BastionEnforcementService.running.get()) {
+                startService(
+                    Intent(this, BastionEnforcementService::class.java).apply {
+                        action = BastionEnforcementService.ACTION_STOP
+                    },
+                )
+            }
             registerUnderlyingCallback()
 
             if (overrideRulesJson == null) {
