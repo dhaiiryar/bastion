@@ -118,7 +118,8 @@ jobs:
           profile: pixel_6
           ram-size: 3072M
           disk-size: 6144M
-          emulator-options: -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
+          # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
+          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
           disable-animations: true
           script: |
             set -euo pipefail
@@ -170,7 +171,8 @@ jobs:
           profile: pixel_6
           ram-size: 3072M
           disk-size: 6144M
-          emulator-options: -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
+          # Setting emulator-options replaces the action default; keep -no-window so the emulator never initializes Qt on a headless runner.
+          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
           disable-animations: true
           script: |
             set -euo pipefail
