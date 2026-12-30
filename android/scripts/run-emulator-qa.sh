@@ -126,6 +126,19 @@ wait_for_vpn_state() {
   return 1
 }
 
+wait_for_vpn_route_via_tun0() {
+  local dest="$1"
+  local timeout_s="${2:-10}"
+  local deadline=$((SECONDS + timeout_s))
+  while [[ $SECONDS -lt $deadline ]]; do
+    if adb shell "ip route get ${dest} uid 2000" 2>/dev/null | grep -q "dev tun0"; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 start_foreground_vpn() {
   local log_file="$1"
   shift
@@ -227,6 +240,8 @@ adb install -r -g "$TEST_APK" >"$QA_OUT_DIR/logs/install-test.log" 2>&1
 grant_vpn_appop() {
   adb shell appops set "$APP_PKG" ACTIVATE_VPN allow >/dev/null 2>&1 || true
   adb shell appops set --uid "$APP_PKG" ACTIVATE_VPN allow >/dev/null 2>&1 || true
+  # AppOps batches mode changes; flush before reboot so BOOT_COMPLETED sees the grant.
+  adb shell cmd appops write-settings >/dev/null 2>&1 || true
 }
 adb shell appops set "$APP_PKG" GET_USAGE_STATS allow
 grant_vpn_appop
@@ -408,8 +423,10 @@ if ! run_instrument "lan-echo-full" -e class app.bastion.mobile.Api34To36QaInstr
 fi
 
 # Capture live tun0 routing table & non-root UID 2000 route lookup under both bypassLan modes.
+wait_for_vpn_state down 6 || true
 start_foreground_vpn "$QA_OUT_DIR/logs/lan-start-full.log" --ez bypass_lan false
 if wait_for_vpn_state up 10; then
+  wait_for_vpn_route_via_tun0 10.0.2.2 10 || true
   tun_table_full="$(adb shell ip rule show 2>/dev/null | awk '/lookup.*tun0/{print $NF; exit}' || true)"
   echo "tun_table_full=${tun_table_full}" >>"$QA_OUT_DIR/logs/lan-bypass-routes.log"
   adb shell "ip route show table all | grep -E 'dev tun0|10\.0\.2'" >>"$QA_OUT_DIR/logs/lan-bypass-routes.log" 2>&1 || true
@@ -430,8 +447,10 @@ if ! run_instrument "lan-echo-bypass" -e class app.bastion.mobile.Api34To36QaIns
   lan_ok=0
 fi
 
+wait_for_vpn_state down 6 || true
 start_foreground_vpn "$QA_OUT_DIR/logs/lan-start-bypass.log" --ez bypass_lan true
 if wait_for_vpn_state up 10; then
+  wait_for_vpn_route_via_tun0 10.0.2.3 10 || true
   uid_gw_bypass="$(adb shell "ip route get 10.0.2.2 uid 2000" 2>&1 || true)"
   uid_dns_bypass="$(adb shell "ip route get 10.0.2.3 uid 2000" 2>&1 || true)"
   {
@@ -654,7 +673,11 @@ if wait_for_reboot "$boot_before"; then
   elif [[ "$boot_state" == "fgs" ]]; then
     record_result "boot_completed_fgs" "pass" "BastionVpnService restarted as specialUse FGS after reboot (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
   elif [[ "$boot_state" == "fallback" ]]; then
-    record_result "boot_completed_fgs" "pass" "OS restricted BOOT_COMPLETED FGS; BootReceiver posted fallback alert 'Open Bastion to resume protection' (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
+    if printf '%s\n' "$boot_log" | grep -q "missing_vpn_consent"; then
+      record_result "boot_completed_fgs" "pass" "BootReceiver skipped auto-start (missing_vpn_consent) and posted fallback alert 'Open Bastion to resume protection' (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
+    else
+      record_result "boot_completed_fgs" "pass" "OS restricted BOOT_COMPLETED FGS; BootReceiver posted fallback alert 'Open Bastion to resume protection' (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
+    fi
   else
     record_result "boot_completed_fgs" "fail" "Neither running specialUse FGS nor 'Open Bastion to resume protection' fallback alert found within 45s after reboot (${boot_before}->${boot_after})." "logs/boot-completed-fgs.log"
   fi
