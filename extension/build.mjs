@@ -55,16 +55,51 @@ function createFirefoxManifest() {
   };
 }
 
-async function bundleTarget(targetDir, manifest) {
+function createFirefoxAndroidManifest() {
+  return {
+    manifest_version: 3,
+    name: "Bastion (Android)",
+    version: "0.1.0",
+    description: "Opt-in loopback companion for Bastion Android.",
+    permissions: ["tabs", "webNavigation", "alarms", "storage"],
+    host_permissions: ["http://127.0.0.1/*", "ws://127.0.0.1/*"],
+    background: {
+      scripts: ["background-android.js"],
+    },
+    action: {
+      default_popup: "popup-android.html",
+      default_title: "Bastion",
+    },
+    icons: {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png",
+    },
+    browser_specific_settings: {
+      gecko: {
+        id: "bastion-android@bastion.local",
+        strict_min_version: "128.0",
+      },
+      gecko_android: {
+        strict_min_version: "128.0",
+      },
+    },
+  };
+}
+
+async function bundleTarget(targetDir, manifest, options = {}) {
   const iconsDir = join(targetDir, "icons");
   mkdirSync(iconsDir, { recursive: true });
 
+  const entryPoints = options.entryPoints ?? [
+    join(SRC_DIR, "background.ts"),
+    join(SRC_DIR, "blocked.ts"),
+    join(SRC_DIR, "popup.ts"),
+  ];
+  const htmlAssets = options.htmlAssets ?? ["blocked.html", "popup.html", "styles.css"];
+
   await build({
-    entryPoints: [
-      join(SRC_DIR, "background.ts"),
-      join(SRC_DIR, "blocked.ts"),
-      join(SRC_DIR, "popup.ts"),
-    ],
+    entryPoints,
     outdir: targetDir,
     bundle: true,
     format: "iife",
@@ -74,7 +109,7 @@ async function bundleTarget(targetDir, manifest) {
     minify: false,
   });
 
-  for (const asset of ["blocked.html", "popup.html", "styles.css"]) {
+  for (const asset of htmlAssets) {
     copyFileSync(join(PUBLIC_DIR, asset), join(targetDir, asset));
   }
 
@@ -93,8 +128,18 @@ async function main() {
   await Promise.all([
     bundleTarget(join(DIST_DIR, "chrome"), createChromeManifest()),
     bundleTarget(join(DIST_DIR, "firefox"), createFirefoxManifest()),
+    bundleTarget(join(DIST_DIR, "firefox-android"), createFirefoxAndroidManifest(), {
+      entryPoints: [
+        join(SRC_DIR, "background-android.ts"),
+        join(SRC_DIR, "blocked.ts"),
+        join(SRC_DIR, "popup-android.ts"),
+      ],
+      htmlAssets: ["blocked.html", "popup-android.html", "styles.css"],
+    }),
   ]);
-  console.log("Built Bastion extension for chrome and firefox in extension/dist/");
+  console.log(
+    "Built Bastion extension for chrome, firefox, and firefox-android in extension/dist/",
+  );
 }
 
 await main();

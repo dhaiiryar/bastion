@@ -151,3 +151,50 @@ export interface GoBackMessage {
 export interface GoBackResponse {
   handled: boolean;
 }
+
+export interface AndroidExtensionState extends ExtensionState {
+  paired: boolean;
+  bridgePort: number;
+  privateBrowsingAllowed: boolean | null;
+  vpnRunning: boolean | null;
+  accessibilityActive: boolean | null;
+  authFailed: boolean;
+  originRejected: boolean;
+}
+
+export type AndroidPopupMessage =
+  | { type: "get_state" }
+  | { type: "ping_daemon" }
+  | { type: "pair_bridge"; port: number; token: string }
+  | { type: "unpair_bridge" };
+
+export type AndroidPopupResponse =
+  | { ok: true; state: AndroidExtensionState }
+  | { ok: false; error: string; state: AndroidExtensionState };
+
+export interface BridgePairResponse {
+  ok: boolean;
+  paired_origin: string;
+  bridge_version: string;
+  active_web_blocks: boolean;
+  active_block_count: number;
+  locked_block_count: number;
+  server_time: string;
+  next_heartbeat_secs: number;
+}
+
+export interface AndroidHeartbeatAckResponse extends HeartbeatAckResponse {
+  bridge_version?: string;
+  vpn_running?: boolean;
+  accessibility_active?: boolean;
+}
+
+export interface AndroidStatusResponse extends StatusResponse {
+  bridge_version?: string;
+  active_web_blocks?: boolean;
+  vpn_running?: boolean;
+  accessibility_active?: boolean;
+  server_time?: string;
+  next_heartbeat_secs?: number;
+  allowances?: AllowanceStatus[];
+}
