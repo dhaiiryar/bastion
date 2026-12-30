@@ -129,12 +129,12 @@ class BlockRepository(
         db.syncPeerDao().deleteById(peerId)
     }
 
-    private suspend fun ensureSyncDeviceId(): AppPreferencesEntity {
+    private suspend fun ensureSyncDeviceId(): AppPreferencesEntity = prefsMutex.withLock {
         val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-        if (current.syncDeviceId.isNotBlank()) return current
+        if (current.syncDeviceId.isNotBlank()) return@withLock current
         val updated = current.copy(singletonId = 1, syncDeviceId = UUID.randomUUID().toString())
         db.preferencesDao().upsert(updated)
-        return updated
+        updated
     }
 
     suspend fun pairAndSyncWithDesktop(
@@ -205,53 +205,55 @@ class BlockRepository(
     private suspend fun persistSyncResult(result: FfiSyncResult, nowSecs: Long) {
         val upserts = json.decodeFromString<List<CoreBlock>>(result.upsertsJson)
         var changed = false
-        db.withTransaction {
-            val existingById = db.blockDao().getAll().associateBy { it.id }
-            for (block in upserts) {
-                changed = true
-                val existing = existingById[block.id]
-                val prevBreaks = existing?.let {
-                    runCatching { json.decodeFromString<CoreBlock>(it.json).settings.breaks }.getOrNull()
+        prefsMutex.withLock {
+            db.withTransaction {
+                val existingById = db.blockDao().getAll().associateBy { it.id }
+                for (block in upserts) {
+                    changed = true
+                    val existing = existingById[block.id]
+                    val prevBreaks = existing?.let {
+                        runCatching { json.decodeFromString<CoreBlock>(it.json).settings.breaks }.getOrNull()
+                    }
+                    val breakAnchor = when {
+                        block.settings.breaks == null -> null
+                        prevBreaks != block.settings.breaks || existing?.breakAnchorEpochSecs == null -> nowSecs
+                        else -> existing.breakAnchorEpochSecs
+                    }
+                    db.blockDao().upsert(
+                        BlockEntity(
+                            id = block.id,
+                            json = json.encodeToString(block),
+                            createdAtSecs = existing?.createdAtSecs ?: nowSecs,
+                            updatedAtSecs = nowSecs,
+                            breakAnchorEpochSecs = breakAnchor,
+                            sessionStartEpochSecs = existing?.sessionStartEpochSecs ?: nowSecs,
+                        ),
+                    )
                 }
-                val breakAnchor = when {
-                    block.settings.breaks == null -> null
-                    prevBreaks != block.settings.breaks || existing?.breakAnchorEpochSecs == null -> nowSecs
-                    else -> existing.breakAnchorEpochSecs
+                val currentPrefs = db.preferencesDao().get() ?: AppPreferencesEntity()
+                val nextRevision = if (changed) currentPrefs.syncLocalRevision + 1L else currentPrefs.syncLocalRevision
+                db.preferencesDao().upsert(currentPrefs.copy(singletonId = 1, syncLocalRevision = nextRevision))
+
+                val existingPeer = db.syncPeerDao().getById(result.peerId)
+                val remoteRev = if (result.remoteRevision > Long.MAX_VALUE.toULong()) {
+                    Long.MAX_VALUE
+                } else {
+                    result.remoteRevision.toLong()
                 }
-                db.blockDao().upsert(
-                    BlockEntity(
-                        id = block.id,
-                        json = json.encodeToString(block),
-                        createdAtSecs = existing?.createdAtSecs ?: nowSecs,
-                        updatedAtSecs = nowSecs,
-                        breakAnchorEpochSecs = breakAnchor,
-                        sessionStartEpochSecs = existing?.sessionStartEpochSecs ?: nowSecs,
+                db.syncPeerDao().upsert(
+                    SyncPeerEntity(
+                        peerId = result.peerId,
+                        peerName = result.peerName,
+                        endpoint = result.endpoint,
+                        pskB64 = result.pskB64,
+                        lastSas = result.sas,
+                        lastKnownRemoteRevision = maxOf(existingPeer?.lastKnownRemoteRevision ?: 0L, remoteRev),
+                        lastLocalRevisionSent = nextRevision,
+                        lastSyncedAtSecs = nowSecs,
+                        createdAtSecs = existingPeer?.createdAtSecs ?: nowSecs,
                     ),
                 )
             }
-            val currentPrefs = db.preferencesDao().get() ?: AppPreferencesEntity()
-            val nextRevision = if (changed) currentPrefs.syncLocalRevision + 1L else currentPrefs.syncLocalRevision
-            db.preferencesDao().upsert(currentPrefs.copy(singletonId = 1, syncLocalRevision = nextRevision))
-
-            val existingPeer = db.syncPeerDao().getById(result.peerId)
-            val remoteRev = if (result.remoteRevision > Long.MAX_VALUE.toULong()) {
-                Long.MAX_VALUE
-            } else {
-                result.remoteRevision.toLong()
-            }
-            db.syncPeerDao().upsert(
-                SyncPeerEntity(
-                    peerId = result.peerId,
-                    peerName = result.peerName,
-                    endpoint = result.endpoint,
-                    pskB64 = result.pskB64,
-                    lastSas = result.sas,
-                    lastKnownRemoteRevision = maxOf(existingPeer?.lastKnownRemoteRevision ?: 0L, remoteRev),
-                    lastLocalRevisionSent = nextRevision,
-                    lastSyncedAtSecs = nowSecs,
-                    createdAtSecs = existingPeer?.createdAtSecs ?: nowSecs,
-                ),
-            )
         }
         if (changed) {
             persistClockAnchor()
@@ -1296,8 +1298,10 @@ class BlockRepository(
     }
 
     private suspend fun bumpSyncRevision() = withContext(Dispatchers.IO) {
-        val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-        db.preferencesDao().upsert(current.copy(singletonId = 1, syncLocalRevision = current.syncLocalRevision + 1L))
+        prefsMutex.withLock {
+            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+            db.preferencesDao().upsert(current.copy(singletonId = 1, syncLocalRevision = current.syncLocalRevision + 1L))
+        }
     }
 
     private fun blockTargets(settings: CoreBlockSettings): Set<String> = settings.appRules.toSet()
