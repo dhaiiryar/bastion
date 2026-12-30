@@ -86,6 +86,23 @@ object VpnStartupPolicy {
         }
     }
 
+    /**
+     * Android's Always-on VPN starts BastionVpnService itself on boot. Starting it again from
+     * BootReceiver races the system start and makes the second attempt mistake Bastion's own
+     * starting VPN for another VPN. Defer to the OS when Always-on VPN is configured for this app.
+     */
+    fun shouldDeferBootVpnToOsAlwaysOn(
+        isBootCompleted: Boolean,
+        packageName: String,
+        alwaysOnVpnPackage: String?,
+        vpnDesiredEnabled: Boolean,
+        hasWebRules: Boolean,
+    ): Boolean = isBootCompleted &&
+        vpnDesiredEnabled &&
+        hasWebRules &&
+        !alwaysOnVpnPackage.isNullOrBlank() &&
+        alwaysOnVpnPackage == packageName
+
     fun shouldAbortBeforePrepare(
         trigger: VpnStartTrigger,
         otherVpnActive: Boolean,

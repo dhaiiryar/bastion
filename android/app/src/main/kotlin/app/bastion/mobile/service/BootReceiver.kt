@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.provider.Settings
 import android.util.Log
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.PermissionHealthInspector
@@ -73,25 +74,48 @@ class BootReceiver : BroadcastReceiver() {
                         } else {
                             VpnStartTrigger.BOOT
                         }
+                        val alwaysOnPackage = try {
+                            Settings.Secure.getString(
+                                app.contentResolver,
+                                "always_on_vpn_app",
+                            )
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val handledByOsAlwaysOn = VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                            isBootCompleted = intentAction == Intent.ACTION_BOOT_COMPLETED,
+                            packageName = app.packageName,
+                            alwaysOnVpnPackage = alwaysOnPackage,
+                            vpnDesiredEnabled = prefs.vpnDesiredEnabled,
+                            hasWebRules = bundle.hasWebRules,
+                        )
                         val plan = VpnStartupPolicy.evaluateBootStart(
                             vpnDesiredEnabled = prefs.vpnDesiredEnabled,
                             appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
                             hasVpnConsent = PermissionHealthInspector.hasVpnConsent(app),
-                            otherVpnActive = PermissionHealthInspector.isOtherVpnActive(app, false),
+                            otherVpnActive = if (handledByOsAlwaysOn) {
+                                false
+                            } else {
+                                PermissionHealthInspector.isOtherVpnActive(app, false)
+                            },
                             isPackageReplaced = isPackageReplaced,
                             hasWebRules = bundle.hasWebRules,
                             hasAppRules = bundle.hasAppRules,
                         )
                         if (plan.startVpn) {
-                            safeStartForeground(
-                                app = app,
-                                intent = Intent(app, BastionVpnService::class.java).apply {
-                                    action = BastionVpnService.ACTION_START
-                                    putExtra(BastionVpnService.EXTRA_START_TRIGGER, trigger.name)
-                                },
-                                trigger = trigger,
-                                persistVpnFailure = true,
-                            )
+                            if (handledByOsAlwaysOn) {
+                                Log.i(TAG, "Deferring VPN auto-start on $intentAction to OS Always-on VPN")
+                            } else {
+                                safeStartForeground(
+                                    app = app,
+                                    intent = Intent(app, BastionVpnService::class.java).apply {
+                                        action = BastionVpnService.ACTION_START
+                                        putExtra(BastionVpnService.EXTRA_START_TRIGGER, trigger.name)
+                                    },
+                                    trigger = trigger,
+                                    persistVpnFailure = true,
+                                )
+                            }
                         } else {
                             if (plan.failureMessage != null && plan.alertTitle != null) {
                                 Log.w(TAG, "Skipping VPN auto-start on $intentAction: ${plan.logReason}")

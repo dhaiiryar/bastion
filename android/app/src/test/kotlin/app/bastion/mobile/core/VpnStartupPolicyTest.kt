@@ -177,6 +177,64 @@ class VpnStartupPolicyTest {
     }
 
     @Test
+    fun bootStartDefersVpnToOsAlwaysOnOnlyForOwnPackageOnBootWithWebRules() {
+        assertTrue(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = false,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "com.example.othervpn",
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = null,
+                vpnDesiredEnabled = true,
+                hasWebRules = true,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = true,
+                hasWebRules = false,
+            ),
+        )
+        assertFalse(
+            VpnStartupPolicy.shouldDeferBootVpnToOsAlwaysOn(
+                isBootCompleted = true,
+                packageName = "app.bastion.mobile",
+                alwaysOnVpnPackage = "app.bastion.mobile",
+                vpnDesiredEnabled = false,
+                hasWebRules = true,
+            ),
+        )
+    }
+
+    @Test
     fun prepareGuardsProtectOtherVpnOnlyOnAutoStartAndSurfaceConsentNeed() {
         assertNotNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.BOOT, otherVpnActive = true))
         assertNotNull(VpnStartupPolicy.shouldAbortBeforePrepare(VpnStartTrigger.PACKAGE_REPLACED, otherVpnActive = true))
