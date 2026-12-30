@@ -34,7 +34,18 @@ sealed interface TunnelPrepareDecision {
 
 /** Pure policy rules for VPN startup checks, failure copy, and alert/persistence gating. */
 object VpnStartupPolicy {
+    const val VPN_SERVICE_INTERFACE_ACTION = "android.net.VpnService"
     private const val MAX_ERROR_DETAIL_CHARS = 140
+
+    /**
+     * Android Always-on VPN launches `BastionVpnService` with a non-null `android.net.VpnService`
+     * intent and no explicit trigger extra; classify that as a system restart alongside null intents.
+     */
+    fun resolveStartTrigger(intentAction: String?, extraTrigger: String?): VpnStartTrigger = when {
+        !extraTrigger.isNullOrBlank() -> VpnStartTrigger.fromExtra(extraTrigger)
+        intentAction == null || intentAction == VPN_SERVICE_INTERFACE_ACTION -> VpnStartTrigger.SYSTEM_RESTART
+        else -> VpnStartTrigger.EXPLICIT
+    }
 
     fun evaluateBootStart(
         vpnDesiredEnabled: Boolean,

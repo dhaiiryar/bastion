@@ -2,9 +2,19 @@
 set -euo pipefail
 
 MIN_ALIGN=16384
+CHECK_ZIP_ALIGN=0
+INPUTS=()
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <apk|aab|so|dir> [...]" >&2
+for arg in "$@"; do
+  if [[ "$arg" == "--check-zip-align" ]]; then
+    CHECK_ZIP_ALIGN=1
+  else
+    INPUTS+=("$arg")
+  fi
+done
+
+if [[ ${#INPUTS[@]} -lt 1 ]]; then
+  echo "Usage: $0 [--check-zip-align] <apk|aab|so|dir> [...]" >&2
   exit 1
 fi
 
@@ -31,18 +41,40 @@ extract_archive_sos() {
   local dest="$WORK_DIR/archive-$idx"
   mkdir -p "$dest"
 
-  python3 - "$archive" "$dest" <<'PY'
+  python3 - "$archive" "$dest" "$CHECK_ZIP_ALIGN" "$MIN_ALIGN" "$WORK_DIR/zip-pass.log" <<'PY'
 import pathlib
+import struct
 import sys
 import zipfile
 
 archive = pathlib.Path(sys.argv[1])
 dest = pathlib.Path(sys.argv[2]).resolve()
+check_zip_align = sys.argv[3] == "1"
+min_align = int(sys.argv[4])
+zip_log_path = pathlib.Path(sys.argv[5])
+is_apk = archive.name.endswith(".apk")
 found = 0
-with zipfile.ZipFile(archive, "r") as zf:
+with zipfile.ZipFile(archive, "r") as zf, open(archive, "rb") as raw_fp:
     for info in zf.infolist():
         if info.is_dir() or not info.filename.endswith(".so"):
             continue
+        if check_zip_align and is_apk:
+            if info.compress_type != zipfile.ZIP_STORED:
+                raise SystemExit(
+                    f"FAIL: {archive}!{info.filename} is compressed (type {info.compress_type}); expected ZIP_STORED"
+                )
+            raw_fp.seek(info.header_offset)
+            lfh = raw_fp.read(30)
+            if len(lfh) != 30 or lfh[:4] != b"PK\x03\x04":
+                raise SystemExit(f"FAIL: {archive}!{info.filename} has invalid local file header")
+            fname_len, extra_len = struct.unpack("<HH", lfh[26:30])
+            data_offset = info.header_offset + 30 + fname_len + extra_len
+            if data_offset % min_align != 0:
+                raise SystemExit(
+                    f"FAIL: {archive}!{info.filename} data offset {hex(data_offset)} is not 16 KB aligned"
+                )
+            with open(zip_log_path, "a", encoding="utf-8") as zlog:
+                zlog.write(f"ZIP-PASS: {archive}!{info.filename} (stored, offset {hex(data_offset)})\n")
         target = (dest / info.filename).resolve()
         if not target.is_relative_to(dest):
             raise SystemExit(f"Unsafe zip entry path in {archive}: {info.filename}")
@@ -57,7 +89,7 @@ PY
 }
 
 archive_index=0
-for input in "$@"; do
+for input in "${INPUTS[@]}"; do
   if [[ ! -e "$input" ]]; then
     echo "FAIL: path does not exist: $input" >&2
     exit 1
@@ -136,4 +168,7 @@ if [[ $failures -ne 0 ]]; then
   exit 1
 fi
 
+if [[ -f "$WORK_DIR/zip-pass.log" ]]; then
+  cat "$WORK_DIR/zip-pass.log"
+fi
 echo "All ${#SO_ENTRIES[@]} shared libraries meet 16 KB (0x4000) ELF alignment."

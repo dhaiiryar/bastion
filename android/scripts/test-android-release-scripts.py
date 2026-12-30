@@ -251,6 +251,67 @@ class TestElfAlignment(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
 
+    def _write_page_aligned_apk(self, dest: pathlib.Path, entries: list[tuple[str, bytes]]) -> None:
+        page = 16384
+        with zipfile.ZipFile(dest, "w") as zf:
+            for name, payload in entries:
+                info = zipfile.ZipInfo(name)
+                info.compress_type = zipfile.ZIP_STORED
+                header_len = 30 + len(name.encode("utf-8"))
+                current_pos = zf.fp.tell()
+                data_start = current_pos + header_len
+                rem = data_start % page
+                if rem != 0:
+                    pad_len = page - rem
+                    if pad_len < 4:
+                        pad_len += page
+                    # ZIP extra field header: 2-byte ID (0xD935 Android zipalign) + 2-byte length.
+                    info.extra = struct.pack("<HH", 0xD935, pad_len - 4) + (b"\x00" * (pad_len - 4))
+                zf.writestr(info, payload)
+
+    def test_zip_align_flag_passes_for_stored_16kb_aligned_apk_so(self) -> None:
+        apk = self.tmp / "aligned.apk"
+        self._write_page_aligned_apk(
+            apk,
+            [
+                ("lib/arm64-v8a/libbastion_mobile_ffi.so", make_elf64_so(0x4000)),
+                ("lib/x86_64/libbastion_mobile_ffi.so", make_elf64_so(0x4000)),
+            ],
+        )
+        proc = subprocess.run(
+            [str(CHECK_ELF), "--check-zip-align", str(apk)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("ZIP-PASS:", proc.stdout)
+
+    def test_zip_align_flag_rejects_unaligned_and_compressed_apk_so(self) -> None:
+        unaligned = self.tmp / "unaligned.apk"
+        with zipfile.ZipFile(unaligned, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("lib/arm64-v8a/libbastion_mobile_ffi.so", make_elf64_so(0x4000))
+        proc_unaligned = subprocess.run(
+            [str(CHECK_ELF), "--check-zip-align", str(unaligned)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_unaligned.returncode, 0)
+        self.assertIn("not 16 KB aligned", proc_unaligned.stderr)
+
+        compressed = self.tmp / "compressed.apk"
+        with zipfile.ZipFile(compressed, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("lib/arm64-v8a/libbastion_mobile_ffi.so", make_elf64_so(0x4000))
+        proc_compressed = subprocess.run(
+            [str(CHECK_ELF), "--check-zip-align", str(compressed)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_compressed.returncode, 0)
+        self.assertIn("compressed", proc_compressed.stderr)
+
 
 class TestPrepareSigning(unittest.TestCase):
     def setUp(self) -> None:

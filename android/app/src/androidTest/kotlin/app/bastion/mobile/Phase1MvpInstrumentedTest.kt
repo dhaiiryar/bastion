@@ -301,14 +301,25 @@ class Phase1MvpInstrumentedTest {
             val before = BastionVpnState.snapshot()
 
             // Positive control: the virtual DNS endpoint answers listed domains from the local sinkhole.
+            // The VPN network can report connected just before the tun relay threads start, so retry
+            // a lost first datagram instead of failing on a transient startup race.
             DatagramSocket().use { socket ->
-                socket.soTimeout = 3000
+                socket.soTimeout = 1500
                 val query = dnsQueryPacket("blocked.test")
-                socket.send(DatagramPacket(query, query.size, InetAddress.getByName("10.111.222.1"), 53))
+                val deadline = System.currentTimeMillis() + 12_000L
                 val buf = ByteArray(512)
-                val reply = DatagramPacket(buf, buf.size)
-                socket.receive(reply)
-                assertTrue("Expected a local sinkhole DNS reply", reply.length >= 16)
+                var received = false
+                while (!received && System.currentTimeMillis() < deadline) {
+                    socket.send(DatagramPacket(query, query.size, InetAddress.getByName("10.111.222.1"), 53))
+                    val reply = DatagramPacket(buf, buf.size)
+                    try {
+                        socket.receive(reply)
+                        assertTrue("Expected a local sinkhole DNS reply", reply.length >= 16)
+                        received = true
+                    } catch (_: SocketTimeoutException) {
+                    }
+                }
+                assertTrue("Timed out waiting for a local sinkhole DNS reply", received)
             }
             awaitSnapshot("blocked.test sinkhole reply counted") {
                 it.blockedDns >= before.blockedDns + 1 && it.lastBlockedDomain == "blocked.test"

@@ -22,6 +22,39 @@ class VpnStartupPolicyTest {
         assertTrue(VpnStartTrigger.SYSTEM_RESTART.isAutoStart)
         assertFalse(VpnStartTrigger.EXPLICIT.isAutoStart)
         assertFalse(VpnStartTrigger.REBUILD.isAutoStart)
+
+        assertEquals(
+            VpnStartTrigger.SYSTEM_RESTART,
+            VpnStartupPolicy.resolveStartTrigger(intentAction = null, extraTrigger = null),
+        )
+        assertEquals(
+            VpnStartTrigger.SYSTEM_RESTART,
+            VpnStartupPolicy.resolveStartTrigger(
+                intentAction = VpnStartupPolicy.VPN_SERVICE_INTERFACE_ACTION,
+                extraTrigger = null,
+            ),
+        )
+        assertEquals(
+            VpnStartTrigger.EXPLICIT,
+            VpnStartupPolicy.resolveStartTrigger(
+                intentAction = "app.bastion.mobile.START_VPN",
+                extraTrigger = null,
+            ),
+        )
+        assertEquals(
+            VpnStartTrigger.BOOT,
+            VpnStartupPolicy.resolveStartTrigger(
+                intentAction = "app.bastion.mobile.START_VPN",
+                extraTrigger = "BOOT",
+            ),
+        )
+        assertEquals(
+            VpnStartTrigger.PACKAGE_REPLACED,
+            VpnStartupPolicy.resolveStartTrigger(
+                intentAction = VpnStartupPolicy.VPN_SERVICE_INTERFACE_ACTION,
+                extraTrigger = "PACKAGE_REPLACED",
+            ),
+        )
     }
 
     @Test
