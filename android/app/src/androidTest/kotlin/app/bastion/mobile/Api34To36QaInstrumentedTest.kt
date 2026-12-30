@@ -10,6 +10,7 @@ import android.util.Log
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -39,6 +40,7 @@ import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
 import app.bastion.mobile.ui.MainActivity
+import app.bastion.mobile.ui.screens.ADVANCED_SETTINGS_TOGGLE_TAG
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -172,16 +174,20 @@ class Api34To36QaInstrumentedTest {
 
             composeRule.onNodeWithText("Settings").performClick()
             composeRule.waitUntil(timeoutMillis = 8_000L) {
+                composeRule.onAllNodesWithText("Advanced settings").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag(ADVANCED_SETTINGS_TOGGLE_TAG).performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
                 composeRule.onAllNodesWithText("Backup and transfer").fetchSemanticsNodes().isNotEmpty()
             }
-            composeRule.onNodeWithText("Export JSON").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("Import JSON").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Save to file").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Load from file").performScrollTo().assertIsDisplayed()
 
             // Open the actual AccessibilityDisclosureDialog UI and assert the Private Space notice renders.
             val triggerText = if (composeRule.onAllNodesWithText("Review disclosure").fetchSemanticsNodes().isNotEmpty()) {
                 "Review disclosure"
             } else {
-                "Enable Accessibility guard"
+                "Turn on extra blocking"
             }
             composeRule.onNodeWithText(triggerText).performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 8_000L) {

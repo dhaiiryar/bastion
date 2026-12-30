@@ -20,19 +20,19 @@ enum class BastionThemePreset(
     OBSIDIAN_EMBER(
         id = "obsidian_ember",
         label = "Obsidian & Ember",
-        description = "Graphite neutrals with vermilion accent. Default brand theme.",
+        description = "Dark gray with a warm red accent. The default look.",
         swatches = listOf(Color(0xFF0C0D0F), Color(0xFF1A1D22), Color(0xFFE8503A)),
     ),
     COLD_STEEL(
         id = "cold_steel",
         label = "Cold Steel",
-        description = "Cool gunmetal neutrals with calm steel-cyan accent.",
+        description = "Dark blue-gray with a calm light blue accent.",
         swatches = listOf(Color(0xFF0D1014), Color(0xFF1B222C), Color(0xFF67B7DC)),
     ),
     BASALT_BRASS(
         id = "basalt_brass",
         label = "Basalt & Brass",
-        description = "Warm basalt neutrals with burnished brass accent.",
+        description = "Dark brown with a warm gold accent.",
         swatches = listOf(Color(0xFF11100E), Color(0xFF221F1B), Color(0xFFD4A14A)),
     ),
     ;

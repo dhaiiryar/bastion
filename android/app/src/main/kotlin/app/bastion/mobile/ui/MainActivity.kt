@@ -292,6 +292,8 @@ class MainActivity : ComponentActivity() {
                                 buildRestartLock = { app.repository.buildRestartLock() },
                                 buildPasswordLock = { pw -> app.repository.buildPasswordLock(pw) },
                                 generateChallenge = { len -> app.repository.generateChallenge(len) },
+                                usageAccessGranted = health.usageStatsGranted,
+                                onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
                             )
                             NavTab.SCHEDULE -> ScheduleScreen(
                                 blocks = blocks,
