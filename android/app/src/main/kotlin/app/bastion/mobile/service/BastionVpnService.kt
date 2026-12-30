@@ -15,9 +15,11 @@ import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.CidrPrefix
 import app.bastion.mobile.core.CidrRouting
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.ProtectionRoutingPolicy
 import app.bastion.mobile.core.TunnelPrepareDecision
 import app.bastion.mobile.core.VpnStartTrigger
 import app.bastion.mobile.core.VpnStartupPolicy
+import app.bastion.mobile.data.RuntimePolicyBundle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -330,6 +332,16 @@ class BastionVpnService : VpnService() {
         serviceScope.launch {
             val app = application as BastionApplication
             if (session.overrideRulesJson == null) {
+                val bundle = app.repository.loadRuntimeBundle()
+                if (!ProtectionRoutingPolicy.shouldStartVpn(bundle.hasWebRules, null)) {
+                    val prefs = app.repository.getPreferences()
+                    transitionFromVpnToAppGuard(
+                        app = app,
+                        bundle = bundle,
+                        protectionRequested = prefs.vpnDesiredEnabled,
+                    )
+                    return@launch
+                }
                 val prefs = app.repository.getPreferences()
                 val desiredOverride = prefs.upstreamDnsOverride.trim().takeIf { it.isNotEmpty() }
                 if (prefs.bypassLan != session.bypassLan || desiredOverride != session.upstreamOverride) {
@@ -389,6 +401,18 @@ class BastionVpnService : VpnService() {
             }
 
             if (overrideRulesJson == null) {
+                val bundle = app.repository.loadRuntimeBundle()
+                if (!ProtectionRoutingPolicy.shouldStartVpn(bundle.hasWebRules, null)) {
+                    Log.i(TAG, "Skipping VPN start (trigger=$trigger): no enabled block has website rules")
+                    transitionFromVpnToAppGuard(
+                        app = app,
+                        bundle = bundle,
+                        protectionRequested = prefs.vpnDesiredEnabled || trigger == VpnStartTrigger.EXPLICIT,
+                        startAttemptId = attemptId,
+                        startId = startId,
+                    )
+                    return
+                }
                 // Auto-start checks for another active VPN before prepare(), because prepare()
                 // disconnects any pre-existing non-Always-on VPN once our app is pre-consented.
                 val preAbort = VpnStartupPolicy.shouldAbortBeforePrepare(
@@ -539,6 +563,46 @@ class BastionVpnService : VpnService() {
                 stateError = "${t::class.java.simpleName}: ${t.message}",
             )
         }
+    }
+
+    private suspend fun transitionFromVpnToAppGuard(
+        app: BastionApplication,
+        bundle: RuntimePolicyBundle,
+        protectionRequested: Boolean,
+        startAttemptId: Long? = null,
+        startId: Int? = null,
+    ) {
+        if (startAttemptId != null && startAttemptSeq.get() != startAttemptId) return
+        // Stop the tunnel before persisting preferences so the resulting policy-changed callback
+        // cannot re-enter this transition while the VPN is still marked active.
+        BastionVpnState.lastError.set(null)
+        stopTunnel()
+        BastionVpnState.running.set(false)
+        val updated = app.repository.updatePreferences { current ->
+            current.copy(
+                vpnDesiredEnabled = false,
+                appBlockingDesiredEnabled = ProtectionRoutingPolicy.appBlockingDesiredAfterWebRuleRemoval(
+                    currentAppBlockingDesired = current.appBlockingDesiredEnabled,
+                    protectionRequested = current.vpnDesiredEnabled || protectionRequested,
+                    hasAppRules = bundle.hasAppRules,
+                ),
+            )
+        }
+        BastionTileService.requestUpdate(this)
+        if (updated.appBlockingDesiredEnabled && !BastionEnforcementService.running.get()) {
+            try {
+                startForegroundService(
+                    Intent(this, BastionEnforcementService::class.java).apply {
+                        action = BastionEnforcementService.ACTION_START
+                    },
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not start standalone app guard after leaving VPN mode", t)
+            }
+        } else {
+            EnforcementCoordinator.stopIfIdle(this)
+        }
+        stopSelfIfOwned(startId)
     }
 
     private suspend fun handleStartupFailure(

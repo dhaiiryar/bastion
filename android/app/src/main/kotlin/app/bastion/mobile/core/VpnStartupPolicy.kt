@@ -53,30 +53,35 @@ object VpnStartupPolicy {
         hasVpnConsent: Boolean,
         otherVpnActive: Boolean,
         isPackageReplaced: Boolean,
+        hasWebRules: Boolean = true,
+        hasAppRules: Boolean = false,
     ): BootStartPlan {
         val contextLabel = if (isPackageReplaced) "app update" else "reboot"
+        val vpnWanted = vpnDesiredEnabled && hasWebRules
+        val appGuardWanted = appBlockingDesiredEnabled ||
+            (vpnDesiredEnabled && !hasWebRules && hasAppRules)
         return when {
-            vpnDesiredEnabled && otherVpnActive -> BootStartPlan(
+            vpnWanted && otherVpnActive -> BootStartPlan(
                 startVpn = false,
-                startAppEnforcement = appBlockingDesiredEnabled,
+                startAppEnforcement = appGuardWanted,
                 alertTitle = "Open Bastion to resume protection",
                 failureMessage = "Bastion VPN did not start after $contextLabel because another VPN is active. Open Bastion and tap Turn on VPN to switch protection.",
                 logReason = "other_vpn_active",
             )
-            vpnDesiredEnabled && !hasVpnConsent -> BootStartPlan(
+            vpnWanted && !hasVpnConsent -> BootStartPlan(
                 startVpn = false,
-                startAppEnforcement = appBlockingDesiredEnabled,
+                startAppEnforcement = appGuardWanted,
                 alertTitle = "Open Bastion to resume protection",
                 failureMessage = "Bastion VPN did not start after $contextLabel because VPN permission is required. Open Bastion and tap Turn on VPN to resume protection.",
                 logReason = "missing_vpn_consent",
             )
-            vpnDesiredEnabled -> BootStartPlan(
+            vpnWanted -> BootStartPlan(
                 startVpn = true,
                 startAppEnforcement = false,
             )
             else -> BootStartPlan(
                 startVpn = false,
-                startAppEnforcement = appBlockingDesiredEnabled,
+                startAppEnforcement = appGuardWanted,
             )
         }
     }

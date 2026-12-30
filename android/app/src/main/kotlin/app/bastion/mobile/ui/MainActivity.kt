@@ -45,6 +45,8 @@ import app.bastion.mobile.core.AppEnforcementPolicy
 import app.bastion.mobile.core.HealthIssue
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.ProtectionRoute
+import app.bastion.mobile.core.ProtectionRoutingPolicy
 import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.VpnDisclosureGate
 import app.bastion.mobile.core.VpnDisclosureState
@@ -157,8 +159,26 @@ class MainActivity : ComponentActivity() {
                 blocks = bundle.managedBlocks
                 hasWebRules = bundle.hasWebRules
                 hasAppRules = bundle.hasAppRules
+                if (ProtectionRoutingPolicy.shouldMigrateFromVpnPrefs(prefs.vpnDesiredEnabled, bundle.hasWebRules)) {
+                    app.repository.updatePreferences { current ->
+                        if (!ProtectionRoutingPolicy.shouldMigrateFromVpnPrefs(current.vpnDesiredEnabled, bundle.hasWebRules)) {
+                            current
+                        } else {
+                            current.copy(
+                                vpnDesiredEnabled = false,
+                                appBlockingDesiredEnabled = ProtectionRoutingPolicy.appBlockingDesiredAfterWebRuleRemoval(
+                                    currentAppBlockingDesired = current.appBlockingDesiredEnabled,
+                                    protectionRequested = current.vpnDesiredEnabled,
+                                    hasAppRules = bundle.hasAppRules,
+                                ),
+                            )
+                        }
+                    }
+                }
+                val appGuardDesired = prefs.appBlockingDesiredEnabled ||
+                    (prefs.vpnDesiredEnabled && bundle.hasAppRules && !bundle.hasWebRules)
                 if (AppEnforcementPolicy.shouldRunStandaloneService(
-                        appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+                        appBlockingDesiredEnabled = appGuardDesired,
                         vpnRunning = vpnSnapshot.running,
                     )
                 ) {
@@ -189,6 +209,19 @@ class MainActivity : ComponentActivity() {
                 firefoxBridgeLastHeartbeatAtSecs = prefs.firefoxBridgeLastHeartbeatAtSecs,
                 nowEpochSecs = nowEpochSecs,
             )
+
+            val startProtection: () -> Unit = {
+                when (ProtectionRoutingPolicy.routeFor(hasWebRules, hasAppRules)) {
+                    ProtectionRoute.VPN -> requestAndStartVpn(fromExplicitAction = true)
+                    ProtectionRoute.APP_GUARD -> {
+                        scope.launch {
+                            setStandaloneAppGuard(app, enabled = true)
+                            refreshToken += 1
+                        }
+                    }
+                    ProtectionRoute.NONE -> currentTab = NavTab.BLOCKS
+                }
+            }
 
             BastionTheme(preset = theme, uiScale = uiScale) {
                 val p = LocalBastionPalette.current
@@ -227,7 +260,7 @@ class MainActivity : ComponentActivity() {
                                 appGuardRunning = appGuardRunning,
                                 health = health,
                                 clockStatus = clockStatus,
-                                onStartVpn = { requestAndStartVpn(fromExplicitAction = true) },
+                                onStartVpn = startProtection,
                                 onStopVpn = {
                                     scope.launch { stopVpnService(app) }
                                 },

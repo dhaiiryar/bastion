@@ -3,6 +3,7 @@ package app.bastion.mobile.ui
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -29,6 +30,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.BastionApplication
+import app.bastion.mobile.core.BlockedAlertCoordinator
+import app.bastion.mobile.service.BastionAccessibilityService
+import app.bastion.mobile.service.NotificationHelper
 import app.bastion.mobile.ui.components.BastionEmblem
 import app.bastion.mobile.ui.components.PillBadge
 import app.bastion.mobile.ui.components.SurfaceCard
@@ -36,6 +40,8 @@ import app.bastion.mobile.ui.theme.BastionTheme
 import app.bastion.mobile.ui.theme.BastionThemePreset
 import app.bastion.mobile.ui.theme.BastionUiScale
 import app.bastion.mobile.ui.theme.LocalBastionPalette
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Non-deceptive block screen displayed when Usage Access or Accessibility detects a blocked app or URL rule. */
 class BlockedAppActivity : ComponentActivity() {
@@ -44,6 +50,14 @@ class BlockedAppActivity : ComponentActivity() {
         const val EXTRA_APP_LABEL = "blocked_app_label"
         const val EXTRA_BLOCK_NAMES = "blocked_block_names"
         const val EXTRA_BLOCK_REASON = "blocked_reason"
+
+        private val showing = AtomicBoolean(false)
+        private val showingPackage = AtomicReference<String?>(null)
+
+        fun isShowing(): Boolean = showing.get()
+
+        fun isShowingFor(packageName: String): Boolean =
+            showing.get() && showingPackage.get() == packageName
     }
 
     private val pkgState = mutableStateOf("Unknown app")
@@ -54,6 +68,14 @@ class BlockedAppActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyIntentExtras(intent)
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    goHome()
+                }
+            },
+        )
 
         setContent {
             val app = application as BastionApplication
@@ -140,10 +162,33 @@ class BlockedAppActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        val pkg = pkgState.value
+        showing.set(true)
+        showingPackage.set(pkg)
+        NotificationHelper.cancelAlert(this, BlockedAlertCoordinator.accessibilityAppNotificationId(pkg))
+        NotificationHelper.cancelAlert(this, BlockedAlertCoordinator.enforcementAppNotificationId(pkg))
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         applyIntentExtras(intent)
+    }
+
+    override fun onStop() {
+        if (showing.compareAndSet(true, false)) {
+            showingPackage.set(null)
+            BastionAccessibilityService.resetBlockDebounce()
+        }
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        showing.set(false)
+        showingPackage.set(null)
+        super.onDestroy()
     }
 
     private fun applyIntentExtras(intent: Intent?) {
@@ -156,6 +201,9 @@ class BlockedAppActivity : ComponentActivity() {
         labelState.value = label
         blockNamesState.value = blockNames
         reasonState.value = reason
+        if (showing.get()) {
+            showingPackage.set(pkg)
+        }
     }
 
     private fun goHome() {
@@ -163,7 +211,10 @@ class BlockedAppActivity : ComponentActivity() {
             addCategory(Intent.CATEGORY_HOME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
         }
-        startActivity(home)
+        try {
+            startActivity(home)
+        } catch (_: Throwable) {
+        }
         finish()
     }
 }

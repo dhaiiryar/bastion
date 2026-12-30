@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -11,6 +13,7 @@ import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.AccessibilityConsentState
 import app.bastion.mobile.core.AccessibilityRuntimeState
 import app.bastion.mobile.core.BlockedAlertCoordinator
+import app.bastion.mobile.core.BlockedPresentationPolicy
 import app.bastion.mobile.core.BrowserUrlInspector
 import app.bastion.mobile.core.SafeRecovery
 import app.bastion.mobile.core.SupportedBrowser
@@ -53,8 +56,53 @@ class BastionAccessibilityService : AccessibilityService() {
         @Volatile
         private var activeInstance: BastionAccessibilityService? = null
 
+        fun isConnected(): Boolean = activeInstance != null
+
         fun notifyPolicyChanged() {
             activeInstance?.refreshCacheAsync()
+        }
+
+        /**
+         * Lets `EnforcementCoordinator` reuse the AccessibilityService's background-activity
+         * exemption so allowance exhaustion can show the block screen over the foreground app.
+         */
+        fun requestBlockedAppOverlay(
+            packageName: String,
+            label: String,
+            blockNames: List<String>,
+        ): Boolean {
+            val service = activeInstance ?: return false
+            return service.mainHandler.post {
+                if (activeInstance === service) {
+                    service.presentBlockedScreen(
+                        packageName = packageName,
+                        label = label,
+                        blockNames = blockNames,
+                        reason = null,
+                        notifKey = BlockedAlertCoordinator.appAlertKey(packageName),
+                        notifId = BlockedAlertCoordinator.accessibilityAppNotificationId(packageName),
+                        nowElapsed = SystemClock.elapsedRealtime(),
+                    )
+                }
+            }
+        }
+
+        /** Sends the user home when a blocked app cannot be covered by the block screen. */
+        fun leaveBlockedApp(): Boolean {
+            val service = activeInstance ?: return false
+            return service.mainHandler.post {
+                if (activeInstance === service) {
+                    service.performGlobalAction(GLOBAL_ACTION_HOME)
+                }
+            }
+        }
+
+        /** Re-arms immediate re-entry blocking after the block screen leaves the foreground. */
+        fun resetBlockDebounce() {
+            activeInstance?.let { service ->
+                service.lastBlockTarget.set(null)
+                service.lastBlockMs.set(0L)
+            }
         }
     }
 
@@ -78,6 +126,7 @@ class BastionAccessibilityService : AccessibilityService() {
         val nowElapsed: Long,
     )
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val evalScope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val evalLock = Any()
@@ -372,7 +421,15 @@ class BastionAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (BlockedAlertCoordinator.shouldPostAlert(notifKey, nowElapsed)) {
+        val overlayStarted = try {
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (BlockedPresentationPolicy.shouldPostFallbackNotification(overlayStarted) &&
+            BlockedAlertCoordinator.shouldPostAlert(notifKey, nowElapsed)
+        ) {
             val tapIntent = PendingIntent.getActivity(
                 this,
                 notifId,
@@ -387,11 +444,6 @@ class BastionAccessibilityService : AccessibilityService() {
                 body = body,
                 tapIntent = tapIntent,
             )
-        }
-
-        try {
-            startActivity(intent)
-        } catch (_: Throwable) {
         }
     }
 

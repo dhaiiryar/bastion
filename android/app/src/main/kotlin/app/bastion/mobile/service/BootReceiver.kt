@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.PermissionHealthInspector
+import app.bastion.mobile.core.ProtectionRoutingPolicy
 import app.bastion.mobile.core.VpnStartTrigger
 import app.bastion.mobile.core.VpnStartupPolicy
 import kotlinx.coroutines.runBlocking
@@ -46,7 +47,24 @@ class BootReceiver : BroadcastReceiver() {
                     } catch (t: Throwable) {
                         Log.e(TAG, "Reminder reschedule failed during $intentAction", t)
                     }
-                    val prefs = app.repository.getPreferences()
+                    val bundle = app.repository.loadRuntimeBundle()
+                    var prefs = app.repository.getPreferences()
+                    if (ProtectionRoutingPolicy.shouldMigrateFromVpnPrefs(prefs.vpnDesiredEnabled, bundle.hasWebRules)) {
+                        prefs = app.repository.updatePreferences { current ->
+                            if (!ProtectionRoutingPolicy.shouldMigrateFromVpnPrefs(current.vpnDesiredEnabled, bundle.hasWebRules)) {
+                                current
+                            } else {
+                                current.copy(
+                                    vpnDesiredEnabled = false,
+                                    appBlockingDesiredEnabled = ProtectionRoutingPolicy.appBlockingDesiredAfterWebRuleRemoval(
+                                        currentAppBlockingDesired = current.appBlockingDesiredEnabled,
+                                        protectionRequested = current.vpnDesiredEnabled,
+                                        hasAppRules = bundle.hasAppRules,
+                                    ),
+                                )
+                            }
+                        }
+                    }
                     vpnDesired = prefs.vpnDesiredEnabled
                     if (intentAction == Intent.ACTION_BOOT_COMPLETED || intentAction == Intent.ACTION_MY_PACKAGE_REPLACED) {
                         val isPackageReplaced = intentAction == Intent.ACTION_MY_PACKAGE_REPLACED
@@ -61,6 +79,8 @@ class BootReceiver : BroadcastReceiver() {
                             hasVpnConsent = PermissionHealthInspector.hasVpnConsent(app),
                             otherVpnActive = PermissionHealthInspector.isOtherVpnActive(app, false),
                             isPackageReplaced = isPackageReplaced,
+                            hasWebRules = bundle.hasWebRules,
+                            hasAppRules = bundle.hasAppRules,
                         )
                         if (plan.startVpn) {
                             safeStartForeground(

@@ -117,6 +117,51 @@ class VpnStartupPolicyTest {
     }
 
     @Test
+    fun evaluateBootStartRoutesAppOnlyBlocksToAppGuardWithoutVpnOrAlerts() {
+        val appOnly = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = false,
+            hasVpnConsent = false,
+            otherVpnActive = true,
+            isPackageReplaced = false,
+            hasWebRules = false,
+            hasAppRules = true,
+        )
+        assertFalse(appOnly.startVpn)
+        assertTrue(appOnly.startAppEnforcement)
+        assertNull(appOnly.alertTitle)
+        assertNull(appOnly.failureMessage)
+        assertNull(appOnly.logReason)
+
+        val noRules = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = false,
+            hasVpnConsent = true,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+            hasWebRules = false,
+            hasAppRules = false,
+        )
+        assertFalse(noRules.startVpn)
+        assertFalse(noRules.startAppEnforcement)
+        assertNull(noRules.alertTitle)
+        assertNull(noRules.failureMessage)
+        assertNull(noRules.logReason)
+
+        val webAndApp = VpnStartupPolicy.evaluateBootStart(
+            vpnDesiredEnabled = true,
+            appBlockingDesiredEnabled = true,
+            hasVpnConsent = true,
+            otherVpnActive = false,
+            isPackageReplaced = false,
+            hasWebRules = true,
+            hasAppRules = true,
+        )
+        assertTrue(webAndApp.startVpn)
+        assertFalse(webAndApp.startAppEnforcement)
+    }
+
+    @Test
     fun evaluateBootStartLeavesVpnOffQuietlyWhenNotDesired() {
         val appOnly = VpnStartupPolicy.evaluateBootStart(
             vpnDesiredEnabled = false,

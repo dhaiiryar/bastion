@@ -12,6 +12,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import app.bastion.mobile.BastionApplication
 import app.bastion.mobile.core.BlockedAlertCoordinator
+import app.bastion.mobile.core.BlockedAppPresenter
+import app.bastion.mobile.core.BlockedAppRequest
 import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.core.SafeRecovery
 import app.bastion.mobile.core.formatDurationShort
@@ -30,6 +32,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Shared foreground app monitoring, allowance accounting, and Pomodoro transition coordinator. */
 object EnforcementCoordinator {
+    private const val FALLBACK_NOTIFICATION_DELAY_MS = 700L
+
     private val running = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loopJob: Job? = null
@@ -118,6 +122,9 @@ object EnforcementCoordinator {
     /** Tracks foreground changes and clears the departed package's shared alert debounce. */
     private fun updateForegroundPackage(newPackage: String?) {
         val previous = currentForegroundPkg.getAndSet(newPackage)
+        if (previous != newPackage) {
+            lastBlockLaunchElapsedMs.set(0L)
+        }
         if (previous != null && previous != newPackage) {
             BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(previous))
         }
@@ -223,42 +230,81 @@ object EnforcementCoordinator {
                 } catch (_: Throwable) {
                     fgPkg
                 }
-                val blockIntent = Intent(app, BlockedAppActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    putExtra(BlockedAppActivity.EXTRA_PACKAGE_NAME, fgPkg)
-                    putExtra(BlockedAppActivity.EXTRA_APP_LABEL, appLabel)
-                    putStringArrayListExtra(
-                        BlockedAppActivity.EXTRA_BLOCK_NAMES,
-                        ArrayList(match.matchedBlockNames),
-                    )
-                }
-                val tapPendingIntent = PendingIntent.getActivity(
-                    app,
-                    fgPkg.hashCode(),
-                    blockIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                presentBlockedApp(
+                    app = app,
+                    request = BlockedAppRequest(
+                        packageName = fgPkg,
+                        appLabel = appLabel,
+                        blockNames = match.matchedBlockNames,
+                    ),
                 )
-                // Always post a high-priority fallback notification (no overlay permission) so Android 14-16
-                // Background Activity Launch restrictions never suppress a blocked-app notice silently.
-                val alertKey = BlockedAlertCoordinator.appAlertKey(fgPkg)
-                if (BlockedAlertCoordinator.shouldPostAlert(alertKey, nowElapsedMs)) {
-                    val blocksLabel = match.matchedBlockNames.joinToString(", ")
-                    NotificationHelper.postBlockedAppAlert(
-                        context = app,
-                        notifId = BlockedAlertCoordinator.enforcementAppNotificationId(fgPkg),
-                        title = "$appLabel is blocked",
-                        body = "Blocked by $blocksLabel. Tap to view details.",
-                        tapIntent = tapPendingIntent,
-                    )
-                }
-                try {
-                    app.startActivity(blockIntent)
-                } catch (_: Throwable) {
-                }
             } else if (!match.blocked) {
                 BlockedAlertCoordinator.clearAlertKey(BlockedAlertCoordinator.appAlertKey(fgPkg))
             }
         }
+    }
+
+    private fun presentBlockedApp(app: BastionApplication, request: BlockedAppRequest) {
+        val presenter = BlockedAppPresenter(
+            isOverlayShowing = { pkg -> BlockedAppActivity.isShowingFor(pkg) },
+            isAccessibilityConnected = { BastionAccessibilityService.isConnected() },
+            showViaAccessibility = { req ->
+                BastionAccessibilityService.requestBlockedAppOverlay(
+                    packageName = req.packageName,
+                    label = req.appLabel,
+                    blockNames = req.blockNames,
+                )
+            },
+            showDirect = { req ->
+                try {
+                    app.startActivity(buildBlockedAppIntent(app, req))
+                } catch (_: Throwable) {
+                }
+            },
+            postFallbackNotification = { req -> postBlockedAppFallbackNotification(app, req) },
+            sendHome = { BastionAccessibilityService.leaveBlockedApp() },
+            scheduleFallbackNotificationCheck = { check ->
+                scope.launch {
+                    delay(FALLBACK_NOTIFICATION_DELAY_MS)
+                    try {
+                        check(request.packageName)
+                    } catch (_: Throwable) {
+                    }
+                }
+            },
+        )
+        presenter.present(request)
+    }
+
+    private fun buildBlockedAppIntent(app: BastionApplication, request: BlockedAppRequest): Intent =
+        Intent(app, BlockedAppActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(BlockedAppActivity.EXTRA_PACKAGE_NAME, request.packageName)
+            putExtra(BlockedAppActivity.EXTRA_APP_LABEL, request.appLabel)
+            putStringArrayListExtra(
+                BlockedAppActivity.EXTRA_BLOCK_NAMES,
+                ArrayList(request.blockNames),
+            )
+        }
+
+    private fun postBlockedAppFallbackNotification(app: BastionApplication, request: BlockedAppRequest) {
+        val alertKey = BlockedAlertCoordinator.appAlertKey(request.packageName)
+        if (!BlockedAlertCoordinator.shouldPostAlert(alertKey, SystemClock.elapsedRealtime())) return
+        val blockIntent = buildBlockedAppIntent(app, request)
+        val tapPendingIntent = PendingIntent.getActivity(
+            app,
+            request.packageName.hashCode(),
+            blockIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val blocksLabel = request.blockNames.joinToString(", ")
+        NotificationHelper.postBlockedAppAlert(
+            context = app,
+            notifId = BlockedAlertCoordinator.enforcementAppNotificationId(request.packageName),
+            title = "${request.appLabel} is blocked",
+            body = "Blocked by $blocksLabel. Tap to view details.",
+            tapIntent = tapPendingIntent,
+        )
     }
 
     private fun notifyIfActiveBlocksChanged(app: BastionApplication, activeBlockIds: Set<String>) {
