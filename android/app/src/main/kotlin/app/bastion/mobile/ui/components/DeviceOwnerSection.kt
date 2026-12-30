@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.bastion.mobile.core.CoreLock
+import app.bastion.mobile.core.SettingsHelpCatalog
 import app.bastion.mobile.core.deviceowner.DeviceOwnerApplyResult
 import app.bastion.mobile.core.deviceowner.DeviceOwnerConstants
 import app.bastion.mobile.core.deviceowner.DeviceOwnerReleaseResult
@@ -62,7 +63,7 @@ fun DeviceOwnerSection(
     val scope = rememberCoroutineScope()
     val backend = remember { DeviceOwnerBackendFactory.get() }
 
-    SectionLabel("Managed Device Owner (optional)")
+    SectionLabelWithInfo("Managed phone control (optional)", SettingsHelpCatalog.DEVICE_OWNER)
 
     if (!backend.flavorSupported) {
         SurfaceCard {

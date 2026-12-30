@@ -57,6 +57,7 @@ import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.ImportPreview
 import app.bastion.mobile.core.PermissionHealthSnapshot
 import app.bastion.mobile.core.ReminderBounds
+import app.bastion.mobile.core.SettingsHelpCatalog
 import app.bastion.mobile.core.SyncSupport
 import app.bastion.mobile.core.RestrictedSettingsGuide
 import app.bastion.mobile.core.RestrictedSettingsStatus
@@ -73,6 +74,8 @@ import app.bastion.mobile.ui.components.MetricPair
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
 import app.bastion.mobile.ui.components.SectionLabel
+import app.bastion.mobile.ui.components.SectionLabelWithInfo
+import app.bastion.mobile.ui.components.SettingsInfoIcon
 import app.bastion.mobile.ui.components.SurfaceCard
 import app.bastion.mobile.ui.theme.BastionThemePreset
 import app.bastion.mobile.ui.theme.BastionUiScale
@@ -91,6 +94,8 @@ import java.security.SecureRandom
 import java.util.TimeZone
 
 const val APP_GUARD_TOGGLE_TAG = "settings_app_guard_toggle"
+const val ADVANCED_SETTINGS_TOGGLE_TAG = "settings_advanced_toggle"
+const val ADVANCED_SETTINGS_CARD_TAG = "settings_advanced_card"
 
 @Composable
 fun SettingsScreen(
@@ -153,6 +158,7 @@ fun SettingsScreen(
     var leadError by remember { mutableStateOf<String?>(null) }
     var upstreamInput by remember(prefs.upstreamDnsOverride) { mutableStateOf(prefs.upstreamDnsOverride) }
     var upstreamError by remember { mutableStateOf<String?>(null) }
+    var showAdvanced by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var diagOutput by remember { mutableStateOf<String?>(null) }
     var diagRunning by remember { mutableStateOf(false) }
@@ -268,51 +274,93 @@ fun SettingsScreen(
     ) {
         PageHeader(
             title = "Settings",
-            subtitle = "Saved locally on this device",
-            trailing = { PillBadge(text = "Offline", color = p.ok) },
+            subtitle = "Saved on this phone",
+            trailing = { PillBadge(text = "Works offline", color = p.ok) },
         )
 
-        // Theme cards matching desktop Obsidian & Ember, Cold Steel, Basalt & Brass
-        SectionLabel("Theme")
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            BastionThemePreset.entries.forEach { preset ->
-                val selected = preset == activeTheme
-                SurfaceCard(
-                    modifier = Modifier.clickable { onUpdatePrefs { it.copy(themeId = preset.id) } },
-                    borderColor = if (selected) p.accent else p.border,
-                    backgroundColor = if (selected) p.bgElevated else p.bgSurface,
-                    padding = 14.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(preset.label, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            Text(preset.description, color = p.textSecondary, fontSize = 12.sp)
-                        }
-                        if (selected) {
-                            PillBadge(text = "Active", color = p.accent)
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        preset.swatches.forEach { swatch ->
-                            Box(
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .background(swatch, CircleShape)
-                                    .border(1.dp, p.borderStrong, CircleShape),
+        SectionLabel("Appearance")
+        SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Theme",
+                    color = p.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInfoIcon(SettingsHelpCatalog.THEME)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                BastionThemePreset.entries.forEach { preset ->
+                    val selected = preset == activeTheme
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (selected) p.bgElevated else p.bgSurface,
+                                RoundedCornerShape(10.dp),
                             )
+                            .border(
+                                1.dp,
+                                if (selected) p.accent else p.border,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable { onUpdatePrefs { it.copy(themeId = preset.id) } }
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(preset.label, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(preset.description, color = p.textSecondary, fontSize = 12.sp)
+                            }
+                            if (selected) {
+                                PillBadge(text = "Selected", color = p.accent)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            preset.swatches.forEach { swatch ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .background(swatch, CircleShape)
+                                        .border(1.dp, p.borderStrong, CircleShape),
+                                )
+                            }
                         }
                     }
                 }
             }
-        }
-
-        // Display scale
-        SectionLabel("Display scale")
-        SurfaceCard {
+            HorizontalDivider(color = p.border)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Text and button size",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Makes everything easier to read.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.TEXT_SIZE)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BastionUiScale.entries.forEach { scale ->
                     FilterChip(
@@ -324,26 +372,39 @@ fun SettingsScreen(
             }
         }
 
-        // Block-start reminders
-        SectionLabel("Block reminders")
+        SectionLabel("Reminders")
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Remind before block starts", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Uses exact alarms when permitted; falls back to inexact timing otherwise.",
+                        "Remind me before a block starts",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "A notification arrives a few minutes before a scheduled block starts.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
                 }
+                SettingsInfoIcon(SettingsHelpCatalog.BLOCK_REMINDERS)
                 Switch(
                     checked = prefs.remindersEnabled,
                     onCheckedChange = { on -> onUpdatePrefs { it.copy(remindersEnabled = on) } },
                 )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "How early to remind you",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInfoIcon(SettingsHelpCatalog.REMINDER_LEAD_TIME)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ReminderBounds.PRESET_MINUTES.forEach { mins ->
@@ -353,7 +414,7 @@ fun SettingsScreen(
                             leadError = null
                             onUpdatePrefs { it.copy(reminderLeadMinutes = mins) }
                         },
-                        label = { Text("${mins}m") },
+                        label = { Text("$mins min") },
                     )
                 }
             }
@@ -361,7 +422,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = leadInput,
                     onValueChange = { leadInput = it },
-                    label = { Text("Custom minutes (1–1440)") },
+                    label = { Text("Other time (1–1440 minutes)") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -375,24 +436,31 @@ fun SettingsScreen(
                             .onFailure { leadError = it.message }
                     },
                 ) {
-                    Text("Apply")
+                    Text("Save")
                 }
             }
             leadError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
         }
 
-        // Allowance warnings
-        SectionLabel("Allowance warnings")
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Warn before allowance expires", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("Alerts at 5m and 1m remaining by default.", color = p.textMuted, fontSize = 12.sp)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Warn me before time runs out",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Uses notifications to warn you when only a little time is left.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
                 }
+                SettingsInfoIcon(SettingsHelpCatalog.ALLOWANCE_WARNINGS)
                 Switch(
                     checked = prefs.allowanceWarningsEnabled,
                     onCheckedChange = { on -> onUpdatePrefs { it.copy(allowanceWarningsEnabled = on) } },
@@ -400,30 +468,140 @@ fun SettingsScreen(
             }
         }
 
-        // Local VPN routing & DNS
-        SectionLabel("Local VPN and DNS")
+        SectionLabelWithInfo("App blocking", SettingsHelpCatalog.APP_BLOCKING)
+        val appGuardStatus = AppEnforcementPolicy.resolveStatus(
+            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
+            appGuardRunning = appGuardRunning,
+            vpnRunning = health.vpnRunning,
+            usageStatsGranted = health.usageStatsGranted,
+        )
+        val (appGuardLabel, appGuardColor) = when (appGuardStatus) {
+            AppGuardStatus.ACTIVE -> "Active" to p.ok
+            AppGuardStatus.PAUSED_FOR_VPN -> "VPN active" to p.ok
+            AppGuardStatus.NEEDS_USAGE_ACCESS -> "Needs access" to p.warn
+            AppGuardStatus.STARTING -> "Starting" to p.warn
+            AppGuardStatus.OFF -> "Off" to p.idle
+        }
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Bypass LAN and captive portals", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    Text("Excludes private subnets while still routing active network DNS servers through Bastion.", color = p.textMuted, fontSize = 12.sp)
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Block apps automatically",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Blocks apps on your list or over their time limit when you open them.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
                 }
+                PillBadge(text = appGuardLabel, color = appGuardColor)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (appGuardStatus == AppGuardStatus.PAUSED_FOR_VPN) {
+                        "VPN protection already checks apps. This switch takes over automatically when VPN is off."
+                    } else {
+                        "Keep this on so Bastion can see which app is open and block it."
+                    },
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = prefs.appBlockingDesiredEnabled,
+                    onCheckedChange = onToggleAppGuard,
+                    modifier = Modifier.testTag(APP_GUARD_TOGGLE_TAG),
+                )
+            }
+            if (!health.usageStatsGranted) {
+                Text(
+                    text = "Android needs Usage access so Bastion can tell which app is open.",
+                    color = p.warn,
+                    fontSize = 12.sp,
+                )
+                OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Allow Usage access")
+                }
+            }
+        }
+
+        SurfaceCard(modifier = Modifier.testTag(ADVANCED_SETTINGS_CARD_TAG)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "Advanced settings",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "VPN, DNS, backups, browser extras and troubleshooting.",
+                        color = p.textMuted,
+                        fontSize = 12.sp,
+                    )
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.ADVANCED_SETTINGS)
+                OutlinedButton(
+                    onClick = { showAdvanced = !showAdvanced },
+                    modifier = Modifier.testTag(ADVANCED_SETTINGS_TOGGLE_TAG),
+                ) {
+                    Text(if (showAdvanced) "Hide" else "Show")
+                }
+            }
+        }
+
+        if (showAdvanced) {
+            // Local VPN routing & DNS
+            SectionLabel("Website filtering (VPN and DNS)")
+            SurfaceCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Keep home Wi-Fi and hotel logins working", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("Lets local devices and public Wi-Fi sign-in pages work while blocking stays on.", color = p.textMuted, fontSize = 12.sp)
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.BYPASS_LAN)
                 Switch(
                     checked = prefs.bypassLan,
                     onCheckedChange = { on -> onUpdatePrefs { it.copy(bypassLan = on) } },
                 )
             }
             HorizontalDivider(color = p.border)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Custom DNS server",
+                    color = p.textSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                SettingsInfoIcon(SettingsHelpCatalog.CUSTOM_DNS)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = upstreamInput,
                     onValueChange = { upstreamInput = it },
-                    label = { Text("Upstream DNS override (optional)") },
-                    placeholder = { Text("Auto active network DNS", fontFamily = FontFamily.Monospace) },
+                    label = { Text("Server address (optional)") },
+                    placeholder = { Text("Use internet provider automatically", fontFamily = FontFamily.Monospace) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -451,24 +629,31 @@ fun SettingsScreen(
                 else -> "Unknown"
             }
             MetricPair("Private DNS", privateDnsLabel)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = onOpenNetworkSettings, modifier = Modifier.weight(1f)) {
                     Text("Private DNS")
                 }
+                SettingsInfoIcon(SettingsHelpCatalog.PRIVATE_DNS)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedButton(onClick = onOpenVpnSettings, modifier = Modifier.weight(1f)) {
                     Text("VPN settings")
                 }
+                SettingsInfoIcon(SettingsHelpCatalog.VPN_SETTINGS)
             }
-            OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.fillMaxWidth()) {
-                Text("Battery optimization settings")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
+                    Text("Battery settings")
+                }
+                SettingsInfoIcon(SettingsHelpCatalog.BATTERY_SETTINGS)
             }
         }
 
         // Block backup and transfer via Android SAF
-        SectionLabel("Backup and transfer")
+        SectionLabelWithInfo("Backup and transfer", SettingsHelpCatalog.BACKUP_TRANSFER)
         SurfaceCard {
             Text(
-                text = "Share blocks between desktop Bastion and Android as versioned JSON. Password hashes and device boot IDs are stripped on export.",
+                text = "Save your blocks to a file, or bring them in from another phone or computer. Passwords and device IDs are left out.",
                 color = p.textMuted,
                 fontSize = 12.sp,
             )
@@ -478,7 +663,7 @@ fun SettingsScreen(
                     enabled = !transferBusy,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Export JSON")
+                    Text("Save to file")
                 }
                 OutlinedButton(
                     onClick = {
@@ -487,7 +672,7 @@ fun SettingsScreen(
                     enabled = !transferBusy,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Import JSON")
+                    Text("Load from file")
                 }
             }
             transferStatus?.let { Text(it, color = p.ok, fontSize = 12.sp) }
@@ -623,71 +808,8 @@ fun SettingsScreen(
             }
         }
 
-        // Standalone app guard (runs without local VPN)
-        SectionLabel("App guard (without VPN)")
-        val appGuardStatus = AppEnforcementPolicy.resolveStatus(
-            appBlockingDesiredEnabled = prefs.appBlockingDesiredEnabled,
-            appGuardRunning = appGuardRunning,
-            vpnRunning = health.vpnRunning,
-            usageStatsGranted = health.usageStatsGranted,
-        )
-        val (appGuardLabel, appGuardColor) = when (appGuardStatus) {
-            AppGuardStatus.ACTIVE -> "Active" to p.ok
-            AppGuardStatus.PAUSED_FOR_VPN -> "VPN active" to p.ok
-            AppGuardStatus.NEEDS_USAGE_ACCESS -> "Needs access" to p.warn
-            AppGuardStatus.STARTING -> "Starting" to p.warn
-            AppGuardStatus.OFF -> "Off" to p.idle
-        }
-        SurfaceCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "Run app guard without VPN",
-                    color = p.textPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f),
-                )
-                PillBadge(text = appGuardLabel, color = appGuardColor)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (appGuardStatus == AppGuardStatus.PAUSED_FOR_VPN) {
-                        "Local VPN already monitors app rules, allowances, and break cycles. Standalone mode resumes automatically if VPN stops."
-                    } else {
-                        "Monitors foreground app rules, time allowances, and break cycles when local VPN is off."
-                    },
-                    color = p.textMuted,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = prefs.appBlockingDesiredEnabled,
-                    onCheckedChange = onToggleAppGuard,
-                    modifier = Modifier.testTag(APP_GUARD_TOGGLE_TAG),
-                )
-            }
-            if (!health.usageStatsGranted) {
-                Text(
-                    text = "Usage access is needed to detect foreground apps and track allowances.",
-                    color = p.warn,
-                    fontSize = 12.sp,
-                )
-                OutlinedButton(onClick = onOpenUsageAccessSettings, modifier = Modifier.fillMaxWidth()) {
-                    Text("Grant usage access")
-                }
-            }
-        }
-
-        // Optional AccessibilityService for instant app blocking & best-effort browser URL/path rules
-        SectionLabel("Instant and URL blocking (optional)")
+            // Optional AccessibilityService for instant app blocking & best-effort browser URL/path rules
+            SectionLabelWithInfo("Extra app and website blocking (optional)", SettingsHelpCatalog.ACCESSIBILITY_GUARD)
         val restrictedCopy = RestrictedSettingsGuide.copyFor(health.restrictedSettingsStatus, Build.VERSION.SDK_INT)
         val hasConsent = AccessibilityDisclosurePolicy.hasValidConsent(
             prefs.accessibilityDisclosureAccepted,
@@ -715,13 +837,13 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Accessibility guard",
+                        "Extra app and website blocking",
                         color = p.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Instant foreground app blocking and best-effort address-bar URL rules for Chrome, Brave, Edge, and Firefox.",
+                        "Stops blocked apps the moment they open and checks web addresses in Chrome, Brave, Edge, and Firefox.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -738,17 +860,18 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "Inspect browser address-bar URLs",
+                            "Check web addresses in browsers",
                             color = p.textPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            "Strictly on-device in memory. Never logged, stored, or uploaded.",
+                            "Stays on this phone. Never saved or uploaded.",
                             color = p.textMuted,
                             fontSize = 12.sp,
                         )
                     }
+                    SettingsInfoIcon(SettingsHelpCatalog.ACCESSIBILITY_URL_INSPECTION)
                     Switch(
                         checked = prefs.accessibilityUrlInspectionEnabled,
                         onCheckedChange = { on ->
@@ -783,7 +906,7 @@ fun SettingsScreen(
                     fontSize = 12.sp,
                 )
                 OutlinedButton(onClick = onRequestEnableAccessibility, modifier = Modifier.fillMaxWidth()) {
-                    Text("Enable Accessibility guard")
+                    Text("Turn on extra blocking")
                 }
             }
 
@@ -814,7 +937,7 @@ fun SettingsScreen(
         }
 
         // Opt-in Firefox for Android loopback companion bridge
-        SectionLabel("Firefox for Android companion (optional)")
+        SectionLabelWithInfo("Firefox browser add-on (optional)", SettingsHelpCatalog.FIREFOX_COMPANION)
         val hasBridgeToken = !prefs.firefoxBridgeTokenHash.isNullOrBlank()
         val isBridgePaired = !prefs.firefoxBridgePairedOrigin.isNullOrBlank()
         val lastHeartbeat = prefs.firefoxBridgeLastHeartbeatAtSecs
@@ -835,13 +958,13 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Loopback companion bridge",
+                        "Firefox add-on connection",
                         color = p.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Connects only inside this phone so Firefox can check page rules and track tab time. Other devices on your network cannot reach it.",
+                        "Works only inside this phone so Firefox can check page rules and track tab time. Other devices cannot connect.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -854,7 +977,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Enable Firefox companion",
+                    "Connect Firefox add-on",
                     color = p.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
@@ -1038,7 +1161,7 @@ fun SettingsScreen(
         )
 
         // Opt-in encrypted LAN sync (direct local TCP, no cloud relay)
-        SectionLabel("Encrypted LAN sync")
+        SectionLabelWithInfo("Sync with another device", SettingsHelpCatalog.LAN_SYNC)
         SurfaceCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1047,13 +1170,13 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        "Enable encrypted LAN sync",
+                        "Turn on sync",
                         color = p.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Opt-in direct sync over local Wi-Fi with no cloud servers.",
+                        "Copies blocks to another device running Bastion on the same Wi-Fi. Nothing goes to the cloud.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -1211,7 +1334,7 @@ fun SettingsScreen(
         }
 
         // Privacy, limitations, and safe recovery
-        SectionLabel("Privacy and recovery")
+        SectionLabelWithInfo("Privacy and recovery", SettingsHelpCatalog.PRIVACY_RECOVERY)
         SurfaceCard {
             MetricPair("Version", BuildConfig.VERSION_NAME, monospace = true)
             Text(
@@ -1279,6 +1402,7 @@ fun SettingsScreen(
                     Text(it, color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }
+        }
         }
     }
 }

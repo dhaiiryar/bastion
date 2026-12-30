@@ -36,7 +36,7 @@ Resolve these items before uploading a production or closed-test Android App Bun
 8. **Closed-testing requirement for new personal accounts.**
    If publishing from a personal Google Play developer account created on or after November 13, 2023, production access stays locked until at least 12 opted-in testers stay enrolled continuously for 14 days (section 7).
 9. **Standalone `BastionEnforcementService` toggle and demo video.**
-   `Settings` still provides a reachable **Run app guard without VPN** toggle under **App guard (without VPN)** that persists `AppPreferencesEntity.appBlockingDesiredEnabled` and starts or stops `BastionEnforcementService` when local VPN protection is off.
+   `Settings` now provides a reachable **Block apps automatically** toggle under **App blocking** that persists `AppPreferencesEntity.appBlockingDesiredEnabled` and starts or stops `BastionEnforcementService` when local VPN protection is off.
    Protection is now routed by rule type: **Start protection**, boot resume, and the Quick Settings tile start `BastionVpnService` only when at least one enabled block contains website rules, and otherwise run `BastionEnforcementService` for app-only blocks without requesting or starting VPN.
    When VPN protection is running, `BastionVpnService` owns `EnforcementCoordinator` and stops `BastionEnforcementService` so the two services do not duplicate work or notifications.
    Record Part 2 of Video Script 2 (section 6.2) before Play submission.
@@ -188,9 +188,9 @@ Verify that each answer matches the exact build uploaded for review.
 - **User impact if deferred or interrupted:**
 
 > If deferred or killed by the system, blocked apps can remain open past their schedule or allowance limit, usage-allowance counters stop updating in real time, and Pomodoro break/focus transitions are delayed.
-> While running, Bastion displays an ongoing notification ("Bastion app guard active") and can be stopped from **Overview → Stop app guard** or **Settings → App guard (without VPN)**.
+> While running, Bastion displays an ongoing notification ("Bastion app guard active") and can be stopped from **Overview → Stop app guard** or **Settings → App blocking → Block apps automatically**.
 
-- **User-initiated trigger:** Started automatically when the user taps **Start protection** or the Quick Settings tile with app-only blocks (no website rules), when an existing VPN protection setup loses its last website rules, or when the user turns on **Settings → App guard (without VPN) → Run app guard without VPN** (persisting `appBlockingDesiredEnabled = true`).
+- **User-initiated trigger:** Started automatically when the user taps **Start protection** or the Quick Settings tile with app-only blocks (no website rules), when an existing VPN protection setup loses its last website rules, or when the user turns on **Settings → App blocking → Block apps automatically** (persisting `appBlockingDesiredEnabled = true`).
   When VPN protection is already running for website rules, `EnforcementCoordinator` runs inside `BastionVpnService` instead and `BastionEnforcementService` stops so two enforcement services do not duplicate work.
 - **Demo video link:** `<UNLISTED_YOUTUBE_URL_SPECIAL_USE_APP_GUARD>` (record from section 6.2, Part 2).
 
@@ -379,7 +379,7 @@ Part 1 covers `BastionVpnService` and Part 2 covers standalone `BastionEnforceme
 | 0:12–0:28 | Tap **Start protection** (complete consent/VPN prompt if fresh). Show **Guarding** status. | "Part 1: `BastionVpnService` starts on explicit user action to keep local DNS filtering and bypass dropping active." |
 | 0:28–0:42 | Pull down notification shade showing **Bastion protection active**; press Home to background Bastion and open a browser or another app. | "The persistent notification stays visible while protection continues in the background." |
 | 0:42–0:55 | Return to Bastion and tap **Stop protection** to show the service and notification stop cleanly. | "The user can stop `BastionVpnService` at any time." |
-| 0:55–1:15 | Open **Settings → App guard (without VPN)**, grant **Usage access** if not already enabled, and toggle **Run app guard without VPN** on while VPN is off. Return to **Overview** showing **App guard is active**, then pull down the notification shade showing **Bastion app guard active**. | "Part 2: When VPN filtering is off, `BastionEnforcementService` monitors foreground app rules, allowances, and Pomodoro cycles via `UsageStatsManager`." |
+| 0:55–1:15 | Open **Settings → App blocking**, grant **Usage access** if not already enabled, and toggle **Block apps automatically** on while VPN is off. Return to **Overview** showing **App guard is active**, then pull down the notification shade showing **Bastion app guard active**. | "Part 2: When VPN filtering is off, `BastionEnforcementService` monitors foreground app rules, allowances, and Pomodoro cycles via `UsageStatsManager`." |
 | 1:15–1:30 | Press Home, launch the blocked sample app (Calculator), and show Bastion's `BlockedAppActivity` block screen (notification appears only if the screen cannot be shown); return to Bastion and tap **Stop app guard** (or toggle off in Settings). | "If deferred or interrupted, blocking and allowance cutoffs stop. The user retains full stop control." |
 
 ### 6.3 Video script 3: `AccessibilityService` declaration (~75–105 s)

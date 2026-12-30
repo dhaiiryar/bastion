@@ -65,7 +65,7 @@ When the project owner is ready and explicitly approves submission:
    - Enter the collection owner's numeric user ID and the collection name, then restart Firefox.
    - Open **Settings -> Extensions** and install **Bastion (Android)**.
 3. **Pair with Bastion Android:**
-   - In Bastion Android, open **Settings -> Firefox for Android companion (optional)**.
+   - In Bastion Android, open **Settings -> Advanced settings -> Firefox browser add-on (optional)**.
    - Enable the loopback bridge, optionally adjust the port (default `47831`), and tap **Generate token**.
    - Copy the one-time token (marked sensitive on Android 13+ clipboards).
    - Open the **Bastion (Android)** extension popup in Firefox for Android, confirm the port, paste the token, and tap **Pair with Bastion**.

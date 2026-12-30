@@ -314,7 +314,7 @@ object PermissionHealthInspector {
                 HealthIssue(
                     id = "usage_access",
                     title = "Usage access required",
-                    detail = "Grant Usage Access so Bastion can detect blocked foreground apps and track allowances.",
+                    detail = "Allow Usage access so Bastion can see which app is open and block the apps you chose.",
                     severity = HealthSeverity.CRITICAL,
                     actionLabel = "Grant access",
                 ),

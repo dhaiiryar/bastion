@@ -44,6 +44,7 @@ import app.bastion.mobile.core.CoreBreakConfig
 import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.CoreRefillPeriod
 import app.bastion.mobile.core.ManagedBlock
+import app.bastion.mobile.core.UsageAccessOnboarding
 import app.bastion.mobile.core.formatCountdownClock
 import app.bastion.mobile.core.formatDurationShort
 import app.bastion.mobile.core.partitionAppRules
@@ -79,6 +80,8 @@ fun BlocksScreen(
     buildRestartLock: suspend () -> CoreLock,
     buildPasswordLock: suspend (String) -> CoreLock,
     generateChallenge: (Int) -> String,
+    usageAccessGranted: Boolean = true,
+    onOpenUsageAccessSettings: () -> Unit = {},
 ) {
     val p = LocalBastionPalette.current
     val scope = rememberCoroutineScope()
@@ -86,6 +89,13 @@ fun BlocksScreen(
     var editingBlock by remember { mutableStateOf<ManagedBlock?>(null) }
     var pendingUnlock by remember { mutableStateOf<PendingUnlock?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var showUsageAccessPrompt by remember { mutableStateOf(false) }
+
+    fun askForUsageAccessIfNeeded(appRules: List<String>) {
+        if (UsageAccessOnboarding.shouldAskAfterSaving(appRules, usageAccessGranted)) {
+            showUsageAccessPrompt = true
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -96,13 +106,13 @@ fun BlocksScreen(
     ) {
         PageHeader(
             title = "Blocks",
-            subtitle = "Rules, allowances, breaks, and change locks",
+            subtitle = "Choose apps and websites to block, and when they are blocked",
             trailing = {
                 Button(
                     onClick = { showCreate = true },
                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                 ) {
-                    Text("New block")
+                    Text("Add a block")
                 }
             },
         )
@@ -113,9 +123,9 @@ fun BlocksScreen(
 
         if (blocks.isEmpty()) {
             SurfaceCard {
-                Text("No blocks configured", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("No blocks yet", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Create a block to filter websites over local DNS, guard distracting apps, or set daily allowances.",
+                    "Add a block to choose apps or websites to block, and set when they are blocked.",
                     color = p.textSecondary,
                     fontSize = 13.sp,
                 )
@@ -251,9 +261,10 @@ fun BlocksScreen(
 
     if (showCreate) {
         BlockEditorDialog(
-            title = "New block",
+            title = "Add a block",
             initial = CoreBlockSettings(name = ""),
             initialLock = CoreLock(kind = "none"),
+            usageAccessGranted = usageAccessGranted,
             buildTimerLock = buildTimerLock,
             buildRandomTextLock = buildRandomTextLock,
             buildRestartLock = buildRestartLock,
@@ -265,6 +276,7 @@ fun BlocksScreen(
                         MutationResult.Success -> {
                             showCreate = false
                             notice = null
+                            askForUsageAccessIfNeeded(settings.appRules)
                         }
                         is MutationResult.Rejected -> onError(res.message)
                         is MutationResult.Error -> onError(res.message)
@@ -279,6 +291,7 @@ fun BlocksScreen(
             title = "Edit ${target.name}",
             initial = target.block.settings,
             initialLock = target.block.lock,
+            usageAccessGranted = usageAccessGranted,
             buildTimerLock = buildTimerLock,
             buildRandomTextLock = buildRandomTextLock,
             buildRestartLock = buildRestartLock,
@@ -290,6 +303,7 @@ fun BlocksScreen(
                         MutationResult.Success -> {
                             editingBlock = null
                             notice = null
+                            askForUsageAccessIfNeeded(settings.appRules)
                         }
                         is MutationResult.Rejected -> {
                             editingBlock = null
@@ -324,12 +338,51 @@ fun BlocksScreen(
                     }
                     when (res) {
                         MutationResult.Success -> {
+                            val updatedRules = (pending as? PendingUnlock.Update)?.settings?.appRules
                             pendingUnlock = null
                             notice = null
+                            if (updatedRules != null) askForUsageAccessIfNeeded(updatedRules)
                         }
                         is MutationResult.Rejected -> onRejected(res.message)
                         is MutationResult.Error -> onRejected(res.message)
                     }
+                }
+            },
+        )
+    }
+
+    if (showUsageAccessPrompt) {
+        AlertDialog(
+            onDismissRequest = { showUsageAccessPrompt = false },
+            containerColor = p.bgElevated,
+            title = { Text("Allow Usage access") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Bastion needs Usage access to see which app is open so it can block the apps you chose.",
+                        color = p.textPrimary,
+                        fontSize = 14.sp,
+                    )
+                    Text(
+                        "Tap Open settings, find Bastion, and turn on Usage access.",
+                        color = p.textSecondary,
+                        fontSize = 13.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUsageAccessPrompt = false
+                        onOpenUsageAccessSettings()
+                    },
+                ) {
+                    Text("Open settings")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUsageAccessPrompt = false }) {
+                    Text("Later")
                 }
             },
         )
@@ -341,6 +394,7 @@ private fun BlockEditorDialog(
     title: String,
     initial: CoreBlockSettings,
     initialLock: CoreLock,
+    usageAccessGranted: Boolean,
     buildTimerLock: suspend (Long) -> CoreLock,
     buildRandomTextLock: (Int) -> CoreLock,
     buildRestartLock: suspend () -> CoreLock,
@@ -391,17 +445,18 @@ private fun BlockEditorDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Block name") },
+                    label = { Text("Name this block") },
+                    placeholder = { Text("For example: Social media") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                Text("Website mode", color = p.textSecondary, fontSize = 12.sp)
+                Text("Websites", color = p.textSecondary, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = mode == "blocklist",
                         onClick = { mode = "blocklist" },
-                        label = { Text("Blocklist") },
+                        label = { Text("Block listed sites") },
                     )
                     FilterChip(
                         selected = mode == "allowlist",
@@ -409,14 +464,16 @@ private fun BlockEditorDialog(
                             mode = "allowlist"
                             allowanceEnabled = false
                         },
-                        label = { Text("Allowlist") },
+                        label = { Text("Only allow listed sites") },
                     )
                 }
 
                 OutlinedTextField(
                     value = webText,
                     onValueChange = { webText = it },
-                    label = { Text("Website rules (one per line)") },
+                    label = {
+                        Text(if (mode == "allowlist") "Websites to allow (one per line)" else "Websites to block (one per line)")
+                    },
                     placeholder = { Text("reddit.com\n*.youtube.com\nkeyword:news", fontFamily = FontFamily.Monospace) },
                     minLines = 3,
                     maxLines = 5,
@@ -428,23 +485,33 @@ private fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Apps (${appPackages.size})", color = p.textSecondary, fontSize = 13.sp)
+                    Text("Apps to block (${appPackages.size})", color = p.textSecondary, fontSize = 13.sp)
                     OutlinedButton(onClick = { showAppPicker = true }) {
-                        Text("Pick apps")
+                        Text("Choose apps")
                     }
                 }
                 if (appPackages.isNotEmpty()) {
+                    val apps = remember(context) { queryLaunchableApps(context) }
+                    val selectedLabels = appPackages
+                        .map { pkg -> apps.firstOrNull { it.packageName == pkg }?.label ?: pkg }
+                        .sorted()
                     Text(
-                        text = appPackages.sorted().joinToString(", "),
+                        text = selectedLabels.joinToString(", "),
                         color = p.textMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
                     )
+                    if (!usageAccessGranted) {
+                        Text(
+                            text = "Android will ask you to allow Usage access after you save.",
+                            color = p.warn,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
                 if (initialAppRules.otherRules.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Other app rules kept unchanged (${initialAppRules.otherRules.size})",
+                            text = "Other app rules kept as they are (${initialAppRules.otherRules.size})",
                             color = p.textSecondary,
                             fontSize = 12.sp,
                         )
@@ -463,7 +530,7 @@ private fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Time allowance", fontSize = 13.sp)
+                    Text("Time limit", fontSize = 13.sp)
                     Switch(
                         checked = allowanceEnabled,
                         onCheckedChange = { allowanceEnabled = it },
@@ -473,10 +540,10 @@ private fun BlockEditorDialog(
                 if (allowanceEnabled && mode != "allowlist") {
                     ScrollableChipRow(fadeColor = p.bgElevated, horizontalSpacing = 6.dp) {
                         listOf(
-                            "daily" to "Daily",
-                            "weekly" to "Weekly",
-                            "rolling_window" to "Rolling",
-                            "per_block_session" to "Session",
+                            "daily" to "Per day",
+                            "weekly" to "Per week",
+                            "rolling_window" to "Rolling window",
+                            "per_block_session" to "Per session",
                         ).forEach { (k, lbl) ->
                             FilterChip(selected = refillKind == k, onClick = { refillKind = k }, label = { Text(lbl) })
                         }
@@ -484,7 +551,7 @@ private fun BlockEditorDialog(
                     OutlinedTextField(
                         value = allowanceMins,
                         onValueChange = { allowanceMins = it },
-                        label = { Text("Budget (minutes)") },
+                        label = { Text("Time limit (minutes)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -492,7 +559,7 @@ private fun BlockEditorDialog(
                         OutlinedTextField(
                             value = rollingHours,
                             onValueChange = { rollingHours = it },
-                            label = { Text("Rolling window (hours)") },
+                            label = { Text("Rolling window size (hours)") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -505,7 +572,7 @@ private fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Pomodoro breaks", fontSize = 13.sp)
+                    Text("Focus breaks", fontSize = 13.sp)
                     Switch(checked = breaksEnabled, onCheckedChange = { breaksEnabled = it })
                 }
                 if (breaksEnabled) {
@@ -513,7 +580,7 @@ private fun BlockEditorDialog(
                         OutlinedTextField(
                             value = workMins,
                             onValueChange = { workMins = it },
-                            label = { Text("Work (min)") },
+                            label = { Text("Focus (min)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
@@ -673,7 +740,7 @@ private fun BlockEditorDialog(
                     }
                 },
             ) {
-                Text(if (saving) "Saving..." else "Save")
+                Text(if (saving) "Saving..." else "Save block")
             }
         },
         dismissButton = {
@@ -685,7 +752,7 @@ private fun BlockEditorDialog(
         val apps = remember(context) { queryLaunchableApps(context) }
         AlertDialog(
             onDismissRequest = { showAppPicker = false },
-            title = { Text("Select apps to block") },
+            title = { Text("Choose apps to block") },
             text = {
                 LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                     items(apps, key = { it.packageName }) { item ->
@@ -707,7 +774,6 @@ private fun BlockEditorDialog(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.label, color = p.textPrimary, fontSize = 14.sp)
-                                Text(item.packageName, color = p.textMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                             }
                         }
                     }

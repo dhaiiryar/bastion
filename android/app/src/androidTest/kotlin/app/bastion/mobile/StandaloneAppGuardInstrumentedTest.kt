@@ -82,12 +82,12 @@ class StandaloneAppGuardUiInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("Run app guard without VPN").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Off").assertIsDisplayed()
+        composeRule.onNodeWithText("Block apps automatically").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Off").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag(APP_GUARD_TOGGLE_TAG).performScrollTo().assertIsOff().performClick()
         assertEquals(listOf(true), toggled)
 
-        composeRule.onNodeWithText("Grant usage access").performScrollTo().performClick()
+        composeRule.onNodeWithText("Allow Usage access").performScrollTo().performClick()
         assertEquals(1, usageOpened)
     }
 
@@ -114,8 +114,8 @@ class StandaloneAppGuardUiInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("Run app guard without VPN").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("VPN active").assertIsDisplayed()
+        composeRule.onNodeWithText("Block apps automatically").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("VPN active").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag(APP_GUARD_TOGGLE_TAG).performScrollTo().assertIsOn()
     }
 
@@ -186,7 +186,7 @@ class StandaloneAppGuardInstrumentedTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 composeRule.onNodeWithText("Settings").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("Run app guard without VPN").fetchSemanticsNodes().isNotEmpty()
+                    composeRule.onAllNodesWithText("Block apps automatically").fetchSemanticsNodes().isNotEmpty()
                 }
                 composeRule.onNodeWithTag(APP_GUARD_TOGGLE_TAG).performScrollTo().assertIsOff().performClick()
 
