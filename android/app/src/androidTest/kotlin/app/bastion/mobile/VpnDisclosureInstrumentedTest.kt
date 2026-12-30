@@ -274,7 +274,7 @@ class VpnDisclosureInstrumentedTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
+                    composeRule.onAllNodesWithText("Blocks").fetchSemanticsNodes().isNotEmpty()
                 }
                 composeRule.onNode(
                     hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
@@ -331,7 +331,7 @@ class VpnDisclosureInstrumentedTest {
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
-                    composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
+                    composeRule.onAllNodesWithText("Blocks").fetchSemanticsNodes().isNotEmpty()
                 }
                 composeRule.onNode(
                     hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
