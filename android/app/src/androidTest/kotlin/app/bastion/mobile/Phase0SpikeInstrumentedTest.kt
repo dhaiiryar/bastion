@@ -9,6 +9,7 @@ import android.system.OsConstants
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.bastion.mobile.core.PermissionHealthInspector
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.BastionVpnState
 import org.junit.Assert.assertEquals
@@ -272,6 +273,10 @@ class Phase0SpikeInstrumentedTest {
                 Thread.sleep(50)
             }
             assertTrue("ConnectivityManager did not activate VPN network in time (lastError=$lastNetError)", ready)
+            assertFalse(
+                "Bastion's own VPN network must not count as another VPN",
+                PermissionHealthInspector.isOtherVpnActive(context, bastionVpnRunning = false),
+            )
 
             // Wait via unbound sockets until netd finishes NetReassign for both IPv4 and IPv6 routes into tun0.
             val blockedV4 = awaitDnsQuery(BastionVpnService.VPN_DNS_IPV4, 53, buildDnsQuery(0x1111, "www.blocked.test", 1))

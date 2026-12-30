@@ -435,7 +435,7 @@ class BastionVpnService : VpnService() {
                 // disconnects any pre-existing non-Always-on VPN once our app is pre-consented.
                 val preAbort = VpnStartupPolicy.shouldAbortBeforePrepare(
                     trigger = trigger,
-                    otherVpnActive = PermissionHealthInspector.isOtherVpnActive(this, false),
+                    otherVpnActive = PermissionHealthInspector.isOtherVpnActive(this, BastionVpnState.running.get()),
                 )
                 if (preAbort != null) {
                     Log.w(TAG, "Aborting VPN start (trigger=$trigger): ${preAbort.failureMessage}")

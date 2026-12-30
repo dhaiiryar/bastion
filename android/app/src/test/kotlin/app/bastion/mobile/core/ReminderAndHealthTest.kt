@@ -1,6 +1,7 @@
 package app.bastion.mobile.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -72,6 +73,44 @@ class ReminderAndHealthTest {
         }
         assertEquals("3", afterFired?.blockId)
         assertEquals(2000L, afterFired?.startEpochSecs)
+    }
+
+    @Test
+    fun ownVpnTransportIsNotCountedAsAnotherVpn() {
+        val ownUid = 10209
+        val systemVpnUid = 1000
+        assertFalse(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = ownUid,
+                ownUid = ownUid,
+                sdkInt = 29,
+            ),
+        )
+        assertTrue(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = systemVpnUid,
+                ownUid = ownUid,
+                sdkInt = 29,
+            ),
+        )
+        assertFalse(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = false,
+                ownerUid = systemVpnUid,
+                ownUid = ownUid,
+                sdkInt = 29,
+            ),
+        )
+        assertTrue(
+            PermissionHealthInspector.isOtherVpnCapability(
+                hasVpnTransport = true,
+                ownerUid = ownUid,
+                ownUid = ownUid,
+                sdkInt = 28,
+            ),
+        )
     }
 
     @Test

@@ -96,7 +96,7 @@ class BootReceiver : BroadcastReceiver() {
                             otherVpnActive = if (handledByOsAlwaysOn) {
                                 false
                             } else {
-                                PermissionHealthInspector.isOtherVpnActive(app, false)
+                                PermissionHealthInspector.isOtherVpnActive(app, BastionVpnState.running.get())
                             },
                             isPackageReplaced = isPackageReplaced,
                             hasWebRules = bundle.hasWebRules,
