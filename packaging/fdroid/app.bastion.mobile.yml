@@ -83,10 +83,10 @@ Builds:
       # Build unsigned release APK using the pinned Gradle 9.3.1 wrapper (dependenciesInfo disabled).
       # Omit --offline so Gradle resolves task-time Maven/KSP artifacts and AGP transforms matching
       # fdroidserver `gradle: yes` handling; Rust stays strictly offline via CARGO_NET_OFFLINE=true.
-      - ./gradlew --no-daemon :app:assembleRelease
-      - ../android/scripts/check-elf-alignment.sh app/build/outputs/apk/release/app-release-unsigned.apk
+      - ./gradlew --no-daemon :app:assembleStandardRelease
+      - ../android/scripts/check-elf-alignment.sh app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk
     ndk: "29.0.14206865"
-    output: app/build/outputs/apk/release/app-release-unsigned.apk
+    output: app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk
 
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags

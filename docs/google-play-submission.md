@@ -408,7 +408,7 @@ Confirm the developer account type and creation date before starting the test cl
 
 - [ ] Confirm Play Console account enrollment (USD $25 one-time fee if new account) and identity verification.
 - [ ] Fix every pre-submission blocker in section 1 (especially the in-app `VpnService` prominent disclosure dialog and live HTTPS Privacy Policy URL).
-- [ ] Build signed release AAB targeting API 36 (`./gradlew bundleRelease` with upload keystore outside git).
+- [ ] Build signed release AAB targeting API 36 (`./gradlew :app:bundleStandardRelease` with upload keystore outside git).
 - [ ] Verify native `.so` alignment (16 KB page size) and inspect the merged manifest of the AAB inside Android Studio / `bundletool` (confirm zero `USE_EXACT_ALARM`, zero `QUERY_ALL_PACKAGES`, `targetSdk = 36`, `allowBackup = false`).
 - [ ] Complete Play Console App content declarations (section 3), Data Safety (section 4), Store listing copy and graphics (section 5), and upload unlisted demo videos (section 6).
 - [ ] Upload AAB to the **Internal testing** track first to verify Play Store install, update, and pre-launch report results.

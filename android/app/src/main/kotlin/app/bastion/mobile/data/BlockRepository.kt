@@ -27,8 +27,14 @@ import app.bastion.mobile.core.MAX_IMPORT_JSON_BYTES
 import app.bastion.mobile.core.ManagedBlock
 import app.bastion.mobile.core.ReminderPlanner
 import app.bastion.mobile.core.ReminderScheduler
+import app.bastion.mobile.core.SafeRecovery
 import app.bastion.mobile.core.ScheduledReminder
 import app.bastion.mobile.core.UsageBucketSample
+import app.bastion.mobile.core.deviceowner.DeviceOwnerApplyResult
+import app.bastion.mobile.core.deviceowner.DeviceOwnerPolicyPlanner
+import app.bastion.mobile.core.deviceowner.DeviceOwnerReleaseResult
+import app.bastion.mobile.core.deviceowner.LockEngagement
+import app.bastion.mobile.dpc.DeviceOwnerBackendFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -54,6 +60,7 @@ import uniffi.bastion_mobile_ffi.inspectAndroidAppPolicy
 import uniffi.bastion_mobile_ffi.inspectDomainPolicy
 import uniffi.bastion_mobile_ffi.inspectUrlPolicy
 import uniffi.bastion_mobile_ffi.isLockEngaged
+import uniffi.bastion_mobile_ffi.verifyLockProof
 import uniffi.bastion_mobile_ffi.localDateKey
 import uniffi.bastion_mobile_ffi.localWeekKey
 import uniffi.bastion_mobile_ffi.planImportBlocksJson
@@ -106,6 +113,7 @@ class BlockRepository(
     private val random = SecureRandom()
     private val importMutex = Mutex()
     private val prefsMutex = Mutex()
+    private val deviceOwnerMutex = Mutex()
 
     fun observePreferences(): Flow<AppPreferencesEntity> =
         db.preferencesDao().observe().map { it ?: AppPreferencesEntity() }
@@ -979,4 +987,167 @@ class BlockRepository(
             },
         )
     }
+
+    /** Lists currently engaged locks for the Device Owner release escape hatch. */
+    suspend fun listEngagedLocks(): List<LockEngagement> = withContext(Dispatchers.IO) {
+        val bundle = loadRuntimeBundle()
+        val activeScheduleIds = activeScheduleBlockIds(bundle.blocksJson, bundle.nowEpochSecs, bundle.tzId)
+        bundle.managedBlocks.mapNotNull { managed ->
+            val scheduleSlotActive = if (activeScheduleIds != null) {
+                managed.id in activeScheduleIds
+            } else {
+                // Fail closed: a schedule-locked block still gates release if schedule evaluation fails.
+                managed.enabled && managed.block.settings.scheduleLock
+            }
+            DeviceOwnerPolicyPlanner.engagedLockFor(managed, scheduleSlotActive)
+        }
+    }
+
+    /** Returns enabled blocks inside an active schedule slot when exemptions are ignored; null on failure. */
+    private fun activeScheduleBlockIds(blocksJson: String, nowSecs: Long, tzId: String): Set<String>? =
+        try {
+            evaluatePolicyActiveBlockIds(
+                blocksJson = blocksJson,
+                allowanceRemainingIds = emptyList(),
+                onBreakIds = emptyList(),
+                nowEpochSecs = nowSecs,
+                tzId = tzId,
+            ).toSet()
+        } catch (_: Throwable) {
+            null
+        }
+
+    /** Verifies proof for one engaged block lock before allowing Device Owner release. */
+    suspend fun verifyBlockLockProof(blockId: String, proof: FfiProof): Result<Boolean> =
+        withContext(Dispatchers.Default) {
+            runCatching {
+                val entity = withContext(Dispatchers.IO) { db.blockDao().getById(blockId) }
+                    ?: return@runCatching false
+                val block = json.decodeFromString<CoreBlock>(entity.json)
+                val lockJson = json.encodeToString(block.lock)
+                val clockGuard = clockGuardProvider()
+                val nowSecs = clockGuard.effectiveNowSecs()
+                val tzId = TimeZone.getDefault().id
+                if (block.settings.scheduleLock) {
+                    val activeSchedule = activeScheduleBlockIds(json.encodeToString(listOf(block)), nowSecs, tzId)
+                    if (activeSchedule == null || activeSchedule.isNotEmpty()) {
+                        return@runCatching false
+                    }
+                }
+                val bootId = clockGuard.status().bootCount.toString()
+                if (!isLockEngaged(lockJson, nowSecs, tzId, bootId)) {
+                    return@runCatching true
+                }
+                verifyLockProof(lockJson, proof)
+            }
+        }
+
+    /** Collects Android package names currently blocked by active, non-exempt rules. */
+    suspend fun collectActiveBlockedAndroidPackages(): Set<String> = withContext(Dispatchers.IO) {
+        val bundle = loadRuntimeBundle()
+        val result = mutableSetOf<String>()
+        for (block in bundle.managedBlocks) {
+            if (!block.activeNow) continue
+            for (rule in block.block.settings.appRules) {
+                if (rule.startsWith(app.bastion.mobile.core.ANDROID_APP_RULE_PREFIX)) {
+                    result.add(rule.removePrefix(app.bastion.mobile.core.ANDROID_APP_RULE_PREFIX))
+                }
+            }
+        }
+        result
+    }
+
+    /** Synchronizes opt-in Device Owner policies and tracked suspended packages. */
+    suspend fun syncDeviceOwnerPolicies(
+        clearPreviousWhenInactive: Boolean = true,
+    ): DeviceOwnerApplyResult = deviceOwnerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val backend = DeviceOwnerBackendFactory.get()
+            if (!backend.flavorSupported || !backend.isDeviceOwnerActive(context)) {
+                return@withContext DeviceOwnerApplyResult(
+                    applied = false,
+                    activeDeviceOwner = false,
+                    suspendedPackages = emptySet(),
+                    errors = emptyList(),
+                )
+            }
+            val prefs = getPreferences()
+            val blocked = collectActiveBlockedAndroidPackages()
+            val home = SafeRecovery.resolveHomePackages(context)
+            val result = backend.applyPolicies(
+                context = context,
+                prefs = prefs,
+                blockedPackages = blocked,
+                homePackages = home,
+                clearPreviousWhenInactive = clearPreviousWhenInactive,
+            )
+            if (result.applied) {
+                val nextCsv = DeviceOwnerPolicyPlanner.formatCsvPackages(result.suspendedPackages)
+                prefsMutex.withLock {
+                    val latest = db.preferencesDao().get() ?: AppPreferencesEntity()
+                    if (nextCsv != latest.deviceOwnerSuspendedPackagesCsv) {
+                        db.preferencesDao().upsert(latest.copy(singletonId = 1, deviceOwnerSuspendedPackagesCsv = nextCsv))
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    /** Updates Device Owner preferences and immediately applies them through the guarded backend. */
+    suspend fun updateDeviceOwnerPreferences(
+        transform: (AppPreferencesEntity) -> AppPreferencesEntity,
+    ): DeviceOwnerApplyResult {
+        prefsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+                val next = transform(current).copy(singletonId = 1)
+                db.preferencesDao().upsert(next)
+            }
+        }
+        return syncDeviceOwnerPolicies(clearPreviousWhenInactive = true)
+    }
+
+    /** Releases Device Owner ownership through the lock-gated safe-rollback escape hatch. */
+    suspend fun releaseDeviceOwner(
+        verifiedLockIds: Set<String>,
+        userConfirmedRelease: Boolean,
+    ): DeviceOwnerReleaseResult = deviceOwnerMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val backend = DeviceOwnerBackendFactory.get()
+            val prefs = getPreferences()
+            val engaged = listEngagedLocks()
+            val blocked = collectActiveBlockedAndroidPackages()
+            val result = backend.releaseDeviceOwner(
+                context = context,
+                prefs = prefs,
+                engagedLocks = engaged,
+                verifiedLockIds = verifiedLockIds,
+                userConfirmedRelease = userConfirmedRelease,
+                blockedPackages = blocked,
+            )
+            if (result is DeviceOwnerReleaseResult.Released) {
+                prefsMutex.withLock {
+                    val latest = db.preferencesDao().get() ?: AppPreferencesEntity()
+                    db.preferencesDao().upsert(
+                        latest.copy(
+                            singletonId = 1,
+                            deviceOwnerOptInEnabled = false,
+                            deviceOwnerBlockUninstall = false,
+                            deviceOwnerDisallowUninstallApps = false,
+                            deviceOwnerDisallowSafeBoot = false,
+                            deviceOwnerDisallowConfigDateTime = false,
+                            deviceOwnerSuspendBlockedApps = false,
+                            deviceOwnerAlwaysOnVpnLockdown = false,
+                            deviceOwnerLockTaskEnabled = false,
+                            deviceOwnerSuspendedPackagesCsv = "",
+                        ),
+                    )
+                }
+            }
+            result
+        }
+    }
+
+    private fun blockTargets(settings: CoreBlockSettings): Set<String> = settings.appRules.toSet()
 }

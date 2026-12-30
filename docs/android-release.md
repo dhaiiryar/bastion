@@ -24,11 +24,14 @@ Build the Rust native libraries and UniFFI Kotlin bindings (requires `cargo-ndk`
 ./android/scripts/build-native.sh
 ```
 
-Run Android unit tests, lint, and an unsigned release APK build (requires JDK 17 and Android SDK):
+Run Android unit tests, lint, and unsigned release APK builds for both flavors (requires JDK 17 and Android SDK):
 
 ```bash
-(cd android && ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease)
-./android/scripts/check-elf-alignment.sh android/app/build/outputs/apk/release/*.apk android/app/src/main/jniLibs
+(cd android && ./gradlew --no-daemon :app:testStandardDebugUnitTest :app:testDeviceOwnerDebugUnitTest :app:lintStandardDebug :app:lintDeviceOwnerDebug :app:assembleStandardRelease :app:assembleDeviceOwnerRelease)
+./android/scripts/check-elf-alignment.sh android/app/build/outputs/apk/standard/release/*.apk android/app/build/outputs/apk/deviceOwner/release/*.apk android/app/src/main/jniLibs
+python3 android/scripts/check-flavor-manifests.py \
+  --standard-apk android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk \
+  --device-owner-apk android/app/build/outputs/apk/deviceOwner/release/app-deviceOwner-release-unsigned.apk
 ```
 
 Run the self-contained Python test suite for Android version validation, ELF alignment checking, signing-secret handling, `build-native.sh` flag remapping, and workflow contracts (no JDK or NDK required):
@@ -69,8 +72,8 @@ Save these four secrets under GitHub repository **Settings > Secrets and variabl
 
 In `.github/workflows/release.yml`, `android/scripts/prepare-signing.sh` enforces strict secret handling:
 
-- **All four secrets set**: Decodes the keystore to `$RUNNER_TEMP/android-signing/bastion-release.jks` with mode `0600`, builds and signs the release APK and AAB, verifies them with `apksigner verify` and `jarsigner -verify`, stages `bastion-android-v<version>.apk` and `bastion-android-v<version>.aab`, and removes the temporary keystore directory in an `if: always()` cleanup step.
-- **Zero secrets set**: Cleanly falls back to an unsigned verification build, staging `bastion-android-v<version>-unsigned.apk` and `bastion-android-v<version>-unsigned.aab` so release automation stays verifiable before signing secrets exist.
+- **All four secrets set**: Decodes the keystore to `$RUNNER_TEMP/android-signing/bastion-release.jks` with mode `0600`, builds and signs both release APKs (standard and deviceOwner) and the standard AAB, verifies them with `apksigner verify` and `jarsigner -verify`, stages `bastion-android-v<version>.apk`, `bastion-android-v<version>-device-owner.apk`, and `bastion-android-v<version>.aab`, and removes the temporary keystore directory in an `if: always()` cleanup step.
+- **Zero secrets set**: Cleanly falls back to an unsigned verification build, staging `bastion-android-v<version>-unsigned.apk`, `bastion-android-v<version>-device-owner-unsigned.apk`, and `bastion-android-v<version>-unsigned.aab` so release automation stays verifiable before signing secrets exist.
 - **Partial secrets (1 to 3 set)**: Fails immediately and names the missing secret variables without printing any secret value.
 
 `android/app/build.gradle.kts` applies the same partial-configuration check locally if `BASTION_KEYSTORE_PATH` is set without all three accompanying environment variables.
@@ -105,13 +108,15 @@ Before pushing a release tag `vX.Y.Z`:
    - Increment `versionCode` to an integer strictly greater than the latest prior `v*.*.*` tag that contains `android/app/build.gradle.kts`.
 3. Confirm the release helper tests and Android CI job are green on the release commit:
    - `python3 android/scripts/test-android-release-scripts.py` passes.
-   - `:app:testDebugUnitTest`, `:app:lintDebug`, and `:app:assembleRelease` pass.
-   - `check-elf-alignment.sh` confirms `>= 0x4000` (16 KB) `PT_LOAD` alignment on every `.so` inside the release APK.
+   - `:app:testStandardDebugUnitTest`, `:app:testDeviceOwnerDebugUnitTest`, `:app:lintStandardDebug`, `:app:lintDeviceOwnerDebug`, `:app:assembleStandardRelease`, and `:app:assembleDeviceOwnerRelease` pass.
+   - `check-flavor-manifests.py` confirms the `standard` APK omits `BIND_DEVICE_ADMIN` and DPC components while the `deviceOwner` APK includes them.
+   - `check-elf-alignment.sh` confirms `>= 0x4000` (16 KB) `PT_LOAD` alignment on every `.so` inside each release APK.
    - If the pinned NDK ever produces a library below 16 KB alignment, stop the release and do not merge or tag until fixed.
-4. Confirm the four `BASTION_KEYSTORE_*` / `BASTION_KEY_*` secrets are configured if publishing a signed release; otherwise expect `-unsigned.apk` and `-unsigned.aab` verification outputs.
+4. Confirm the four `BASTION_KEYSTORE_*` / `BASTION_KEY_*` secrets are configured if publishing a signed release; otherwise expect `-unsigned.apk`, `-device-owner-unsigned.apk`, and `-unsigned.aab` verification outputs.
 5. Push tag `vX.Y.Z` (or run `workflow_dispatch` on `.github/workflows/release.yml` with the tag) and wait for `validate-version`, `build-android`, and `release` to finish.
 6. Verify the downloaded release assets locally before announcing the rollout:
    - Verify `SHA256SUMS` with `cosign verify-blob` and `sha256sum -c SHA256SUMS --ignore-missing`.
-   - Verify the APK signature with `apksigner verify --print-certs bastion-android-vX.Y.Z.apk` and confirm the SHA-256 certificate digest matches your backed-up release key.
-   - Install the APK on a test device (and test an in-place upgrade over the previous signed version) to confirm rules, schedules, and VPN state survive intact.
+   - Verify both APK signatures with `apksigner verify --print-certs bastion-android-vX.Y.Z.apk` and `apksigner verify --print-certs bastion-android-vX.Y.Z-device-owner.apk`, and confirm both SHA-256 certificate digests match your backed-up release key.
+   - Install `bastion-android-vX.Y.Z.apk` on a test device (and test an in-place upgrade over the previous signed version) to confirm rules, schedules, and VPN state survive intact.
+   - Install `bastion-android-vX.Y.Z-device-owner.apk` on a spare factory-reset Android 15 or 16 device when verifying Device Owner provisioning and release.
 7. Upload `bastion-android-vX.Y.Z.aab` to the Google Play internal or closed test track and record the new `versionCode` in the release notes.

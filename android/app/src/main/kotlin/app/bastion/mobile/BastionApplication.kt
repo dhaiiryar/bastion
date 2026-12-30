@@ -8,6 +8,7 @@ import app.bastion.mobile.core.ClockSource
 import app.bastion.mobile.core.PersistedClockAnchor
 import app.bastion.mobile.data.BastionDatabase
 import app.bastion.mobile.data.BlockRepository
+import app.bastion.mobile.dpc.DeviceOwnerBackendFactory
 import app.bastion.mobile.service.BastionAccessibilityService
 import app.bastion.mobile.service.BastionVpnService
 import app.bastion.mobile.service.NotificationHelper
@@ -45,11 +46,16 @@ class BastionApplication : Application() {
             context = this,
             db = database,
             clockGuardProvider = { awaitClockGuard() },
-            onPolicyChanged = {
-                BastionVpnService.notifyPolicyChanged()
-                BastionAccessibilityService.notifyPolicyChanged()
-            },
+            onPolicyChanged = { notifyPolicyChanged() },
         )
+        if (DeviceOwnerBackendFactory.get().flavorSupported) {
+            appScope.launch {
+                try {
+                    repository.syncDeviceOwnerPolicies()
+                } catch (_: Throwable) {
+                }
+            }
+        }
         appScope.launch {
             val persisted = try {
                 database.clockAnchorDao().get()?.let {
@@ -70,6 +76,24 @@ class BastionApplication : Application() {
     }
 
     suspend fun awaitClockGuard(): ClockGuard = clockReady.await()
+
+    /**
+     * Refreshes runtime enforcement consumers after preference, block, or active-block changes.
+     * Device Owner resync replays persisted opt-in policies even when a schedule slot or break
+     * flips active blocks without a repository mutation.
+     */
+    fun notifyPolicyChanged() {
+        BastionVpnService.notifyPolicyChanged()
+        BastionAccessibilityService.notifyPolicyChanged()
+        if (DeviceOwnerBackendFactory.get().flavorSupported) {
+            appScope.launch {
+                try {
+                    repository.syncDeviceOwnerPolicies(clearPreviousWhenInactive = false)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
 
     private fun androidClockSource(): ClockSource = object : ClockSource {
         override fun wallNowSecs(): Long = System.currentTimeMillis() / 1000L

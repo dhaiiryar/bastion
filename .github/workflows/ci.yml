@@ -151,21 +151,29 @@ jobs:
       - name: Build native libraries and UniFFI bindings
         run: ./android/scripts/build-native.sh
 
-      - name: Run unit tests, lint, and unsigned release APK build
+      - name: Run unit tests, lint, and unsigned release APKs (standard and deviceOwner)
         working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+        run: ./gradlew --no-daemon :app:testStandardDebugUnitTest :app:testDeviceOwnerDebugUnitTest :app:lintStandardDebug :app:lintDeviceOwnerDebug :app:assembleStandardRelease :app:assembleDeviceOwnerRelease
 
-      - name: Verify 16 KB ELF alignment
+      - name: Verify 16 KB ELF alignment and flavor manifest isolation
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          apks=(android/app/build/outputs/apk/release/*.apk)
-          if [[ ${#apks[@]} -eq 0 ]]; then
-            echo "FAIL: no release APK produced" >&2
+          std_apks=(android/app/build/outputs/apk/standard/release/*.apk)
+          do_apks=(android/app/build/outputs/apk/deviceOwner/release/*.apk)
+          if [[ ${#std_apks[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 standard release APK, found ${#std_apks[@]}" >&2
             exit 1
           fi
-          ./android/scripts/check-elf-alignment.sh "${apks[@]}" android/app/src/main/jniLibs
+          if [[ ${#do_apks[@]} -ne 1 ]]; then
+            echo "FAIL: expected exactly 1 deviceOwner release APK, found ${#do_apks[@]}" >&2
+            exit 1
+          fi
+          ./android/scripts/check-elf-alignment.sh "${std_apks[0]}" "${do_apks[0]}" android/app/src/main/jniLibs
+          python3 android/scripts/check-flavor-manifests.py \
+            --standard-apk "${std_apks[0]}" \
+            --device-owner-apk "${do_apks[0]}"
 
       - name: Upload Android lint report on failure
         if: failure()

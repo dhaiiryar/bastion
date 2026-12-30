@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_admin_label">Bastion Device Owner</string>
+    <string name="device_admin_description">Optional managed Device Owner controller for dedicated or spare Android 15/16 devices. All policies remain opt-in and include a lock-gated recovery release control.</string>
+</resources>
