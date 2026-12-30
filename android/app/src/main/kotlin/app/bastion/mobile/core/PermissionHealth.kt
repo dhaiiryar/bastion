@@ -191,7 +191,7 @@ object PermissionHealthInspector {
         val ownUid = context.applicationInfo.uid
         return cm.allNetworks.any { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@any false
-            val ownerUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) caps.ownerUid else -1
+            val ownerUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) caps.ownerUid else -1
             isOtherVpnCapability(
                 hasVpnTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
                 ownerUid = ownerUid,
@@ -209,7 +209,7 @@ object PermissionHealthInspector {
         if (!hasVpnTransport) return false
         // Our own VPN can linger in ConnectivityManager during a restart, before
         // BastionVpnState.running flips; only a VPN owned by another app is a conflict.
-        return sdkInt < Build.VERSION_CODES.Q || ownerUid != ownUid
+        return sdkInt < Build.VERSION_CODES.R || ownerUid != ownUid
     }
 
     fun hasAccessibilityEnabled(context: Context): Boolean {

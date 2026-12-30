@@ -84,7 +84,7 @@ class ReminderAndHealthTest {
                 hasVpnTransport = true,
                 ownerUid = ownUid,
                 ownUid = ownUid,
-                sdkInt = 29,
+                sdkInt = 30,
             ),
         )
         assertTrue(
@@ -92,7 +92,7 @@ class ReminderAndHealthTest {
                 hasVpnTransport = true,
                 ownerUid = systemVpnUid,
                 ownUid = ownUid,
-                sdkInt = 29,
+                sdkInt = 30,
             ),
         )
         assertFalse(
@@ -100,7 +100,7 @@ class ReminderAndHealthTest {
                 hasVpnTransport = false,
                 ownerUid = systemVpnUid,
                 ownUid = ownUid,
-                sdkInt = 29,
+                sdkInt = 30,
             ),
         )
         assertTrue(
@@ -108,7 +108,7 @@ class ReminderAndHealthTest {
                 hasVpnTransport = true,
                 ownerUid = ownUid,
                 ownUid = ownUid,
-                sdkInt = 28,
+                sdkInt = 29,
             ),
         )
     }
