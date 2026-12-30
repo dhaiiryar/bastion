@@ -203,7 +203,7 @@ class NonTechnicalSettingsInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("Edit").performScrollTo().performClick()
+        composeRule.onNodeWithText("News").performScrollTo().performClick()
         composeRule.onNodeWithText("Save block").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             vpnRequested == 1

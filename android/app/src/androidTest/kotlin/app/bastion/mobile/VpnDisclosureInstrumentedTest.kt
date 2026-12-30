@@ -279,7 +279,7 @@ class VpnDisclosureInstrumentedTest {
                 composeRule.onNode(
                     hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
                 ).performClick()
-                composeRule.onNodeWithText("Edit").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save web test").performScrollTo().performClick()
                 composeRule.onNodeWithText("Save block").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
@@ -291,7 +291,7 @@ class VpnDisclosureInstrumentedTest {
                 }
                 assertEquals(0, prepareCalls.get())
 
-                composeRule.onNodeWithText("Edit").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save web test").performScrollTo().performClick()
                 composeRule.onNodeWithText("Save block").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText(VpnDisclosureCopy.TITLE).fetchSemanticsNodes().isNotEmpty()
@@ -336,7 +336,7 @@ class VpnDisclosureInstrumentedTest {
                 composeRule.onNode(
                     hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
                 ).performClick()
-                composeRule.onNodeWithText("Edit").performScrollTo().performClick()
+                composeRule.onNodeWithText("Save app only test").performScrollTo().performClick()
                 composeRule.onNodeWithText("Save block").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText("Save block").fetchSemanticsNodes().isEmpty()
