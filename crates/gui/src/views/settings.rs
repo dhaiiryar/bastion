@@ -544,7 +544,12 @@ fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
                 text("Share this one-time pairing URI with Bastion Android (expires automatically):")
                     .size(12)
                     .color(p.text_secondary),
-                text(uri).size(11).font(theme::FONT_MONO).color(p.accent),
+                text(uri)
+                    .size(11)
+                    .font(theme::FONT_MONO)
+                    .color(p.accent)
+                    .wrapping(text::Wrapping::Glyph)
+                    .width(Length::Fill),
             ]
             .spacing(4),
         );
@@ -560,7 +565,7 @@ fn view_lan_sync_section(app: &BastionApp, p: Palette) -> Element<'_, Message> {
             .on_input(Message::SyncEndpointOverrideChanged)
             .padding([7, 10])
             .style(theme::input_style(p))
-            .width(Length::Fixed(210.0)),
+            .width(Length::Fixed(250.0)),
         button(text("Pair and sync").size(12).font(theme::FONT_SEMIBOLD))
             .padding([7, 13])
             .style(theme::primary_button_style(p))
