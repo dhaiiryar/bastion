@@ -24,6 +24,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uniffi.bastion_mobile_ffi.DnsForwardRequest
 import uniffi.bastion_mobile_ffi.RelayCounters
 import uniffi.bastion_mobile_ffi.SocketProtector
@@ -219,6 +221,11 @@ class BastionVpnService : VpnService() {
     private val rebuildInFlight = AtomicBoolean(false)
     private val startAttemptSeq = AtomicLong(0L)
 
+    // BootReceiver and OS Always-on VPN can deliver concurrent start commands; serialize
+    // establishment so overlapping Builder.establish() calls cannot create tun0 and tun1
+    // simultaneously and leave Android disconnecting the newer tunnel.
+    private val establishMutex = Mutex()
+
     private val underlyingCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             val session = activeSession.get() ?: return
@@ -386,7 +393,8 @@ class BastionVpnService : VpnService() {
         trigger: VpnStartTrigger,
         attemptId: Long,
         startId: Int?,
-    ) {
+    ) = establishMutex.withLock {
+        if (startAttemptSeq.get() != attemptId) return@withLock
         val app = application as BastionApplication
         try {
             val prefs = app.repository.getPreferences()
