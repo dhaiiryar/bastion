@@ -253,11 +253,10 @@ class BastionVpnService : VpnService() {
             }
         }
 
-        val trigger = if (intent == null) {
-            VpnStartTrigger.SYSTEM_RESTART
-        } else {
-            VpnStartTrigger.fromExtra(intent.getStringExtra(EXTRA_START_TRIGGER))
-        }
+        val trigger = VpnStartupPolicy.resolveStartTrigger(
+            intentAction = intent?.action,
+            extraTrigger = intent?.getStringExtra(EXTRA_START_TRIGGER),
+        )
         val overrideRules = intent?.getStringExtra(EXTRA_OVERRIDE_RULES)
         val hasBypassExtra = intent?.hasExtra(EXTRA_BYPASS_LAN) == true
         val bypassExtra = if (hasBypassExtra) intent?.getBooleanExtra(EXTRA_BYPASS_LAN, true) else null

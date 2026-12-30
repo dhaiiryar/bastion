@@ -1,0 +1,254 @@
+name: Android Emulator QA
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'crates/mobile-ffi/**'
+      - 'crates/core/**'
+      - '.github/workflows/android-emulator-qa.yml'
+
+jobs:
+  build-qa-apks:
+    name: Build QA APKs and Check 16 KB Alignment
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup Rust toolchain for Android
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-qa
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Ensure pinned Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PINNED_NDK="$(sed -n 's/^[[:space:]]*ndkVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          NDK_PATH="$SDK_ROOT/ndk/$PINNED_NDK"
+          if [[ ! -d "$NDK_PATH" ]]; then
+            { yes || true; } | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$PINNED_NDK"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Build native libraries and UniFFI bindings
+        run: ./android/scripts/build-native.sh
+
+      - name: Build release, debug, and androidTest APKs
+        working-directory: android
+        run: ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
+
+      - name: Verify 16 KB ELF and uncompressed ZIP alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(android/app/build/outputs/apk/release/*.apk)
+          if [[ ${#apks[@]} -eq 0 ]]; then
+            echo "FAIL: no release APK produced" >&2
+            exit 1
+          fi
+          ./android/scripts/check-elf-alignment.sh --check-zip-align "${apks[@]}" android/app/src/main/jniLibs | tee elf-alignment-report.txt
+
+      - name: Upload QA APKs and alignment report
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-apks
+          retention-days: 7
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            elf-alignment-report.txt
+
+  emulator-qa:
+    name: Emulator QA (API ${{ matrix.api-level }})
+    needs: [build-qa-apks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 35, 36]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download QA APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: qa-apks
+          path: qa-apks
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run API ${{ matrix.api-level }} emulator QA suite
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 3072M
+          disk-size: 6144M
+          emulator-options: -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            chmod +x android/scripts/run-emulator-qa.sh android/scripts/check-elf-alignment.sh
+            RELEASE_APK="$(ls qa-apks/android/app/build/outputs/apk/release/*.apk | head -n 1)" \
+            DEBUG_APK="qa-apks/android/app/build/outputs/apk/debug/app-debug.apk" \
+            TEST_APK="qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk" \
+            QA_OUT_DIR="qa-out-api${{ matrix.api-level }}" \
+            ./android/scripts/run-emulator-qa.sh
+
+      - name: Upload API ${{ matrix.api-level }} QA report and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-report-api-${{ matrix.api-level }}
+          retention-days: 14
+          path: qa-out-api${{ matrix.api-level }}
+          if-no-files-found: warn
+
+  ps16k-smoke:
+    name: 16 KB Page-Size Kernel Smoke (API 35 ps16k)
+    needs: [build-qa-apks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download QA APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: qa-apks
+          path: qa-apks
+
+      - name: Enable KVM group permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot 16 KB page-size emulator and smoke-test native libs
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis_ps16k
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 3072M
+          disk-size: 6144M
+          emulator-options: -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p qa-out-ps16k
+            PAGE_SIZE="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
+            echo "PAGE_SIZE=${PAGE_SIZE}" | tee qa-out-ps16k/page-size.txt
+            adb install -r -g qa-apks/android/app/build/outputs/apk/debug/app-debug.apk
+            adb install -r -g qa-apks/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell am instrument -w -e class app.bastion.mobile.Phase0SpikeInstrumentedTest#uniffiBridgeAllCapabilitiesWork app.bastion.mobile.test/androidx.test.runner.AndroidJUnitRunner | tee qa-out-ps16k/uniffi-ps16k.log
+            grep -q "OK (" qa-out-ps16k/uniffi-ps16k.log
+
+      - name: Upload 16 KB kernel smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-report-ps16k
+          retention-days: 14
+          path: qa-out-ps16k
+          if-no-files-found: warn
+
+  qa-summary:
+    name: Combined API 34-36 QA Matrix Summary
+    if: always()
+    needs: [build-qa-apks, emulator-qa, ps16k-smoke]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all QA reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qa-report-*
+          path: qa-reports
+          merge-multiple: false
+
+      - name: Combine matrix JSON and write summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os
+
+          files = sorted(glob.glob("qa-reports/**/qa-matrix-api*.json", recursive=True))
+          lines = ["# Bastion Android API 34–36 Emulator QA Matrix", ""]
+          combined = {"reports": []}
+          if not files:
+              lines.append("No emulator QA matrix JSON files were produced.")
+          else:
+              apis = []
+              check_names = []
+              rows = {}
+              for path in files:
+                  with open(path, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  combined["reports"].append(data)
+                  api = str(data["api_level"])
+                  apis.append(f"API {api} ({data['android_release']}, {data['page_size']}B)")
+                  for c in data["checks"]:
+                      if c["name"] not in check_names:
+                          check_names.append(c["name"])
+                      rows[(c["name"], api)] = f"**{c['status'].upper()}**"
+              header = "| Check | " + " | ".join(apis) + " |"
+              sep = "| --- | " + " | ".join(["---"] * len(apis)) + " |"
+              lines.extend([header, sep])
+              for name in check_names:
+                  vals = []
+                  for d in combined["reports"]:
+                      api = str(d["api_level"])
+                      vals.append(rows.get((name, api), "N/A"))
+                  lines.append(f"| `{name}` | " + " | ".join(vals) + " |")
+          os.makedirs("qa-combined", exist_ok=True)
+          with open("qa-combined/qa-matrix-combined.json", "w", encoding="utf-8") as f:
+              json.dump(combined, f, indent=2)
+          summary = "\n".join(lines) + "\n"
+          with open("qa-combined/qa-summary-combined.md", "w", encoding="utf-8") as f:
+              f.write(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary)
+          print(summary)
+          PY
+
+      - name: Upload combined QA matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-matrix-combined
+          retention-days: 14
+          path: qa-combined
