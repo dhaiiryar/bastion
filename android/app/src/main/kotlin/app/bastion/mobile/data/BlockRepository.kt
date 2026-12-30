@@ -18,6 +18,7 @@ import app.bastion.mobile.core.CoreBlock
 import app.bastion.mobile.core.CoreBlockSettings
 import app.bastion.mobile.core.CoreLock
 import app.bastion.mobile.core.DuplicateStrategy
+import app.bastion.mobile.core.FirefoxBridgeAllowanceMatcher
 import app.bastion.mobile.core.FirefoxBridgeSecurity
 import app.bastion.mobile.core.ImportMode
 import app.bastion.mobile.core.ImportPlanDto
@@ -40,6 +41,7 @@ import uniffi.bastion_mobile_ffi.FfiBreakPhase
 import uniffi.bastion_mobile_ffi.FfiProof
 import uniffi.bastion_mobile_ffi.MobileFfiException
 import uniffi.bastion_mobile_ffi.PolicyMatchResult
+import uniffi.bastion_mobile_ffi.blockBlocksUrl
 import uniffi.bastion_mobile_ffi.checkBlockChange
 import uniffi.bastion_mobile_ffi.createPasswordLockJson
 import uniffi.bastion_mobile_ffi.createRandomTextLockJson
@@ -57,7 +59,7 @@ import uniffi.bastion_mobile_ffi.localWeekKey
 import uniffi.bastion_mobile_ffi.planImportBlocksJson
 import uniffi.bastion_mobile_ffi.previewImportBlocksJson
 import uniffi.bastion_mobile_ffi.validateBlockSettingsJson
-import uniffi.bastion_mobile_ffi.webRuleTouchesDomain
+import uniffi.bastion_mobile_ffi.webRuleMatchesDomain
 import java.security.SecureRandom
 import java.time.Instant
 import java.util.TimeZone
@@ -103,7 +105,7 @@ class BlockRepository(
     }
     private val random = SecureRandom()
     private val importMutex = Mutex()
-    private val bridgePairMutex = Mutex()
+    private val prefsMutex = Mutex()
 
     fun observePreferences(): Flow<AppPreferencesEntity> =
         db.preferencesDao().observe().map { it ?: AppPreferencesEntity() }
@@ -115,26 +117,30 @@ class BlockRepository(
     }
 
     suspend fun updatePreferences(transform: (AppPreferencesEntity) -> AppPreferencesEntity): AppPreferencesEntity {
-        val updated = withContext(Dispatchers.IO) {
-            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-            val next = transform(current).copy(singletonId = 1)
-            db.preferencesDao().upsert(next)
-            next
+        val updated = prefsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+                val next = transform(current).copy(singletonId = 1)
+                db.preferencesDao().upsert(next)
+                next
+            }
         }
         rescheduleReminders()
         onPolicyChanged()
         return updated
     }
 
-    suspend fun recordVpnStartupFailure(reason: String, atSecs: Long) = withContext(Dispatchers.IO) {
-        val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-        db.preferencesDao().upsert(
-            current.copy(
-                singletonId = 1,
-                lastVpnRevokedReason = reason,
-                lastVpnRevokedAtSecs = atSecs,
-            ),
-        )
+    suspend fun recordVpnStartupFailure(reason: String, atSecs: Long) = prefsMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+            db.preferencesDao().upsert(
+                current.copy(
+                    singletonId = 1,
+                    lastVpnRevokedReason = reason,
+                    lastVpnRevokedAtSecs = atSecs,
+                ),
+            )
+        }
     }
 
     suspend fun recordAccessibilityConsent(): AppPreferencesEntity {
@@ -209,7 +215,13 @@ class BlockRepository(
 
         val partialManaged = parsedPairs.map { (entity, block) ->
             val allowance = block.settings.allowance?.let { cfg ->
-                val matching = allUsage.filter { matchesBlockTarget(block.settings, it.target) }
+                val matching = allUsage.filter {
+                    FirefoxBridgeAllowanceMatcher.matchesStoredTarget(
+                        blockId = block.id,
+                        appRules = block.settings.appRules,
+                        target = it.target,
+                    )
+                }
                 AllowanceEngine.evaluate(
                     blockId = block.id,
                     blockName = block.settings.name,
@@ -433,52 +445,51 @@ class BlockRepository(
         onPolicyChanged()
     }
 
-    suspend fun recordForegroundUsage(packageName: String, deltaSecs: Long) = withContext(Dispatchers.IO) {
-        if (packageName.isBlank() || deltaSecs <= 0L) return@withContext
-        val now = clockGuardProvider().effectiveNowSecs()
-        val tzId = TimeZone.getDefault().id
-        val dateKey = localDateKey(now, tzId)
-        val weekKey = localWeekKey(now, tzId)
-        val bucketEpoch = (now / 60L) * 60L
-        val target = "android:$packageName"
-        val existing = db.usageDao().getBucket(target, bucketEpoch)
-        val newDuration = (existing?.durationSecs ?: 0L) + deltaSecs
-        db.usageDao().upsert(
-            UsageRecordEntity(
-                target = target,
-                dateKey = dateKey,
-                weekKey = weekKey,
-                bucketEpochSecs = bucketEpoch,
-                durationSecs = newDuration,
-            ),
-        )
-        // Retain 8 days of buckets for weekly and 7-day rolling allowances.
-        db.usageDao().pruneBefore(now - 8L * 86_400L)
+    suspend fun recordForegroundUsage(packageName: String, deltaSecs: Long) {
+        if (packageName.isBlank() || deltaSecs <= 0L) return
+        recordUsageTarget("android:$packageName", deltaSecs)
     }
 
-    /** Records active tab usage reported by the paired Firefox for Android companion extension. */
-    suspend fun recordWebUsage(domain: String, durationSecs: Long) = withContext(Dispatchers.IO) {
-        val normalized = FirefoxBridgeSecurity.normalizeWebDomain(domain) ?: return@withContext
-        if (durationSecs <= 0L) return@withContext
-        val bounded = durationSecs.coerceAtMost(FirefoxBridgeSecurity.MAX_USAGE_DURATION_SECS.toLong())
+    private suspend fun recordUsageTarget(target: String, deltaSecs: Long) = withContext(Dispatchers.IO) {
+        if (target.isBlank() || deltaSecs <= 0L) return@withContext
         val now = clockGuardProvider().effectiveNowSecs()
         val tzId = TimeZone.getDefault().id
         val dateKey = localDateKey(now, tzId)
         val weekKey = localWeekKey(now, tzId)
         val bucketEpoch = (now / 60L) * 60L
-        val target = "site:$normalized"
-        val existing = db.usageDao().getBucket(target, bucketEpoch)
-        val newDuration = (existing?.durationSecs ?: 0L) + bounded
-        db.usageDao().upsert(
-            UsageRecordEntity(
-                target = target,
-                dateKey = dateKey,
-                weekKey = weekKey,
-                bucketEpochSecs = bucketEpoch,
-                durationSecs = newDuration,
-            ),
-        )
-        db.usageDao().pruneBefore(now - 8L * 86_400L)
+        db.withTransaction {
+            val existing = db.usageDao().getBucket(target, bucketEpoch)
+            val newDuration = (existing?.durationSecs ?: 0L) + deltaSecs
+            db.usageDao().upsert(
+                UsageRecordEntity(
+                    target = target,
+                    dateKey = dateKey,
+                    weekKey = weekKey,
+                    bucketEpochSecs = bucketEpoch,
+                    durationSecs = newDuration,
+                ),
+            )
+            // Retain 8 days of buckets for weekly and 7-day rolling allowances.
+            db.usageDao().pruneBefore(now - 8L * 86_400L)
+        }
+    }
+
+    /** Records active tab usage against matching block allowances without storing full URLs. */
+    suspend fun recordWebUsage(domain: String, durationSecs: Long, url: String? = null) {
+        val normalized = FirefoxBridgeSecurity.normalizeWebDomain(domain) ?: return
+        if (durationSecs <= 0L) return
+        val bounded = durationSecs.coerceAtMost(FirefoxBridgeSecurity.MAX_USAGE_DURATION_SECS.toLong())
+        val safeUrl = url?.takeIf { FirefoxBridgeSecurity.isValidHttpUrl(it) }
+        val bundle = loadRuntimeBundle()
+        val matchingIds = bundle.managedBlocks
+            .filter { block ->
+                block.enabled && block.allowance != null &&
+                    blockMatchesWebUsage(block.block.settings, normalized, safeUrl)
+            }
+            .map { it.id }
+        for (blockId in matchingIds) {
+            recordUsageTarget(FirefoxBridgeAllowanceMatcher.blockTargetKey(blockId), bounded)
+        }
     }
 
     /** Generates a fresh bearer token, persists only its SHA-256 hash, and returns the raw token once. */
@@ -506,40 +517,51 @@ class BlockRepository(
         }
     }
 
-    /** Atomically pins [origin] on first pairing or verifies an exact match with the pinned origin. */
-    suspend fun pairFirefoxBridgeOrigin(origin: String): BridgePairResult = bridgePairMutex.withLock {
-        val normalized = FirefoxBridgeSecurity.normalizeMozExtensionOrigin(origin)
-            ?: return@withLock BridgePairResult.OriginMismatch("Invalid extension origin.")
-        val nowSecs = clockGuardProvider().effectiveNowSecs()
-        var result: BridgePairResult = BridgePairResult.Paired(normalized)
-        withContext(Dispatchers.IO) {
-            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-            val existing = current.firefoxBridgePairedOrigin
-            if (!existing.isNullOrBlank() && !existing.equals(normalized, ignoreCase = true)) {
-                result = BridgePairResult.OriginMismatch("Bridge is already paired to another Firefox extension instance.")
-                return@withContext
+    /** Atomically pins [origin] on first pairing when the bridge is enabled and token still matches. */
+    suspend fun pairFirefoxBridgeOrigin(origin: String, expectedTokenHash: String): BridgePairResult =
+        prefsMutex.withLock {
+            val normalized = FirefoxBridgeSecurity.normalizeMozExtensionOrigin(origin)
+                ?: return@withLock BridgePairResult.OriginMismatch("Invalid extension origin.")
+            val nowSecs = clockGuardProvider().effectiveNowSecs()
+            var result: BridgePairResult = BridgePairResult.Paired(normalized)
+            withContext(Dispatchers.IO) {
+                val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+                if (!current.firefoxBridgeEnabled || current.firefoxBridgeTokenHash != expectedTokenHash) {
+                    result = BridgePairResult.TokenRevoked("Pairing token was revoked or changed.")
+                    return@withContext
+                }
+                val existing = current.firefoxBridgePairedOrigin
+                if (!existing.isNullOrBlank() && !existing.equals(normalized, ignoreCase = true)) {
+                    result = BridgePairResult.OriginMismatch("Bridge is already paired to another Firefox extension instance.")
+                    return@withContext
+                }
+                db.preferencesDao().upsert(
+                    current.copy(
+                        singletonId = 1,
+                        firefoxBridgePairedOrigin = normalized,
+                        firefoxBridgeLastHeartbeatAtSecs = nowSecs,
+                    ),
+                )
             }
-            db.preferencesDao().upsert(
-                current.copy(
-                    singletonId = 1,
-                    firefoxBridgePairedOrigin = normalized,
-                    firefoxBridgeLastHeartbeatAtSecs = nowSecs,
-                ),
-            )
+            result
         }
-        result
-    }
 
     suspend fun recordFirefoxBridgeHeartbeat(
         vpnRunning: Boolean,
         accessibilityActive: Boolean,
+        expectedTokenHash: String,
     ): BridgeHeartbeatResponse {
         val nowSecs = clockGuardProvider().effectiveNowSecs()
-        withContext(Dispatchers.IO) {
-            val current = db.preferencesDao().get() ?: AppPreferencesEntity()
-            db.preferencesDao().upsert(
-                current.copy(singletonId = 1, firefoxBridgeLastHeartbeatAtSecs = nowSecs),
-            )
+        prefsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val current = db.preferencesDao().get() ?: AppPreferencesEntity()
+                if (!current.firefoxBridgeEnabled || current.firefoxBridgeTokenHash != expectedTokenHash) {
+                    return@withContext
+                }
+                db.preferencesDao().upsert(
+                    current.copy(singletonId = 1, firefoxBridgeLastHeartbeatAtSecs = nowSecs),
+                )
+            }
         }
         val bundle = loadRuntimeBundle()
         val hasActiveWebBlocks = bundle.managedBlocks.any { block ->
@@ -607,7 +629,7 @@ class BlockRepository(
             bundle.managedBlocks
                 .filter { block ->
                     block.enabled && block.allowance != null && !block.allowance.exhausted &&
-                        matchesBlockTarget(block.block.settings, "site:$normalizedHost")
+                        blockMatchesWebUsage(block.block.settings, normalizedHost, url)
                 }
                 .mapNotNull { it.allowance?.remainingSecs }
                 .minOrNull()
@@ -623,20 +645,25 @@ class BlockRepository(
         )
     }
 
-    suspend fun reportBridgeUsage(domain: String, durationSecs: Int): BridgeUsageAckResponse {
+    suspend fun reportBridgeUsage(
+        domain: String,
+        durationSecs: Int,
+        url: String? = null,
+    ): BridgeUsageAckResponse {
         val normalized = FirefoxBridgeSecurity.normalizeWebDomain(domain)
             ?: return BridgeUsageAckResponse(recordedSecs = 0, triggeredBlocks = emptyList())
+        val safeUrl = url?.takeIf { FirefoxBridgeSecurity.isValidHttpUrl(it) }
         val before = loadRuntimeBundle()
         val wasExhausted = before.managedBlocks
             .filter { it.allowance?.exhausted == true }
             .map { it.id }
             .toSet()
 
-        recordWebUsage(normalized, durationSecs.toLong())
+        recordWebUsage(normalized, durationSecs.toLong(), safeUrl)
         val after = loadRuntimeBundle()
-        val target = "site:$normalized"
         val matchingAfter = after.managedBlocks.filter { block ->
-            block.enabled && block.allowance != null && matchesBlockTarget(block.block.settings, target)
+            block.enabled && block.allowance != null &&
+                blockMatchesWebUsage(block.block.settings, normalized, safeUrl)
         }
         val triggered = matchingAfter
             .filter { it.allowance?.exhausted == true && it.id !in wasExhausted }
@@ -929,16 +956,27 @@ class BlockRepository(
         }
     }
 
-    private fun matchesBlockTarget(settings: CoreBlockSettings, target: String): Boolean {
-        if (target in settings.appRules) return true
-        if (!target.startsWith("site:")) return false
-        val domain = target.removePrefix("site:")
-        return settings.webRules.any { rule ->
-            try {
-                webRuleTouchesDomain(rule, domain)
-            } catch (_: Throwable) {
-                false
-            }
-        }
+    private fun blockMatchesWebUsage(settings: CoreBlockSettings, domain: String, url: String?): Boolean {
+        val settingsJson = lazy { json.encodeToString(settings) }
+        return FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+            mode = settings.mode,
+            webRules = settings.webRules,
+            domain = domain,
+            url = url,
+            blocksUrl = { targetUrl ->
+                try {
+                    blockBlocksUrl(settingsJson.value, targetUrl)
+                } catch (_: Throwable) {
+                    false
+                }
+            },
+            ruleMatchesDomain = { rule, host ->
+                try {
+                    webRuleMatchesDomain(rule, host)
+                } catch (_: Throwable) {
+                    false
+                }
+            },
+        )
     }
 }

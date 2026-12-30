@@ -79,9 +79,12 @@ To enforce URL-path rules and usage reporting in private tabs:
 2. Go to **Settings -> Extensions -> Bastion (Android)**.
 3. Enable **Run in Private Browsing**.
 
-Both Bastion Android and the extension popup display explicit fallback notices when:
+Both Bastion Android and the extension popup display fallback notices when private browsing access is off or when the companion extension is disabled, unpaired, or disconnected.
+These limitations also apply:
 
 - **Private browsing access is off:** Only Bastion Android's domain-level DNS filter (if VPN is active) and optional Accessibility guard apply to private tabs.
 - **Extension is disabled, removed, or unpaired:** URL-path rules and tab usage reporting in Firefox pause while DNS blocking and optional Accessibility remain active.
-- **Browser updates or OS kills:** Android may stop background services under aggressive battery management; allow unrestricted background usage for Bastion in Android Settings.
+- **Reboots and app updates:** `BootReceiver` does not automatically restart the loopback bridge after a reboot or app update, so open Bastion once to start it again.
+- **Background tab visibility:** Firefox for Android event pages lack reliable tab-visibility hooks when the browser moves to the background, so a conservative suspend-jump cap (`MAX_SUSPEND_JUMP_SECS`) avoids counting long sleeps as active browsing.
+- **OS kills:** Android may stop background services under aggressive battery management; allow unrestricted background usage for Bastion in Android Settings.
 - **Embedded WebViews:** WebViews inside other apps do not load Firefox extensions, so only DNS blocking and app rules apply there.

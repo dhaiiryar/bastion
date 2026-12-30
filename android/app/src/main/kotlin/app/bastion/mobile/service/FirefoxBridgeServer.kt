@@ -32,7 +32,11 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -69,6 +73,8 @@ class FirefoxBridgeServer(
 
     private val running = AtomicBoolean(false)
     private val activeConnections = AtomicInteger(0)
+    private val activeWsConnections = AtomicInteger(0)
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -122,6 +128,10 @@ class FirefoxBridgeServer(
         val socket = serverSocket
         serverSocket = null
         runCatching { socket?.close() }
+        for (client in activeSockets) {
+            runCatching { client.close() }
+        }
+        activeSockets.clear()
         workerPool?.shutdownNow()
         workerPool = null
         acceptThread?.interrupt()
@@ -161,16 +171,19 @@ class FirefoxBridgeServer(
                 continue
             }
 
+            activeSockets.add(client)
             try {
                 pool.execute {
                     try {
                         handleClient(client)
                     } finally {
+                        activeSockets.remove(client)
                         activeConnections.decrementAndGet()
                         runCatching { client.close() }
                     }
                 }
             } catch (_: Throwable) {
+                activeSockets.remove(client)
                 activeConnections.decrementAndGet()
                 runCatching { client.close() }
             }
@@ -247,18 +260,46 @@ class FirefoxBridgeServer(
             return
         }
 
-        // WebSocket upgrade authenticates via first frame so browsers never place tokens in URLs.
+        // WebSocket upgrade requires prior pairing and authenticates via first frame.
         if (req.path == "/v1/ws") {
-            handleWebSocketUpgrade(socket, input, output, req, normalizedOrigin)
+            if (config.pairedOrigin.isNullOrBlank() || config.tokenHashHex.isNullOrBlank()) {
+                writeError(
+                    output,
+                    403,
+                    "Forbidden",
+                    "not_paired",
+                    "Pair this extension with /v1/pair before opening a WebSocket.",
+                    normalizedOrigin,
+                )
+                return
+            }
+            if (activeWsConnections.incrementAndGet() > MAX_WS_CONNECTIONS) {
+                activeWsConnections.decrementAndGet()
+                writeError(
+                    output,
+                    503,
+                    "Service Unavailable",
+                    "ws_busy",
+                    "Too many concurrent WebSocket connections.",
+                    normalizedOrigin,
+                )
+                return
+            }
+            try {
+                handleWebSocketUpgrade(socket, input, output, req, normalizedOrigin)
+            } finally {
+                activeWsConnections.decrementAndGet()
+            }
             return
         }
 
         // All HTTP API endpoints require constant-time bearer-token auth.
-        if (!verifyRequestAuth(output, req.singleHeader("authorization"), config.tokenHashHex, normalizedOrigin)) {
+        val tokenHash = config.tokenHashHex
+        if (!verifyRequestAuth(output, req.singleHeader("authorization"), tokenHash, normalizedOrigin)) {
             return
         }
 
-        routeHttp(output, req, normalizedOrigin)
+        routeHttp(output, req, normalizedOrigin, tokenHash!!)
     }
 
     private fun verifyRequestAuth(
@@ -295,7 +336,12 @@ class FirefoxBridgeServer(
         return true
     }
 
-    private fun routeHttp(output: OutputStream, req: HttpRequest, origin: String) {
+    private fun routeHttp(
+        output: OutputStream,
+        req: HttpRequest,
+        origin: String,
+        verifiedTokenHash: String,
+    ) {
         try {
             when (req.path) {
                 "/v1/pair" -> {
@@ -303,9 +349,12 @@ class FirefoxBridgeServer(
                         writeMethodNotAllowed(output, "POST, OPTIONS", origin)
                         return
                     }
-                    when (val res = delegate.pairOrigin(origin)) {
+                    when (val res = delegate.pairOrigin(origin, verifiedTokenHash)) {
                         is BridgePairResult.OriginMismatch -> {
                             writeError(output, 403, "Forbidden", "origin_mismatch", res.message, null)
+                        }
+                        is BridgePairResult.TokenRevoked -> {
+                            writeError(output, 401, "Unauthorized", "unauthorized", res.message, origin)
                         }
                         is BridgePairResult.Paired -> {
                             val status = delegate.onGetStatus()
@@ -333,7 +382,7 @@ class FirefoxBridgeServer(
                     } else {
                         json.decodeFromString<BridgeHeartbeatRequest>(req.body)
                     }
-                    val ack = delegate.onHeartbeat(body)
+                    val ack = delegate.onHeartbeat(body, verifiedTokenHash)
                     writeHttpJson(output, 200, "OK", json.encodeToString(ack), origin)
                 }
                 "/v1/status" -> {
@@ -436,6 +485,7 @@ class FirefoxBridgeServer(
         // First frame must authenticate within WS_AUTH_TIMEOUT_MS.
         socket.soTimeout = WS_AUTH_TIMEOUT_MS
         var authenticated = false
+        var verifiedTokenHash: String? = null
         while (running.get() && !socket.isClosed) {
             val frame = try {
                 readWsFrame(input)
@@ -464,6 +514,11 @@ class FirefoxBridgeServer(
                     break
                 }
                 0x9 -> {
+                    // RFC 6455 section 5.5 caps control frame payloads at 125 bytes.
+                    if (frame.payload.size > 125) {
+                        sendWsClose(output, 1002, "Ping payload too large")
+                        break
+                    }
                     sendWsFrame(output, 0xA, frame.payload)
                 }
                 0xA -> {
@@ -480,8 +535,8 @@ class FirefoxBridgeServer(
                         continue
                     }
                     val text = try {
-                        frame.payload.toString(Charsets.UTF_8)
-                    } catch (_: Throwable) {
+                        decodeStrictUtf8(frame.payload)
+                    } catch (_: CharacterCodingException) {
                         sendWsClose(output, 1007, "Invalid UTF-8")
                         break
                     }
@@ -531,6 +586,7 @@ class FirefoxBridgeServer(
                             break
                         }
                         authenticated = true
+                        verifiedTokenHash = config.tokenHashHex
                         socket.soTimeout = WS_IDLE_TIMEOUT_MS
                         sendWsJson(
                             output,
@@ -543,7 +599,39 @@ class FirefoxBridgeServer(
                             ),
                         )
                     } else {
-                        val responseJson = handleWsMessage(parsed)
+                        val current = delegate.currentConfig()
+                        val expectedHash = verifiedTokenHash
+                        if (!current.enabled) {
+                            sendWsJson(
+                                output,
+                                json.encodeToString(
+                                    BridgeErrorResponse(id = parsed.id, code = "bridge_disabled", message = "Firefox companion bridge is disabled."),
+                                ),
+                            )
+                            sendWsClose(output, 1001, "Bridge disabled")
+                            break
+                        }
+                        if (expectedHash.isNullOrBlank() || current.tokenHashHex != expectedHash) {
+                            sendWsJson(
+                                output,
+                                json.encodeToString(
+                                    BridgeErrorResponse(id = parsed.id, code = "unauthorized", message = "Pairing token was revoked or changed."),
+                                ),
+                            )
+                            sendWsClose(output, 4401, "Unauthorized")
+                            break
+                        }
+                        if (!FirefoxBridgeSecurity.isValidOriginHeader(origin, current.pairedOrigin)) {
+                            sendWsJson(
+                                output,
+                                json.encodeToString(
+                                    BridgeErrorResponse(id = parsed.id, code = "origin_mismatch", message = "Origin no longer matches pairing."),
+                                ),
+                            )
+                            sendWsClose(output, 4403, "Origin mismatch")
+                            break
+                        }
+                        val responseJson = handleWsMessage(parsed, expectedHash)
                         sendWsJson(output, responseJson)
                     }
                 }
@@ -555,7 +643,7 @@ class FirefoxBridgeServer(
         }
     }
 
-    private fun handleWsMessage(req: BridgeWsRequest): String {
+    private fun handleWsMessage(req: BridgeWsRequest, verifiedTokenHash: String): String {
         return try {
             when (req.type) {
                 "heartbeat" -> {
@@ -565,6 +653,7 @@ class FirefoxBridgeServer(
                             extensionVersion = req.extensionVersion,
                             profileId = req.profileId,
                         ),
+                        verifiedTokenHash,
                     )
                     withId(req.id, json.encodeToJsonElement(ack))
                 }
@@ -888,9 +977,17 @@ class FirefoxBridgeServer(
     private class WsProtocolException : Exception()
     private class WsTooBigException : Exception()
 
+    private fun decodeStrictUtf8(bytes: ByteArray): String =
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes))
+            .toString()
+
     companion object {
         private const val HTTP_READ_TIMEOUT_MS = 5000
         private const val WS_AUTH_TIMEOUT_MS = 3000
         private const val WS_IDLE_TIMEOUT_MS = 60_000
+        private const val MAX_WS_CONNECTIONS = 4
     }
 }

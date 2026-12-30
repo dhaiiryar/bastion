@@ -150,7 +150,7 @@ export class LoopbackBridgeClient {
     });
   }
 
-  /** Opens a loopback WebSocket and authenticates with an auth-first message (no query token). */
+  /** Returns the loopback WebSocket URL and auth-first JSON message (does not open a socket). */
   async buildWebSocketAuthMessage(): Promise<{ wsUrl: string; authMessage: string }> {
     const config = await this.requireConfig();
     const wsUrl = buildLoopbackWsUrl(config.port);

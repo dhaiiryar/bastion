@@ -145,14 +145,15 @@ class BastionFirefoxBridgeService : Service() {
             )
         }
 
-        override fun pairOrigin(origin: String): BridgePairResult = runBlocking {
-            app.repository.pairFirefoxBridgeOrigin(origin)
+        override fun pairOrigin(origin: String, expectedTokenHash: String): BridgePairResult = runBlocking {
+            app.repository.pairFirefoxBridgeOrigin(origin, expectedTokenHash)
         }
 
-        override fun onHeartbeat(request: BridgeHeartbeatRequest): BridgeHeartbeatResponse = runBlocking {
+        override fun onHeartbeat(request: BridgeHeartbeatRequest, expectedTokenHash: String): BridgeHeartbeatResponse = runBlocking {
             app.repository.recordFirefoxBridgeHeartbeat(
                 vpnRunning = BastionVpnState.running.get(),
                 accessibilityActive = AccessibilityRuntimeState.snapshot().serviceConnected,
+                expectedTokenHash = expectedTokenHash,
             )
         }
 
@@ -176,6 +177,7 @@ class BastionFirefoxBridgeService : Service() {
             app.repository.reportBridgeUsage(
                 domain = request.domain,
                 durationSecs = request.durationSecs,
+                url = request.url,
             )
         }
     }

@@ -806,7 +806,7 @@ fun SettingsScreen(
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        "Binds strictly to 127.0.0.1 with bearer-token auth, Host/Origin checks, rate limiting, and zero LAN exposure.",
+                        "Connects only inside this phone so Firefox can check page rules and track tab time. Other devices on your network cannot reach it.",
                         color = p.textMuted,
                         fontSize = 12.sp,
                     )
@@ -819,7 +819,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "Enable loopback bridge",
+                    "Enable Firefox companion",
                     color = p.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
@@ -835,154 +835,160 @@ fun SettingsScreen(
                     },
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = bridgePortInput,
-                    onValueChange = { bridgePortInput = it },
-                    label = { Text("Loopback port (1024–65535)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedButton(
-                    onClick = {
-                        val parsed = bridgePortInput.trim().toIntOrNull()
-                        if (parsed == null || !FirefoxBridgeSecurity.isValidLoopbackPort(parsed)) {
-                            bridgePortError = "Enter a port from 1024 to 65535."
-                        } else {
-                            bridgePortError = null
-                            onSetFirefoxBridgePort(parsed)
-                        }
-                    },
-                ) {
-                    Text("Save")
-                }
-            }
-            bridgePortError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
-            MetricPair(
-                "Endpoint",
-                "http://127.0.0.1:${if (firefoxBridgeSnapshot.port > 0) firefoxBridgeSnapshot.port else prefs.firefoxBridgePort}",
-                monospace = true,
-            )
-            MetricPair(
-                "Pairing status",
-                when {
-                    isBridgePaired -> "Paired"
-                    hasBridgeToken -> "Awaiting extension"
-                    else -> "No token generated"
-                },
-            )
-            if (lastHeartbeat != null) {
-                val ageSecs = (nowEpochSecs - lastHeartbeat).coerceAtLeast(0L)
-                MetricPair("Last heartbeat", if (ageSecs < 5L) "Just now" else "${ageSecs}s ago", monospace = true)
-            }
-            firefoxBridgeSnapshot.lastError?.let {
-                Text("Bridge error: $it", color = p.danger, fontSize = 12.sp)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            val token = onGenerateFirefoxBridgeToken()
-                            if (token.isNotEmpty()) {
-                                freshlyGeneratedToken = token
-                                bridgeTokenCopied = false
-                            }
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Generate token")
-                }
-                if (hasBridgeToken || isBridgePaired) {
-                    TextButton(
+            if (prefs.firefoxBridgeEnabled) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = bridgePortInput,
+                        onValueChange = { bridgePortInput = it },
+                        label = { Text("Local port (1024–65535)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
                         onClick = {
-                            freshlyGeneratedToken = null
-                            bridgeTokenCopied = false
-                            onRevokeFirefoxBridgePairing()
+                            val parsed = bridgePortInput.trim().toIntOrNull()
+                            if (parsed == null || !FirefoxBridgeSecurity.isValidLoopbackPort(parsed)) {
+                                bridgePortError = "Enter a port from 1024 to 65535."
+                            } else {
+                                bridgePortError = null
+                                onSetFirefoxBridgePort(parsed)
+                            }
                         },
                     ) {
-                        Text("Revoke", color = p.danger)
+                        Text("Save")
                     }
                 }
-            }
-            freshlyGeneratedToken?.let { token ->
+                bridgePortError?.let { Text(it, color = p.danger, fontSize = 12.sp) }
+                MetricPair(
+                    "Local address",
+                    "http://127.0.0.1:${if (firefoxBridgeSnapshot.port > 0) firefoxBridgeSnapshot.port else prefs.firefoxBridgePort}",
+                    monospace = true,
+                )
+                MetricPair(
+                    "Pairing status",
+                    when {
+                        isBridgePaired -> "Paired"
+                        hasBridgeToken -> "Waiting for Firefox"
+                        else -> "Not paired"
+                    },
+                )
+                if (lastHeartbeat != null) {
+                    val ageSecs = (nowEpochSecs - lastHeartbeat).coerceAtLeast(0L)
+                    MetricPair(
+                        "Last check",
+                        if (ageSecs < 5L) "Just now" else "${ageSecs}s ago",
+                        monospace = ageSecs >= 5L,
+                    )
+                }
+                firefoxBridgeSnapshot.lastError?.let {
+                    Text("Bridge error: $it", color = p.danger, fontSize = 12.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val token = onGenerateFirefoxBridgeToken()
+                                if (token.isNotEmpty()) {
+                                    freshlyGeneratedToken = token
+                                    bridgeTokenCopied = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Generate pairing code")
+                    }
+                    if (hasBridgeToken || isBridgePaired) {
+                        TextButton(
+                            onClick = {
+                                freshlyGeneratedToken = null
+                                bridgeTokenCopied = false
+                                onRevokeFirefoxBridgePairing()
+                            },
+                        ) {
+                            Text("Unpair", color = p.danger)
+                        }
+                    }
+                }
+                freshlyGeneratedToken?.let { token ->
+                    HorizontalDivider(color = p.border)
+                    Text(
+                        "One-time pairing code (shown once)",
+                        color = p.warn,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = token,
+                        color = p.textPrimary,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.bgElevated, RoundedCornerShape(8.dp))
+                            .border(1.dp, p.borderStrong, RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                    )
+                    Text(
+                        "Copy this code into the Bastion Firefox for Android extension. Bastion keeps only a hash of it.",
+                        color = p.textMuted,
+                        fontSize = 11.sp,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                val clip = ClipData.newPlainText("Bastion pairing code", token)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    clip.description.extras = PersistableBundle().apply {
+                                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                    }
+                                }
+                                cm?.setPrimaryClip(clip)
+                                bridgeTokenCopied = true
+                            },
+                        ) {
+                            Text(if (bridgeTokenCopied) "Copied" else "Copy code")
+                        }
+                        TextButton(
+                            onClick = {
+                                freshlyGeneratedToken = null
+                                bridgeTokenCopied = false
+                            },
+                        ) {
+                            Text("Hide")
+                        }
+                    }
+                }
                 HorizontalDivider(color = p.border)
                 Text(
-                    "One-time pairing token (shown once)",
+                    FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_TITLE,
                     color = p.warn,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = token,
-                    color = p.textPrimary,
+                    FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_DETAIL,
+                    color = p.textMuted,
                     fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(p.bgElevated, RoundedCornerShape(8.dp))
-                        .border(1.dp, p.borderStrong, RoundedCornerShape(8.dp))
-                        .padding(10.dp),
                 )
                 Text(
-                    "Copy this token into the Bastion Firefox for Android extension popup. Only its SHA-256 hash is stored in Bastion.",
+                    FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_TITLE,
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_DETAIL,
+                    color = p.textMuted,
+                    fontSize = 12.sp,
+                )
+                Text(
+                    FirefoxBridgeFallbackNotices.AMO_SIGNING_NOTE,
                     color = p.textMuted,
                     fontSize = 11.sp,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            val clip = ClipData.newPlainText("Bastion pairing token", token)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                clip.description.extras = PersistableBundle().apply {
-                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                                }
-                            }
-                            cm?.setPrimaryClip(clip)
-                            bridgeTokenCopied = true
-                        },
-                    ) {
-                        Text(if (bridgeTokenCopied) "Copied" else "Copy token")
-                    }
-                    TextButton(
-                        onClick = {
-                            freshlyGeneratedToken = null
-                            bridgeTokenCopied = false
-                        },
-                    ) {
-                        Text("Hide")
-                    }
-                }
             }
-            HorizontalDivider(color = p.border)
-            Text(
-                FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_TITLE,
-                color = p.warn,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_DETAIL,
-                color = p.textMuted,
-                fontSize = 12.sp,
-            )
-            Text(
-                FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_TITLE,
-                color = p.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_DETAIL,
-                color = p.textMuted,
-                fontSize = 12.sp,
-            )
-            Text(
-                FirefoxBridgeFallbackNotices.AMO_SIGNING_NOTE,
-                color = p.textMuted,
-                fontSize = 11.sp,
-            )
         }
 
         // Privacy, limitations, and safe recovery

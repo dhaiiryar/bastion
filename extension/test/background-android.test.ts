@@ -164,7 +164,54 @@ describe("firefox-android background enforcement", () => {
     expect(unpairRes.ok).toBe(true);
     expect(unpairRes.state.paired).toBe(false);
     expect(unpairRes.state.connected).toBe(false);
+    expect(unpairRes.state.vpnRunning).toBeNull();
+    expect(unpairRes.state.accessibilityActive).toBeNull();
+    expect(unpairRes.state.daemonVersion).toBeNull();
+    expect(unpairRes.state.lastHeartbeatAt).toBeNull();
     expect(storage.has("bridgeToken")).toBe(false);
+    expect(storage.has("androidUsageTracking")).toBe(false);
+  });
+
+  it("discards in-flight heartbeat writes after unpairing finishes", async () => {
+    const { mock, storage } = makeChromeMock(true);
+    storage.set("bridgePort", 47831);
+    storage.set("bridgeToken", "tok-race");
+    vi.stubGlobal("chrome", mock);
+
+    let resolveHeartbeat!: (value: unknown) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const bg = await import("../src/background-android.js");
+    bg.setBridgeClientForTest({
+      sendHeartbeat: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveHeartbeat = resolve;
+            markStarted();
+          }),
+      ),
+      getStatus: vi.fn(),
+      checkUrl: vi.fn(),
+      reportUsage: vi.fn(),
+    } as unknown as LoopbackBridgeClient);
+
+    const pendingHb = bg.runHeartbeat(false);
+    await started;
+    await bg.handleUnpairBridge();
+    resolveHeartbeat({
+      id: 1,
+      type: "heartbeat_ack",
+      server_time: "2026-12-30T00:00:00Z",
+      active_web_blocks: true,
+      next_heartbeat_secs: 60,
+      vpn_running: true,
+      accessibility_active: false,
+    });
+    const afterHb = await pendingHb;
+    expect(afterHb.connected).toBe(false);
+    expect(afterHb.paired).toBe(false);
   });
 
   it("sets authFailed on 401 and originRejected on 403 without crashing", async () => {

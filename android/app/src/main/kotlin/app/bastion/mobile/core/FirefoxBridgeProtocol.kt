@@ -14,6 +14,7 @@ data class FirefoxBridgeConfig(
 sealed interface BridgePairResult {
     data class Paired(val origin: String) : BridgePairResult
     data class OriginMismatch(val message: String) : BridgePairResult
+    data class TokenRevoked(val message: String) : BridgePairResult
 }
 
 /** Allowance entry shaped to match `extension/src/types.ts` `AllowanceStatus`. */
@@ -145,10 +146,47 @@ data class BridgeWsAuthAck(
 /** Synchronous callback interface bridging [app.bastion.mobile.service.FirefoxBridgeServer] to Room/UniFFI. */
 interface FirefoxBridgeDelegate {
     fun currentConfig(): FirefoxBridgeConfig
-    fun pairOrigin(origin: String): BridgePairResult
-    fun onHeartbeat(request: BridgeHeartbeatRequest): BridgeHeartbeatResponse
+    fun pairOrigin(origin: String, expectedTokenHash: String): BridgePairResult
+    fun onHeartbeat(request: BridgeHeartbeatRequest, expectedTokenHash: String): BridgeHeartbeatResponse
     fun onGetStatus(): BridgeStatusResponse
     fun onGetAllowances(): BridgeAllowancesResponse
     fun onCheckUrl(url: String): BridgeCheckUrlResponse
     fun onReportUsage(request: BridgeReportUsageRequest): BridgeUsageAckResponse
+}
+
+/** Pure helper deciding whether a stored usage target belongs to a block's allowance. */
+object FirefoxBridgeAllowanceMatcher {
+    const val BLOCK_TARGET_PREFIX = "block:"
+    const val SITE_TARGET_PREFIX = "site:"
+
+    fun blockTargetKey(blockId: String): String = "$BLOCK_TARGET_PREFIX$blockId"
+
+    fun matchesStoredTarget(
+        blockId: String,
+        appRules: List<String>,
+        target: String,
+    ): Boolean = target == blockTargetKey(blockId) || target in appRules
+
+    /**
+     * Matches reported web usage against a block's rules:
+     * - When [url] is supplied, evaluates exact rule matching via [blocksUrl] (so
+     *   `youtube.com/watch` never drains a `youtube.com/shorts` allowance).
+     * - When [url] is omitted, matches only whole-domain rules via [matchesDomain]
+     *   (never path-scoped rules).
+     */
+    fun shouldCountWebUsageForBlock(
+        mode: String,
+        webRules: List<String>,
+        domain: String,
+        url: String?,
+        blocksUrl: (String) -> Boolean,
+        ruleMatchesDomain: (rule: String, host: String) -> Boolean,
+    ): Boolean {
+        if (mode != "blocklist" || webRules.isEmpty()) return false
+        return if (!url.isNullOrBlank()) {
+            blocksUrl(url)
+        } else {
+            webRules.any { rule -> ruleMatchesDomain(rule, domain) }
+        }
+    }
 }

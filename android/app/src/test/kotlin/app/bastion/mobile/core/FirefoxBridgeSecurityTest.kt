@@ -3,7 +3,6 @@ package app.bastion.mobile.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -148,7 +147,8 @@ class FirefoxBridgeSecurityTest {
             nowEpochSecs = 1000L,
         )
         assertEquals(listOf("firefox_extension_disconnected"), stale.map { it.id })
-        assertNotNull(FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_DETAIL)
+        assertTrue(FirefoxBridgeFallbackNotices.PRIVATE_BROWSING_DETAIL.contains("Run in Private Browsing"))
+        assertTrue(FirefoxBridgeFallbackNotices.DISABLED_EXTENSION_DETAIL.contains("DNS blocking"))
 
         val healthy = FirefoxBridgeFallbackNotices.buildHealthIssues(
             bridgeEnabled = true,
@@ -159,5 +159,72 @@ class FirefoxBridgeSecurityTest {
             nowEpochSecs = 1000L,
         )
         assertTrue(healthy.isEmpty())
+    }
+
+    @Test
+    fun allowanceMatcherRespectsUrlPathsDomainOnlyFallbackAndAllowlistMode() {
+        val pathRule = listOf("youtube.com/shorts")
+        val domainRule = listOf("youtube.com")
+
+        // Full URL check drains only matching path rule.
+        assertFalse(
+            FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+                mode = "blocklist",
+                webRules = pathRule,
+                domain = "youtube.com",
+                url = "https://youtube.com/watch?v=safe",
+                blocksUrl = { it.contains("/shorts") },
+                ruleMatchesDomain = { rule, host -> rule == host },
+            ),
+        )
+        assertTrue(
+            FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+                mode = "blocklist",
+                webRules = pathRule,
+                domain = "youtube.com",
+                url = "https://youtube.com/shorts/abc",
+                blocksUrl = { it.contains("/shorts") },
+                ruleMatchesDomain = { rule, host -> rule == host },
+            ),
+        )
+
+        // Domain-only fallback matches whole-domain rules and skips path-scoped rules.
+        assertFalse(
+            FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+                mode = "blocklist",
+                webRules = pathRule,
+                domain = "youtube.com",
+                url = null,
+                blocksUrl = { true },
+                ruleMatchesDomain = { rule, host -> rule == host },
+            ),
+        )
+        assertTrue(
+            FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+                mode = "blocklist",
+                webRules = domainRule,
+                domain = "youtube.com",
+                url = null,
+                blocksUrl = { false },
+                ruleMatchesDomain = { rule, host -> rule == host },
+            ),
+        )
+
+        // Allowlist mode never drains allowance from blocked browsing reports.
+        assertFalse(
+            FirefoxBridgeAllowanceMatcher.shouldCountWebUsageForBlock(
+                mode = "allowlist",
+                webRules = domainRule,
+                domain = "youtube.com",
+                url = "https://youtube.com/watch?v=1",
+                blocksUrl = { true },
+                ruleMatchesDomain = { _, _ -> true },
+            ),
+        )
+
+        // Stored target matching isolates block:<id> buckets and keeps android:<pkg>.
+        assertTrue(FirefoxBridgeAllowanceMatcher.matchesStoredTarget("b1", listOf("android:com.app"), "block:b1"))
+        assertFalse(FirefoxBridgeAllowanceMatcher.matchesStoredTarget("b1", listOf("android:com.app"), "block:b2"))
+        assertTrue(FirefoxBridgeAllowanceMatcher.matchesStoredTarget("b1", listOf("android:com.app"), "android:com.app"))
     }
 }

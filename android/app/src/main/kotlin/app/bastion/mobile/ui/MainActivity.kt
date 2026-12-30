@@ -162,7 +162,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     ensureAppEnforcementRunning()
                 }
-                if (prefs.firefoxBridgeEnabled && !firefoxBridgeSnapshot.running) {
+                if (prefs.firefoxBridgeEnabled && !firefoxBridgeSnapshot.running && firefoxBridgeSnapshot.lastError == null) {
                     startFirefoxBridgeService()
                 } else if (!prefs.firefoxBridgeEnabled && firefoxBridgeSnapshot.running) {
                     stopFirefoxBridgeService()
@@ -292,6 +292,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenUsageAccessSettings = { openSettingsSafe(Settings.ACTION_USAGE_ACCESS_SETTINGS) },
                                 onSetFirefoxBridgeEnabled = { enabled ->
                                     scope.launch {
+                                        BastionFirefoxBridgeState.lastError.set(null)
                                         app.repository.updatePreferences { it.copy(firefoxBridgeEnabled = enabled) }
                                         if (enabled) startFirefoxBridgeService() else stopFirefoxBridgeService()
                                         refreshToken += 1
@@ -299,6 +300,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSetFirefoxBridgePort = { port ->
                                     scope.launch {
+                                        BastionFirefoxBridgeState.lastError.set(null)
                                         app.repository.updatePreferences { it.copy(firefoxBridgePort = port) }
                                         if (prefs.firefoxBridgeEnabled) startFirefoxBridgeService()
                                         refreshToken += 1

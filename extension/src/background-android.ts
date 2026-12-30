@@ -56,6 +56,7 @@ let activeSinceMs: number | null = null;
 let activeTabId: number | null = null;
 let trackingHydrated = false;
 let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+let pairingGeneration = 0;
 
 const inFlightChecks = new Map<number, string>();
 const checkGeneration = new Map<number, number>();
@@ -350,8 +351,12 @@ function errorFlags(err: unknown): {
 }
 
 async function runHeartbeat(includeStatus: boolean): Promise<AndroidExtensionState> {
+  const gen = pairingGeneration;
   const privateBrowsingAllowed = await checkPrivateBrowsingAccess();
   const config = await loadBridgeConfig();
+  if (gen !== pairingGeneration) {
+    return loadState();
+  }
   if (!config) {
     return saveStatePatch({
       connected: false,
@@ -371,8 +376,14 @@ async function runHeartbeat(includeStatus: boolean): Promise<AndroidExtensionSta
       extensionVersion: manifest.version,
       profileId,
     });
+    if (gen !== pairingGeneration) {
+      return loadState();
+    }
 
     const triggered = await flushUsage(Date.now(), false);
+    if (gen !== pairingGeneration) {
+      return loadState();
+    }
 
     const patch: Partial<AndroidExtensionState> = {
       connected: true,
@@ -391,6 +402,9 @@ async function runHeartbeat(includeStatus: boolean): Promise<AndroidExtensionSta
     if (includeStatus) {
       try {
         const status = await bridgeClient.getStatus();
+        if (gen !== pairingGeneration) {
+          return loadState();
+        }
         patch.daemonVersion = status.daemon_version;
         patch.activeBlockCount = status.active_block_count;
         patch.lockedBlockCount = status.locked_block_count;
@@ -408,13 +422,21 @@ async function runHeartbeat(includeStatus: boolean): Promise<AndroidExtensionSta
       }
     }
 
+    if (gen !== pairingGeneration) {
+      return loadState();
+    }
     const updated = await saveStatePatch(patch);
     if (triggered.length > 0 || ack.active_web_blocks) {
       await recheckActiveTabs();
     }
-    scheduleNextHeartbeatTick(updated.nextHeartbeatSecs);
+    if (gen === pairingGeneration) {
+      scheduleNextHeartbeatTick(updated.nextHeartbeatSecs);
+    }
     return updated;
   } catch (err) {
+    if (gen !== pairingGeneration) {
+      return loadState();
+    }
     const info = errorFlags(err);
     const updated = await saveStatePatch({
       connected: false,
@@ -423,7 +445,9 @@ async function runHeartbeat(includeStatus: boolean): Promise<AndroidExtensionSta
       originRejected: info.originRejected,
       privateBrowsingAllowed,
     });
-    scheduleNextHeartbeatTick(updated.nextHeartbeatSecs);
+    if (gen === pairingGeneration) {
+      scheduleNextHeartbeatTick(updated.nextHeartbeatSecs);
+    }
     return updated;
   }
 }
@@ -432,8 +456,9 @@ async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
   if (tabId < 0 || !shouldCheckUrl(url)) {
     return;
   }
+  const gen = pairingGeneration;
   const config = await loadBridgeConfig();
-  if (!config) {
+  if (!config || gen !== pairingGeneration) {
     return;
   }
   if (inFlightChecks.get(tabId) === url) {
@@ -446,7 +471,7 @@ async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
 
   try {
     const result = await bridgeClient.checkUrl(url);
-    if (checkGeneration.get(tabId) !== nextGen) {
+    if (gen !== pairingGeneration || checkGeneration.get(tabId) !== nextGen) {
       return;
     }
     if (result.blocked) {
@@ -467,6 +492,9 @@ async function checkAndEnforceTab(tabId: number, url: string): Promise<void> {
       lastSafeUrlByTab.set(tabId, url);
     }
   } catch (err) {
+    if (gen !== pairingGeneration) {
+      return;
+    }
     const info = errorFlags(err);
     await saveStatePatch({
       connected: false,
@@ -485,15 +513,25 @@ async function handlePairBridge(port: number, token: string): Promise<AndroidPop
   const trimmed = token.trim();
   if (!isValidBridgePort(port)) {
     const state = await loadState();
-    return { ok: false, error: "Enter a loopback port from 1024 to 65535.", state };
+    return { ok: false, error: "Enter a local port from 1024 to 65535.", state };
   }
   if (!trimmed) {
     const state = await loadState();
-    return { ok: false, error: "Enter the pairing token shown in Bastion Android.", state };
+    return { ok: false, error: "Enter the pairing code shown in Bastion Android.", state };
+  }
+
+  pairingGeneration += 1;
+  const gen = pairingGeneration;
+  if (heartbeatTimer !== null) {
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = null;
   }
 
   try {
     await bridgeClient.pair(port, trimmed);
+    if (gen !== pairingGeneration) {
+      return { ok: false, error: "Pairing was cancelled.", state: await loadState() };
+    }
     await chrome.storage.local.set({
       [BRIDGE_PORT_KEY]: port,
       [BRIDGE_TOKEN_KEY]: trimmed,
@@ -504,8 +542,11 @@ async function handlePairBridge(port: number, token: string): Promise<AndroidPop
     const state = await runHeartbeat(true);
     return state.connected
       ? { ok: true, state }
-      : { ok: false, error: state.lastError ?? "Could not reach Bastion Android bridge.", state };
+      : { ok: false, error: state.lastError ?? "Could not reach Bastion Android.", state };
   } catch (err) {
+    if (gen !== pairingGeneration) {
+      return { ok: false, error: "Pairing was cancelled.", state: await loadState() };
+    }
     const info = errorFlags(err);
     const state = await saveStatePatch({
       connected: false,
@@ -518,14 +559,27 @@ async function handlePairBridge(port: number, token: string): Promise<AndroidPop
 }
 
 async function handleUnpairBridge(): Promise<AndroidPopupResponse> {
+  pairingGeneration += 1;
   if (heartbeatTimer !== null) {
     clearTimeout(heartbeatTimer);
     heartbeatTimer = null;
   }
-  await chrome.storage.local.remove(BRIDGE_TOKEN_KEY);
+  activeDomain = null;
+  activeUrl = null;
+  activeSinceMs = null;
+  activeTabId = null;
+  inFlightChecks.clear();
+  checkGeneration.clear();
+  lastSafeUrlByTab.clear();
+  committedUrlByTab.clear();
+  await chrome.storage.local.remove([BRIDGE_TOKEN_KEY, USAGE_TRACKING_STORAGE_KEY]);
   const state = await saveStatePatch({
     connected: false,
     activeWebBlocks: false,
+    lastHeartbeatAt: null,
+    daemonVersion: null,
+    vpnRunning: null,
+    accessibilityActive: null,
     lastError: null,
     authFailed: false,
     originRejected: false,

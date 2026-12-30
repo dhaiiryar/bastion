@@ -39,6 +39,14 @@ export function formatRemainingTime(remainingSecs: number, exhausted: boolean): 
   return `${seconds}s left`;
 }
 
+let portDirty = false;
+let repairFormOpen = false;
+
+export function resetPopupUiStateForTest(): void {
+  portDirty = false;
+  repairFormOpen = false;
+}
+
 export function renderAndroidState(state: AndroidExtensionState): void {
   const connectionBadge = document.getElementById("connection-badge");
   const webBlocksValue = document.getElementById("web-blocks-value");
@@ -48,6 +56,8 @@ export function renderAndroidState(state: AndroidExtensionState): void {
   const portInput = document.getElementById("bridge-port-input") as HTMLInputElement | null;
   const privateNotice = document.getElementById("private-browsing-notice");
   const fallbackNotice = document.getElementById("fallback-notice");
+  const pairSection = document.getElementById("pair-section");
+  const repairToggleBtn = document.getElementById("repair-toggle-btn") as HTMLButtonElement | null;
   const allowancesSection = document.getElementById("allowances-section");
   const allowancesList = document.getElementById("allowances-list");
   const errorBox = document.getElementById("error-box");
@@ -113,8 +123,18 @@ export function renderAndroidState(state: AndroidExtensionState): void {
     lastHeartbeatValue.textContent = formatTimestamp(state.lastHeartbeatAt);
   }
 
-  if (portInput && !portInput.value) {
+  if (portInput && !portDirty) {
     portInput.value = String(state.bridgePort || DEFAULT_BRIDGE_PORT);
+  }
+
+  const healthyConnected =
+    state.paired && state.connected && !state.authFailed && !state.originRejected;
+  if (pairSection) {
+    pairSection.hidden = healthyConnected && !repairFormOpen;
+  }
+  if (repairToggleBtn) {
+    repairToggleBtn.hidden = !healthyConnected;
+    repairToggleBtn.textContent = repairFormOpen ? "Hide pairing" : "Re-pair";
   }
 
   if (privateNotice) {
@@ -221,11 +241,11 @@ async function handlePairSubmit(event: Event): Promise<void> {
   const token = tokenInput?.value.trim() ?? "";
 
   if (!isValidBridgePort(port)) {
-    showError("Enter a valid loopback port from 1024 to 65535.");
+    showError("Enter a valid local port from 1024 to 65535.");
     return;
   }
   if (!token) {
-    showError("Enter the pairing token shown in Bastion Android.");
+    showError("Enter the pairing code shown in Bastion Android.");
     return;
   }
 
@@ -237,6 +257,10 @@ async function handlePairSubmit(event: Event): Promise<void> {
     const response = await sendAndroidPopupMessage({ type: "pair_bridge", port, token });
     if (tokenInput) {
       tokenInput.value = "";
+    }
+    if (response.ok) {
+      portDirty = false;
+      repairFormOpen = false;
     }
     if (response?.state) {
       renderAndroidState(response.state);
@@ -257,10 +281,29 @@ async function handlePairSubmit(event: Event): Promise<void> {
 document.addEventListener("DOMContentLoaded", () => {
   void loadInitialState();
 
+  const portInput = document.getElementById("bridge-port-input");
+  if (portInput) {
+    portInput.addEventListener("input", () => {
+      portDirty = true;
+    });
+  }
+
   const pairForm = document.getElementById("pair-form");
   if (pairForm) {
     pairForm.addEventListener("submit", (event) => {
       void handlePairSubmit(event);
+    });
+  }
+
+  const repairToggleBtn = document.getElementById("repair-toggle-btn");
+  if (repairToggleBtn instanceof HTMLButtonElement) {
+    repairToggleBtn.addEventListener("click", () => {
+      repairFormOpen = !repairFormOpen;
+      const pairSection = document.getElementById("pair-section");
+      if (pairSection) {
+        pairSection.hidden = !repairFormOpen;
+      }
+      repairToggleBtn.textContent = repairFormOpen ? "Hide pairing" : "Re-pair";
     });
   }
 
@@ -279,7 +322,7 @@ document.addEventListener("DOMContentLoaded", () => {
           showError(err instanceof Error ? err.message : String(err));
         } finally {
           pingBtn.disabled = false;
-          pingBtn.textContent = "Check Connection";
+          pingBtn.textContent = "Check connection";
         }
       })();
     });
@@ -292,6 +335,8 @@ document.addEventListener("DOMContentLoaded", () => {
         unpairBtn.disabled = true;
         try {
           const response = await sendAndroidPopupMessage({ type: "unpair_bridge" });
+          portDirty = false;
+          repairFormOpen = false;
           if (response?.state) {
             renderAndroidState(response.state);
           }
