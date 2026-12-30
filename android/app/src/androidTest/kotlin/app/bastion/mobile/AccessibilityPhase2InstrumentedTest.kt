@@ -143,12 +143,12 @@ class AccessibilityPhase2InstrumentedTest {
     }
 
     @Test
-    fun roomMigration1To2PreservesBlocksLocksAndClockAnchor() = runBlocking {
+    fun roomMigration1ToCurrentPreservesBlocksLocksAndClockAnchor() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dbName = "bastion_migration_test.db"
         context.deleteDatabase(dbName)
 
-        // Create a real version-1 SQLite schema matching Phase 1 before upgrading through Room MIGRATION_1_2.
+        // Create a real version-1 SQLite schema matching Phase 1 before upgrading through Room's full migration chain.
         val helper = FrameworkSQLiteOpenHelperFactory().create(
             SupportSQLiteOpenHelper.Configuration.builder(context)
                 .name(dbName)
@@ -172,7 +172,11 @@ class AccessibilityPhase2InstrumentedTest {
         helper.writableDatabase.close()
 
         val upgraded = Room.databaseBuilder(context, BastionDatabase::class.java, dbName)
-            .addMigrations(BastionDatabase.MIGRATION_1_2)
+            .addMigrations(
+                BastionDatabase.MIGRATION_1_2,
+                BastionDatabase.MIGRATION_2_3,
+                BastionDatabase.MIGRATION_3_4,
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -188,6 +192,9 @@ class AccessibilityPhase2InstrumentedTest {
             assertFalse(prefs.accessibilityDisclosureAccepted)
             assertEquals(0, prefs.accessibilityDisclosureVersion)
             assertTrue(prefs.accessibilityUrlInspectionEnabled)
+            assertFalse(prefs.firefoxBridgeEnabled)
+            assertFalse(prefs.deviceOwnerOptInEnabled)
+            assertFalse(prefs.deviceOwnerBlockUninstall)
         } finally {
             upgraded.close()
             context.deleteDatabase(dbName)
