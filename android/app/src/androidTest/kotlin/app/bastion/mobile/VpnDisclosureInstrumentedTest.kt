@@ -1,7 +1,11 @@
 package app.bastion.mobile
 
 import android.content.Intent
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -272,7 +276,9 @@ class VpnDisclosureInstrumentedTest {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
                 }
-                composeRule.onNodeWithText("Blocks").performClick()
+                composeRule.onNode(
+                    hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
+                ).performClick()
                 composeRule.onNodeWithText("Edit").performScrollTo().performClick()
                 composeRule.onNodeWithText("Save block").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
@@ -327,7 +333,9 @@ class VpnDisclosureInstrumentedTest {
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
                     composeRule.onAllNodesWithText("1/1").fetchSemanticsNodes().isNotEmpty()
                 }
-                composeRule.onNodeWithText("Blocks").performClick()
+                composeRule.onNode(
+                    hasText("Blocks") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab),
+                ).performClick()
                 composeRule.onNodeWithText("Edit").performScrollTo().performClick()
                 composeRule.onNodeWithText("Save block").performClick()
                 composeRule.waitUntil(timeoutMillis = 5_000L) {
