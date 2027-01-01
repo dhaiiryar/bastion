@@ -1638,6 +1638,32 @@ mod tests {
     }
 
     #[test]
+    fn loads_block_with_legacy_combined_web_rule() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("legacy_combined_rule.db");
+        let store = Store::open(&db).unwrap();
+
+        let block = sample_block(999, "legacy-combined");
+        let id = block.id;
+        let legacy_combined = "youtube.com/shorts, *.x.com, reddit.com";
+        let legacy_json =
+            serde_json::to_string(&block).unwrap().replace("\"reddit.com\"", &format!("\"{legacy_combined}\""));
+        store
+            .conn
+            .execute(
+                "INSERT INTO blocks (id, data, updated_at) VALUES (?1, ?2, ?3)",
+                params![id.to_string(), legacy_json, 1_700_000_000i64],
+            )
+            .unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        assert_eq!(loaded[0].settings.web_rules.len(), 1);
+        assert_eq!(loaded[0].settings.web_rules[0].to_string(), legacy_combined);
+    }
+
+    #[test]
     fn block_allowance_count_background_true_round_trips() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("bg_allowance.db");

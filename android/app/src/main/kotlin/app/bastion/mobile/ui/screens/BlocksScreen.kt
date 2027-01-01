@@ -70,6 +70,7 @@ import app.bastion.mobile.core.formatDurationCompact
 import app.bastion.mobile.core.formatMinuteOfDay12h
 import app.bastion.mobile.core.partitionAppRules
 import app.bastion.mobile.core.sentenceCaseMessage
+import app.bastion.mobile.core.splitWebRuleEntries
 import app.bastion.mobile.data.MutationResult
 import app.bastion.mobile.ui.components.PageHeader
 import app.bastion.mobile.ui.components.PillBadge
@@ -1096,7 +1097,7 @@ private fun BlockEditorDialog(
                         localError = "Pick at least one day and time for this block."
                         return@Button
                     }
-                    val webRules = webText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val webRules = splitWebRuleEntries(webText)
                     val appRules = initialAppRules.mergeWith(appPackages)
                     val allowance = if (allowanceEnabled && mode != "allowlist") {
                         val mins = allowanceMins.trim().toLongOrNull() ?: 0L
