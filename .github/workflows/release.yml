@@ -91,6 +91,27 @@ jobs:
           )
           check_match("extension/build.mjs", "baseManifest() version", build_ver)
 
+          android_fn = re.search(
+              r"^function\s+createFirefoxAndroidManifest\s*\(\)\s*\{(.*?)^\}",
+              build_mjs,
+              re.S | re.M,
+          )
+          if not android_fn:
+              raise SystemExit(
+                  "extension/build.mjs: missing createFirefoxAndroidManifest() function"
+              )
+          android_build_ver = extract_single(
+              "extension/build.mjs",
+              r'\bversion:\s*"([^"]+)"',
+              android_fn.group(1),
+              "createFirefoxAndroidManifest() version",
+          )
+          check_match(
+              "extension/build.mjs",
+              "createFirefoxAndroidManifest() version",
+              android_build_ver,
+          )
+
           for path, pattern, label in [
               ("packaging/rpm/bastion.spec", r"%global\s+bastion_version\s+([^\s}]+)", "%global bastion_version"),
               ("packaging/aur/PKGBUILD", r"^pkgver=(\S+)\s*$", "pkgver"),

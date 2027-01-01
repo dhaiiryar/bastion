@@ -1,0 +1,265 @@
+name: Release PR
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  release-pr:
+    name: Release PR and tag dispatch
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Inspect tip commit
+        id: commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUBJECT="$(git log -1 --format=%s)"
+          RELEASE_TAG="$(python3 .github/scripts/release_pr.py parse-release-commit --message="$SUBJECT")"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and dispatch release workflow
+        if: steps.commit.outputs.release_tag != ''
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.commit.outputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Tag ${RELEASE_TAG} already exists on origin; skipping." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          VERSION="${RELEASE_TAG#v}"
+          python3 - "$VERSION" <<'PY'
+          import json
+          import re
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+
+          def check(path, label, actual):
+              if actual != expected:
+                  raise SystemExit(f"{path} {label} '{actual}' != '{expected}'")
+
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          check("Cargo.toml", "workspace version", cargo.get("workspace", {}).get("package", {}).get("version"))
+
+          with open("extension/package.json", "r", encoding="utf-8") as f:
+              check("extension/package.json", "version", json.load(f).get("version"))
+
+          with open("extension/build.mjs", "r", encoding="utf-8") as f:
+              build_mjs = f.read()
+          for fn_name in ("baseManifest", "createFirefoxAndroidManifest"):
+              fn = re.search(rf"^function\s+{fn_name}\s*\(\)\s*\{{(.*?)^\}}", build_mjs, re.S | re.M)
+              if not fn:
+                  raise SystemExit(f"extension/build.mjs: missing {fn_name}()")
+              matches = re.findall(r'\bversion:\s*"([^"]+)"', fn.group(1))
+              if len(matches) != 1:
+                  raise SystemExit(f"extension/build.mjs: expected 1 version in {fn_name}(), found {len(matches)}")
+              check("extension/build.mjs", f"{fn_name}() version", matches[0])
+          PY
+
+          python3 android/scripts/check-version.py --version "$VERSION" --current-tag "$RELEASE_TAG"
+          python3 android/scripts/check-fdroid-metadata.py
+
+          if [[ "$RELEASE_TAG" == v0.* ]]; then
+            TAG_MSG="Bastion ${RELEASE_TAG} (Beta)"
+          else
+            TAG_MSG="Bastion ${RELEASE_TAG}"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$RELEASE_TAG" -m "$TAG_MSG"
+          git push origin "refs/tags/${RELEASE_TAG}"
+
+          gh workflow run release.yml --ref "$RELEASE_TAG" -f tag="$RELEASE_TAG"
+
+          {
+            echo "### Release triggered"
+            echo ""
+            echo "- Tag created: \`${RELEASE_TAG}\` (${TAG_MSG})"
+            echo "- Dispatched \`release.yml\` with \`tag=${RELEASE_TAG}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Analyze commits since latest tag
+        if: steps.commit.outputs.release_tag == ''
+        id: analyze
+        shell: bash
+        run: |
+          set -euo pipefail
+          ANALYSIS_FILE="${RUNNER_TEMP}/release-analysis.json"
+          python3 .github/scripts/release_pr.py analyze --json > "$ANALYSIS_FILE"
+          python3 - "$ANALYSIS_FILE" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              for key in ("current_version", "next_version", "bump", "is_beta", "since_tag"):
+                  val = data.get(key)
+                  if isinstance(val, bool):
+                      val = "true" if val else "false"
+                  elif val is None:
+                      val = ""
+                  out.write(f"{key}={val}\n")
+          PY
+
+          BUMP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["bump"])' "$ANALYSIS_FILE")"
+          if [[ "$BUMP" == "none" ]]; then
+            {
+              echo "### No Release PR needed"
+              echo ""
+              echo "No releasable Conventional Commits found since the latest tag."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Check RELEASE_PR_TOKEN secret
+        if: steps.commit.outputs.release_tag == '' && steps.analyze.outputs.bump != 'none'
+        id: token_check
+        shell: bash
+        env:
+          RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_PR_TOKEN}" ]]; then
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Release PR skipped: \`RELEASE_PR_TOKEN\` is not configured"
+              echo ""
+              echo "A release bump is pending, but \`RELEASE_PR_TOKEN\` is not set yet."
+              echo "To enable automatic Release PRs that trigger all required CI checks, add a repository secret named \`RELEASE_PR_TOKEN\` using a fine-grained PAT with:"
+              echo ""
+              echo "- **Contents**: Read and write"
+              echo "- **Pull requests**: Read and write"
+              echo ""
+              echo "Scope the token to this repository only."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout main with RELEASE_PR_TOKEN
+        if: steps.commit.outputs.release_tag == '' && steps.analyze.outputs.bump != 'none' && steps.token_check.outputs.has_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_PR_TOKEN }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        if: steps.commit.outputs.release_tag == '' && steps.analyze.outputs.bump != 'none' && steps.token_check.outputs.has_token == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - name: Open or update Release PR
+        if: steps.commit.outputs.release_tag == '' && steps.analyze.outputs.bump != 'none' && steps.token_check.outputs.has_token == 'true'
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ steps.analyze.outputs.next_version }}
+          CURRENT_VERSION: ${{ steps.analyze.outputs.current_version }}
+          BUMP: ${{ steps.analyze.outputs.bump }}
+          IS_BETA: ${{ steps.analyze.outputs.is_beta }}
+          SINCE_TAG: ${{ steps.analyze.outputs.since_tag }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN }}
+        run: |
+          set -euo pipefail
+          ANALYSIS_FILE="${RUNNER_TEMP}/release-analysis.json"
+          PR_BODY_FILE="${RUNNER_TEMP}/release-pr-body.md"
+          TITLE="chore(release): prepare v${NEXT_VERSION}"
+
+          git checkout -B release/next HEAD
+          python3 .github/scripts/release_pr.py bump \
+            --version "$NEXT_VERSION" \
+            --changelog-json "$ANALYSIS_FILE"
+
+          python3 android/scripts/check-version.py --version "$NEXT_VERSION" --current-tag "v${NEXT_VERSION}"
+          python3 android/scripts/check-fdroid-metadata.py
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "$TITLE"
+          git push --force origin release/next
+
+          python3 - "$ANALYSIS_FILE" "$PR_BODY_FILE" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          next_ver = data["next_version"]
+          curr_ver = data["current_version"]
+          bump = data["bump"]
+          is_beta = data["is_beta"]
+          since_tag = data.get("since_tag") or "(beginning)"
+          label = " (Beta)" if is_beta else ""
+
+          lines = [
+              f"## Automated Release PR: `v{next_ver}`{label}",
+              "",
+              f"- **Current version**: `{curr_ver}`",
+              f"- **Next version**: `{next_ver}` (`{bump}` bump)",
+              f"- **Commits since**: `{since_tag}`",
+              "",
+              "### Included commits",
+          ]
+
+          cats = data.get("categories", {})
+          for key, heading in (
+              ("breaking_changes", "Breaking Changes"),
+              ("features", "Features"),
+              ("fixes", "Fixes"),
+              ("performance", "Performance"),
+              ("other", "Other"),
+          ):
+              entries = cats.get(key, [])
+              if not entries:
+                  continue
+              lines.append("")
+              lines.append(f"#### {heading}")
+              lines.append("")
+              for entry in entries:
+                  lines.append(f"- `{entry['sha']}` {entry['subject']}")
+
+          lines.extend([
+              "",
+              "### What happens on merge",
+              "",
+              f"Merging this PR into `main` runs `Release PR`, which creates the annotated tag `v{next_ver}` and dispatches `release.yml` for `v{next_ver}`.",
+          ])
+
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+          EXISTING_PR="$(gh pr list --head release/next --state open --json number --jq '.[0].number // ""')"
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" --title "$TITLE" --body-file "$PR_BODY_FILE"
+            PR_URL="$(gh pr view "$EXISTING_PR" --json url --jq '.url')"
+            echo "Updated Release PR #${EXISTING_PR}: ${PR_URL}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            PR_URL="$(gh pr create --base main --head release/next --title "$TITLE" --body-file "$PR_BODY_FILE")"
+            echo "Created Release PR: ${PR_URL}" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

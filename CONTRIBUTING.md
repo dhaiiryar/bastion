@@ -75,3 +75,32 @@ pnpm test
 2. Make focused, well-tested changes.
 3. Run the relevant formatting, linting, and test suites locally.
 4. Open a pull request against `main` with a clear description of the change and how it was tested.
+
+## Automated Releases (Release PR)
+
+Pushes to `main` run `.github/workflows/release-pr.yml` using `.github/scripts/release_pr.py`.
+It analyzes Conventional Commits since the latest `v*.*.*` tag and opens or updates a single `release/next` pull request titled `chore(release): prepare vX.Y.Z`.
+
+### Version Bump Rules
+
+- All `0.x.y` versions are Beta pre-releases.
+- Before `1.0.0`, `feat`, `!`, and `BREAKING CHANGE` bump the minor version (`0.2.1` to `0.3.0`), while `fix` and `perf` bump the patch version (`0.2.1` to `0.2.2`).
+- At `1.0.0` and above, `!` and `BREAKING CHANGE` bump major, `feat` bumps minor, and `fix` or `perf` bump patch.
+- Moving to `1.0.0` is manual.
+- When preparing `v1.0.0` manually, update the beta banner in `README.md` yourself because automation skips changing it outside `0.x.y`.
+- Types such as `docs`, `ci`, `chore`, `test`, `refactor`, `style`, and `build` do not trigger a Release PR.
+
+### What Happens on Merge
+
+Merge the Release PR using **squash** or **rebase**, never a merge commit.
+`main` requires linear history and the tag trigger expects the commit subject `chore(release): prepare vX.Y.Z`.
+Because the Release PR commits are authored by `github-actions[bot]`, the `main` ruleset (`require_extra_approval_for_unattributed_changes`) may require an extra approval before merging.
+Merging the Release PR creates the annotated tag `vX.Y.Z` on `main` and dispatches `.github/workflows/release.yml` for that tag.
+All version pins, `CHANGELOG.md`, `README.md`, F-Droid metadata, and the Fastlane Android changelog are updated together in the PR.
+
+### One-Time `RELEASE_PR_TOKEN` Setup
+
+GitHub blocks pull requests opened with the default `GITHUB_TOKEN` from triggering CI checks.
+To let all 6 required CI checks run automatically on the Release PR, create a fine-grained personal access token scoped to this repository with **Contents: Read and write** and **Pull requests: Read and write**.
+Save it as the `RELEASE_PR_TOKEN` repository secret under Settings > Secrets and variables > Actions.
+If `RELEASE_PR_TOKEN` is missing, the workflow skips opening the PR and writes setup instructions to the job summary without failing `main`.
