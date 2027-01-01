@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2027-01-01 (Beta)
+
+### Fixed
+
+- **Website Rule Parsing (#49, `c982911`)**: The Android block editor now splits comma, semicolon, and space-separated website lists into separate rules, matching desktop.
+  The shared rule parser rejects combined website lists with a clear error instead of saving an inert rule.
+  Existing saved blocks continue to load cleanly.
+
+### Changed
+
+- **Release Workflow (`a9e0184`)**: `.github/workflows/release.yml` now automatically marks `v0.*` tags as beta pre-releases (`Bastion vX.Y.Z (Beta)`).
+
 ## [0.2.0] - 2027-01-01 (Beta)
 
 Linux is the verified desktop platform, while macOS and Windows remain unverified on hardware.
@@ -46,6 +58,7 @@ Linux is verified, while macOS and Windows support is currently unverified.
 - **Cross-Platform Support**: Platform backends for Linux, macOS (LaunchDaemon), and Windows (SYSTEM scheduled task).
 - **Packaging & Releases**: Systemd unit, `.deb`, `.rpm`, `.tar.gz`, AUR (`bastion`, `bastion-bin`), `install.sh`, and Cosign/GPG signed release verification.
 
-[Unreleased]: https://github.com/dhaiiryar/bastion/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dhaiiryar/bastion/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/dhaiiryar/bastion/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dhaiiryar/bastion/releases/tag/v0.2.0
 [0.1.0]: https://github.com/dhaiiryar/bastion/releases/tag/v0.1.0

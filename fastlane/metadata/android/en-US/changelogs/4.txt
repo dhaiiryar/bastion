@@ -1,0 +1,4 @@
+Bastion v0.2.1 for Android (API 36).
+• Entering comma, semicolon, or space-separated websites in the block editor now splits them into separate rules, matching desktop.
+• Shared rule parser rejects combined website lists with a clear error instead of saving an inert rule.
+• Existing saved blocks continue to load cleanly.

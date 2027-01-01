@@ -1,4 +1,4 @@
-%{!?bastion_version: %global bastion_version 0.2.0}
+%{!?bastion_version: %global bastion_version 0.2.1}
 %{!?_unitdir: %global _unitdir /usr/lib/systemd/system}
 
 Name:           bastion
