@@ -1,0 +1,149 @@
+# Automatic PR labeling rules for actions/labeler@v7.
+# Keep label names synchronized with GitHub repository labels.
+
+# --- Bastion areas ---
+
+area:daemon:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'crates/core/**'
+          - 'crates/daemon/**'
+          - 'crates/sync/**'
+
+area:cli-gui:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'crates/cli/**'
+          - 'crates/gui/**'
+
+area:platform:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'crates/ipc/**'
+          - 'crates/pam/**'
+          - 'crates/platform/**'
+          - 'crates/platform-common/**'
+          - 'crates/platform-linux/**'
+          - 'crates/platform-macos/**'
+          - 'crates/platform-windows/**'
+
+area:extension:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'crates/nmh/**'
+          - 'extension/**'
+
+area:android:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'android/**'
+          - 'crates/mobile-ffi/**'
+          - 'fastlane/**'
+          - 'packaging/fdroid/**'
+
+area:packaging:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/scripts/**'
+          - '.github/workflows/**'
+          - 'packaging/**'
+
+# --- Risk & security guardrails ---
+
+needs:security-review:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/workflows/**'
+          - 'Cargo.toml'
+          - 'android/app/src/deviceOwner/**'
+          - 'android/app/src/main/kotlin/app/bastion/mobile/core/FirefoxBridgeSecurity.kt'
+          - 'android/app/src/main/kotlin/app/bastion/mobile/core/deviceowner/**'
+          - 'android/app/src/main/kotlin/app/bastion/mobile/service/BastionVpnService.kt'
+          - 'android/app/src/main/kotlin/app/bastion/mobile/service/FirefoxBridgeServer.kt'
+          - 'android/scripts/prepare-signing.sh'
+          - 'crates/*/Cargo.toml'
+          - 'crates/daemon/**'
+          - 'crates/ipc/**'
+          - 'crates/mobile-ffi/**'
+          - 'crates/pam/**'
+          - 'crates/platform-common/**'
+          - 'crates/platform-linux/**'
+          - 'crates/platform-macos/**'
+          - 'crates/platform-windows/**'
+          - 'crates/sync/**'
+          - 'extension/src/loopback.ts'
+          - 'extension/src/native.ts'
+          - 'packaging/install.sh'
+          - 'packaging/macos/com.bastion.daemon.plist'
+          - 'packaging/macos/entitlements.plist'
+          - 'packaging/macos/install-macos.sh'
+          - 'packaging/pam/**'
+          - 'packaging/scripts/postinst'
+          - 'packaging/scripts/postrm'
+          - 'packaging/scripts/prerm'
+          - 'packaging/systemd/**'
+          - 'packaging/windows/install-windows.ps1'
+
+risk:low:
+  - all:
+      - changed-files:
+          - any-glob-to-all-files:
+              - '{**/*.md,Cargo.lock,android/app/src/androidTest/**,android/app/src/test/**,crates/**/tests/**,extension/test/**,packaging/tests/**}'
+          - all-globs-to-all-files:
+              - '!crates/daemon/tests/**'
+
+# --- Scope & documentation ---
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.md'
+          - 'docs/**'
+
+scope:tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/scripts/test_*.py'
+          - 'android/app/src/androidTest/**'
+          - 'android/app/src/test/**'
+          - 'android/scripts/run-emulator-qa.sh'
+          - 'android/scripts/run-ps16k-smoke.sh'
+          - 'android/scripts/test-*.py'
+          - 'crates/**/tests/**'
+          - 'extension/scripts/verify-firefox-android.mjs'
+          - 'extension/test/**'
+          - 'packaging/tests/**'
+
+scope:release:
+  - any:
+      - head-branch:
+          - '^release/'
+      - changed-files:
+          - any-glob-to-any-file:
+              - '.github/scripts/release_pr.py'
+              - '.github/scripts/test_release_pr.py'
+              - '.github/workflows/release-pr.yml'
+              - '.github/workflows/release.yml'
+              - 'android/scripts/check-fdroid-metadata.py'
+              - 'android/scripts/check-flavor-manifests.py'
+              - 'android/scripts/check-version.py'
+              - 'fastlane/**'
+              - 'packaging/aur/**'
+              - 'packaging/deb/**'
+              - 'packaging/fdroid/**'
+              - 'packaging/rpm/**'
+              - 'packaging/scripts/build-tarball.sh'
+
+# --- AI coding agent attribution ---
+
+ai-assisted:
+  - head-branch:
+      - '^agent/'
+      - '^ai/'
+      - '^antigravity/'
+      - '^claude/'
+      - '^codex/'
+      - '^copilot/'
+      - '^cursor/'
+      - '^devin/'
+      - '^gemini/'
