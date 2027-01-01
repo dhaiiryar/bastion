@@ -691,6 +691,72 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_block_beats_another_blocks_remaining_allowance() {
+        let before_start = date(2026, 12, 14).at(21, 59, 0, 0);
+        let after_start = date(2026, 12, 14).at(22, 0, 0, 0);
+
+        let mut allowance = block(1, &["example.com"], "");
+        allowance.settings.name = "Allowance".into();
+        allowance.settings.allowance = Some(crate::stats::DailyAllowance {
+            daily_limit_secs: 3600,
+            count_background: false,
+            refill_period: crate::stats::RefillPeriod::Daily,
+        });
+        allowance.settings.app_rules = vec!["demoapp".parse().unwrap()];
+
+        let mut scheduled = block(2, &["example.com"], "mon 22:00-23:00");
+        scheduled.settings.name = "Evening block".into();
+        scheduled.settings.app_rules = vec!["demoapp".parse().unwrap()];
+
+        let mut runtime = RuntimeBlockState::default();
+        runtime.allowance_remaining.insert(allowance.id);
+
+        let blocks = [allowance.clone(), scheduled.clone()];
+        let snap_before =
+            PolicySnapshot::from_blocks_with_runtime(&blocks, before_start, None, Timestamp::UNIX_EPOCH, &runtime);
+        assert!(!snap_before.is_domain_blocked("example.com"));
+        assert!(!snap_before.is_url_blocked("https://example.com/"));
+        assert!(!snap_before.is_app_blocked(None, "demoapp"));
+
+        let snap_after =
+            PolicySnapshot::from_blocks_with_runtime(&blocks, after_start, None, Timestamp::UNIX_EPOCH, &runtime);
+        assert!(snap_after.is_domain_blocked("example.com"));
+        assert!(snap_after.is_url_blocked("https://example.com/"));
+        assert!(snap_after.is_app_blocked(None, "demoapp"));
+        assert_eq!(snap_after.blocking_block_ids_for_domain("example.com"), vec![scheduled.id]);
+        assert_eq!(
+            snap_after.blocking_block_ids_for_app(&AppIdentity { comm: "demoapp", ..AppIdentity::default() }),
+            vec![scheduled.id]
+        );
+
+        // A lone allowance block still exempts its website and app while allowance remains.
+        let lone_runtime =
+            RuntimeBlockState { allowance_remaining: [allowance.id].into_iter().collect(), ..Default::default() };
+        let lone = PolicySnapshot::from_blocks_with_runtime(
+            std::slice::from_ref(&allowance),
+            after_start,
+            None,
+            Timestamp::UNIX_EPOCH,
+            &lone_runtime,
+        );
+        assert!(!lone.is_domain_blocked("example.com"));
+        assert!(!lone.is_url_blocked("https://example.com/"));
+        assert!(!lone.is_app_blocked(None, "demoapp"));
+
+        // Once the allowance is used up, the lone block blocks its website and app again.
+        let used_up = PolicySnapshot::from_blocks_with_runtime(
+            std::slice::from_ref(&allowance),
+            after_start,
+            None,
+            Timestamp::UNIX_EPOCH,
+            &RuntimeBlockState::default(),
+        );
+        assert!(used_up.is_domain_blocked("example.com"));
+        assert!(used_up.is_url_blocked("https://example.com/"));
+        assert!(used_up.is_app_blocked(None, "demoapp"));
+    }
+
+    #[test]
     fn snapshot_from_blocks_with_runtime_excludes_allowance_and_breaks() {
         let at = date(2026, 12, 14).at(12, 0, 0, 0);
         let ts = |secs| Timestamp::from_second(secs).unwrap();

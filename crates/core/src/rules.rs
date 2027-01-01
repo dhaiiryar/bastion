@@ -47,6 +47,10 @@ const COMM_LEN: usize = 15;
 pub enum RuleError {
     #[error("rule is empty")]
     Empty,
+    #[error(
+        "rule `{0}` lists several websites separated by commas, semicolons or spaces; add each website as its own rule"
+    )]
+    CombinedRules(String),
     #[error("invalid host name `{0}`")]
     InvalidHost(String),
     #[error("invalid wildcard `{0}`: only a leading `*.` is supported")]
@@ -113,8 +117,8 @@ impl fmt::Display for HostPattern {
 /// A website rule.
 ///
 /// Serialised as its pattern string so persisted and transmitted rules are always re-validated.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(into = "String")]
 pub enum WebRule {
     Host(HostPattern),
     Path { host: HostPattern, prefix: String },
@@ -122,6 +126,40 @@ pub enum WebRule {
 }
 
 impl WebRule {
+    fn parse_rule(input: &str, strict: bool) -> Result<Self, RuleError> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Err(RuleError::Empty);
+        }
+        if let Some(word) = input.strip_prefix(KEYWORD_PREFIX) {
+            if strict && word.contains([',', ';']) {
+                return Err(RuleError::CombinedRules(input.to_owned()));
+            }
+            return Self::keyword(word);
+        }
+        if strict && (input.contains([',', ';']) || input.bytes().any(|b| b.is_ascii_whitespace())) {
+            return Err(RuleError::CombinedRules(input.to_owned()));
+        }
+        let input = strip_scheme(input);
+        match input.find('/') {
+            None => Ok(Self::Host(HostPattern::parse(input)?)),
+            Some(slash) => {
+                let host = HostPattern::parse(&input[..slash])?;
+                let raw_path = &input[slash..];
+                if raw_path.contains(['?', '#']) {
+                    return Err(RuleError::InvalidPath(raw_path.to_owned()));
+                }
+                let prefix = normalize_path(raw_path);
+                let prefix = prefix.trim_end_matches('/');
+                if prefix.is_empty() {
+                    // `example.com/` is just the host.
+                    return Ok(Self::Host(host));
+                }
+                Ok(Self::Path { host, prefix: prefix.to_owned() })
+            }
+        }
+    }
+
     /// Builds a keyword rule from a bare word (no `keyword:` prefix needed).
     pub fn keyword(word: &str) -> Result<Self, RuleError> {
         let word = word.trim().to_lowercase();
@@ -170,30 +208,21 @@ impl FromStr for WebRule {
     type Err = RuleError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let input = input.trim();
-        if input.is_empty() {
-            return Err(RuleError::Empty);
-        }
-        if let Some(word) = input.strip_prefix(KEYWORD_PREFIX) {
-            return Self::keyword(word);
-        }
-        let input = strip_scheme(input);
-        match input.find('/') {
-            None => Ok(Self::Host(HostPattern::parse(input)?)),
-            Some(slash) => {
-                let host = HostPattern::parse(&input[..slash])?;
-                let raw_path = &input[slash..];
-                if raw_path.contains(['?', '#']) {
-                    return Err(RuleError::InvalidPath(raw_path.to_owned()));
-                }
-                let prefix = normalize_path(raw_path);
-                let prefix = prefix.trim_end_matches('/');
-                if prefix.is_empty() {
-                    // `example.com/` is just the host.
-                    return Ok(Self::Host(host));
-                }
-                Ok(Self::Path { host, prefix: prefix.to_owned() })
-            }
+        Self::parse_rule(input, true)
+    }
+}
+
+impl<'de> Deserialize<'de> for WebRule {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match Self::parse_rule(&raw, true) {
+            Ok(rule) => Ok(rule),
+            // Stored blocks created before combined site lists were rejected still load.
+            Err(RuleError::CombinedRules(_)) => Self::parse_rule(&raw, false).map_err(serde::de::Error::custom),
+            Err(err) => Err(serde::de::Error::custom(err)),
         }
     }
 }
@@ -668,6 +697,31 @@ mod tests {
         assert_eq!("keyword:  ".parse::<WebRule>(), Err(RuleError::EmptyKeyword));
         let long = format!("{}.com", "a".repeat(64));
         assert!(matches!(long.parse::<WebRule>(), Err(RuleError::InvalidHost(_))));
+    }
+
+    #[test]
+    fn rejects_combined_site_lists_and_loads_legacy_saved_rule() {
+        let combined = "youtube.com/shorts, *.x.com, reddit.com";
+        let err = combined.parse::<WebRule>().unwrap_err();
+        assert!(matches!(err, RuleError::CombinedRules(_)));
+        assert!(err.to_string().contains("own rule"), "unexpected error: {err}");
+        for bad in ["reddit.com, youtube.com", "reddit.com; youtube.com", "youtube.com/shorts *.x.com"] {
+            assert!(
+                matches!(bad.parse::<WebRule>(), Err(RuleError::CombinedRules(_))),
+                "expected combined error for {bad}"
+            );
+        }
+
+        // Existing saved blocks may still contain the old combined path rule; deserializing keeps them loadable.
+        let json = serde_json::to_string(combined).unwrap();
+        let legacy: WebRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            legacy,
+            WebRule::Path {
+                host: HostPattern::Exact("youtube.com".into()),
+                prefix: "/shorts, *.x.com, reddit.com".into(),
+            }
+        );
     }
 
     #[test]

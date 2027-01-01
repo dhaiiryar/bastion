@@ -2041,6 +2041,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_combined_web_rule_list() {
+        let err = parse_block_add(&[
+            "bastionctl",
+            "block",
+            "add",
+            "social",
+            "--web",
+            "youtube.com/shorts, *.x.com, reddit.com",
+        ])
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("youtube.com/shorts, *.x.com, reddit.com"), "unexpected error: {msg}");
+        assert!(msg.contains("own rule") || msg.contains("separately"), "unexpected error: {msg}");
+    }
+
+    #[test]
     fn parses_block_add_allowance_refill_periods_and_rejects_invalid() {
         let err =
             parse_block_add(&["bastionctl", "block", "add", "focus", "--allowance-period", "weekly"]).unwrap_err();
