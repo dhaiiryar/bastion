@@ -1,0 +1,8 @@
+Bastion v0.2.0 for Android (API 36).
+• Local VpnService DNS sinkhole with DoT/DoH bypass dropping
+• Standalone app blocking and allowances without requiring VPN
+• Opt-in AccessibilityService for instant app and browser URL blocking
+• Opt-in Device Owner mode with QR provisioning
+• Encrypted LAN sync and JSON block export/import
+• Firefox for Android loopback companion bridge
+• Plain-English screens, onboarding, prompts, and notifications

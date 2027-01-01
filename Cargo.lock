@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bastion-core",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "jiff",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bastion-core",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bastion-core",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-mobile-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-sync",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-nmh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bastion-core",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-pam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "serde",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-platform-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-platform-linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-platform-macos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "bastion-platform",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bastion-core",
  "jiff",

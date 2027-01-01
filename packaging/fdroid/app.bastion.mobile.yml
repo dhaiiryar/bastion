@@ -1,10 +1,9 @@
 # Draft F-Droid (fdroiddata) metadata recipe for Bastion Android.
 # Do NOT submit externally to gitlab.com/fdroid/fdroiddata without separate owner approval.
 #
-# Current values reflect main (versionCode 2, versionName 0.1.0-mvp, commit 2dfae2d).
-# Before submitting upstream, bump commit/versionName/versionCode/CurrentVersion/CurrentVersionCode
-# to the first tagged Android release (for example v0.2.0) and verify with `fdroid build --test`
-# and `fdroid lint`.
+# Current values reflect v0.2.0 release prep (versionCode 3, versionName 0.2.0).
+# Before submitting upstream, update `commit` to the tagged v0.2.0 commit SHA and verify with
+# `fdroid build --test` and `fdroid lint`.
 
 Categories:
   - System
@@ -36,10 +35,10 @@ RepoType: git
 Repo: https://github.com/dhaiiryar/bastion.git
 
 Builds:
-  # Draft build block aligned with android/app/build.gradle.kts on main.
-  # Replace commit, versionName, and versionCode when tagging v0.2.0+.
-  - versionName: 0.1.0-mvp
-    versionCode: 2
+  # Draft build block aligned with android/app/build.gradle.kts for v0.2.0.
+  # Replace `commit` with the tagged v0.2.0 commit SHA before submitting upstream.
+  - versionName: 0.2.0
+    versionCode: 3
     commit: 2dfae2d8471ea36da66401874562a64595f3775d
     subdir: android
     # Matches gradle/wrapper/gradle-wrapper.properties (Gradle 9.3.1, AGP 9.1.1).
@@ -91,5 +90,5 @@ Builds:
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags
 UpdateCheckData: android/app/build.gradle.kts|versionCode\s*=\s*(\d+)|.|versionName\s*=\s*"([^"]+)"
-CurrentVersion: 0.1.0-mvp
-CurrentVersionCode: 2
+CurrentVersion: 0.2.0
+CurrentVersionCode: 3

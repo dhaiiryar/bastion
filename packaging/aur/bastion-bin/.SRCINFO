@@ -1,6 +1,6 @@
 pkgbase = bastion-bin
 	pkgdesc = Relentless website and app blocker for Linux (prebuilt binary)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/dhaiiryar/bastion
 	install = bastion.install
@@ -14,9 +14,9 @@ pkgbase = bastion-bin
 	depends = glibc
 	provides = bastion
 	conflicts = bastion
-	source_x86_64 = https://github.com/dhaiiryar/bastion/releases/download/v0.1.0/bastion-v0.1.0-linux-x86_64.tar.gz
+	source_x86_64 = https://github.com/dhaiiryar/bastion/releases/download/v0.2.0/bastion-v0.2.0-linux-x86_64.tar.gz
 	sha256sums_x86_64 = SKIP
-	source_aarch64 = https://github.com/dhaiiryar/bastion/releases/download/v0.1.0/bastion-v0.1.0-linux-aarch64.tar.gz
+	source_aarch64 = https://github.com/dhaiiryar/bastion/releases/download/v0.2.0/bastion-v0.2.0-linux-aarch64.tar.gz
 	sha256sums_aarch64 = SKIP
 
 pkgname = bastion-bin

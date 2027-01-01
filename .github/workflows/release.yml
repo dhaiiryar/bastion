@@ -148,7 +148,7 @@ jobs:
         working-directory: extension
         run: pnpm test
 
-      - name: Package Chrome and Firefox extension archives
+      - name: Package Chrome, Firefox, and Firefox for Android extension archives
         shell: bash
         run: |
           set -euo pipefail
@@ -157,6 +157,7 @@ jobs:
           mkdir -p "$OUT_DIR"
           (cd extension/dist/chrome && zip -r -X "${OUT_DIR}/bastion-extension-chrome-v${VER}.zip" .)
           (cd extension/dist/firefox && zip -r -X "${OUT_DIR}/bastion-extension-firefox-v${VER}.xpi" .)
+          (cd extension/dist/firefox-android && zip -r -X "${OUT_DIR}/bastion-extension-firefox-android-v${VER}.xpi" .)
 
       - name: Upload extension-dist artifact
         uses: actions/upload-artifact@v4
@@ -166,6 +167,7 @@ jobs:
             extension/dist
             release-assets/bastion-extension-chrome-v*.zip
             release-assets/bastion-extension-firefox-v*.xpi
+            release-assets/bastion-extension-firefox-android-v*.xpi
           if-no-files-found: error
 
   build-linux:

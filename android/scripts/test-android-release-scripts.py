@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import os
 import pathlib
+import re
 import stat
 import struct
 import subprocess
@@ -549,7 +550,14 @@ class TestStaticRepoContracts(unittest.TestCase):
 
 
 class TestFdroidMetadata(unittest.TestCase):
+    def _current_version_code(self) -> int:
+        gradle = (REPO_ROOT / "android/app/build.gradle.kts").read_text(encoding="utf-8")
+        match = re.search(r"\bversionCode\s*=\s*(\d+)\b", gradle)
+        self.assertIsNotNone(match, "missing versionCode in android/app/build.gradle.kts")
+        return int(match.group(1))
+
     def _copy_minimal_repo(self, dest: pathlib.Path) -> None:
+        version_code = self._current_version_code()
         rel_paths = [
             "rust-toolchain.toml",
             "android/app/build.gradle.kts",
@@ -563,7 +571,7 @@ class TestFdroidMetadata(unittest.TestCase):
             "fastlane/metadata/android/en-US/title.txt",
             "fastlane/metadata/android/en-US/short_description.txt",
             "fastlane/metadata/android/en-US/full_description.txt",
-            "fastlane/metadata/android/en-US/changelogs/2.txt",
+            f"fastlane/metadata/android/en-US/changelogs/{version_code}.txt",
             "fastlane/metadata/android/en-US/images/icon.png",
             "fastlane/metadata/android/en-US/images/phoneScreenshots/.gitkeep",
         ]
@@ -689,10 +697,11 @@ class TestFdroidMetadata(unittest.TestCase):
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
 
     def test_rejects_mismatched_changelog_version_code_and_offline_flag_loss(self) -> None:
+        version_code = self._current_version_code()
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)
             self._copy_minimal_repo(root)
-            (root / "fastlane/metadata/android/en-US/changelogs/2.txt").unlink()
+            (root / f"fastlane/metadata/android/en-US/changelogs/{version_code}.txt").unlink()
             proc = subprocess.run(
                 ["python3", str(CHECK_FDROID), "--repo-root", str(root)],
                 capture_output=True,
@@ -700,7 +709,7 @@ class TestFdroidMetadata(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("changelog for versionCode 2", proc.stderr)
+            self.assertIn(f"changelog for versionCode {version_code}", proc.stderr)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)

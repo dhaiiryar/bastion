@@ -15,7 +15,7 @@ function baseManifest() {
   return {
     manifest_version: 3,
     name: "Bastion",
-    version: "0.1.0",
+    version: "0.2.0",
     description: "Website blocking and enforcement companion for Bastion.",
     permissions: ["nativeMessaging", "tabs", "webNavigation", "alarms", "storage", "idle"],
     action: {
@@ -59,7 +59,7 @@ function createFirefoxAndroidManifest() {
   return {
     manifest_version: 3,
     name: "Bastion (Android)",
-    version: "0.1.0",
+    version: "0.2.0",
     description: "Opt-in loopback companion for Bastion Android.",
     permissions: ["tabs", "webNavigation", "alarms", "storage"],
     host_permissions: ["http://127.0.0.1/*", "ws://127.0.0.1/*"],

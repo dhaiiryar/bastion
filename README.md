@@ -5,7 +5,8 @@
 
 A relentless website and app blocker for Linux, macOS, and Windows written in Rust.
 
-> **Beta:** v0.1.0 is currently a beta release.
+> **Beta:** v0.2.0 is currently a beta release.
+> Prebuilt release assets include Linux binaries (`x86_64`, `aarch64`), desktop and Firefox for Android browser extensions, and Android verification APKs and AAB (unsigned until signing secrets are configured).
 > Linux is the primary verified platform.
 > macOS and Windows backends are included in the source tree, but they have not been verified on hardware yet.
 
@@ -99,6 +100,13 @@ Installed extension paths are:
 Chrome, Chromium, Brave, Edge, and Vivaldi load the `chrome` folder unpacked from their extensions page with Developer mode on.
 Firefox loads `firefox/manifest.json` as a temporary add-on from `about:debugging#/runtime/this-firefox`; local builds are unsigned and cleared when Firefox restarts.
 
+You can also download the packaged extensions directly from GitHub Releases:
+
+- **Chrome / Chromium / Brave / Edge / Vivaldi**: Download `bastion-extension-chrome-v0.2.0.zip`, unzip it, open `chrome://extensions`, enable Developer mode, and click **Load unpacked** to select the unzipped folder.
+- **Firefox (desktop)**: Download `bastion-extension-firefox-v0.2.0.xpi`, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select the `.xpi` file.
+  It remains temporary until Mozilla Add-ons (AMO) signing is complete and clears when Firefox restarts.
+- **Firefox for Android**: `bastion-extension-firefox-android-v0.2.0.xpi` is unsigned and works only on Firefox Nightly or Beta debug builds until AMO signing is complete.
+
 For Firefox for Android (which does not support desktop `nativeMessaging`), Bastion provides an opt-in loopback-only (`127.0.0.1`) companion bridge and a `firefox-android` extension target (`extension/dist/firefox-android/`).
 See [docs/firefox-android-amo.md](docs/firefox-android-amo.md) for the security model, pairing flow, Private Browsing notices, and AMO packaging/custom-collection setup.
 
@@ -138,7 +146,7 @@ Verify `SHA256SUMS` with Cosign before checking the downloaded package checksum:
 ```bash
 cosign verify-blob \
   --bundle SHA256SUMS.bundle \
-  --certificate-identity "https://github.com/dhaiiryar/bastion/.github/workflows/release.yml@refs/tags/v0.1.0" \
+  --certificate-identity "https://github.com/dhaiiryar/bastion/.github/workflows/release.yml@refs/tags/v0.2.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing

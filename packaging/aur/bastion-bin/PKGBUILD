@@ -1,7 +1,7 @@
 # Maintainer: Dhairya <dhaiiryar@users.noreply.github.com>
 
 pkgname=bastion-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Relentless website and app blocker for Linux (prebuilt binary)"
 arch=('x86_64' 'aarch64')
